@@ -42,6 +42,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/moe_gemm_wmma.cu");
     println!("cargo:rerun-if-changed=src/moe_gemm_gguf.cu");
     println!("cargo:rerun-if-changed=src/gguf_gemm.cu");
+    println!("cargo:rerun-if-changed=src/llamacpp");
     println!("cargo:rerun-if-changed=src/gguf_gemm_multi.cu");
     println!("cargo:rerun-if-changed=src/moe_gguf_small_m.cu");
     println!("cargo:rerun-if-changed=src/moe_wmma_gguf.cu");
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/flash/flash_decode_paged_fp8.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_reshape_cache.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_turboquant.cuh");
+    println!("cargo:rerun-if-changed=src/flash/flash_turboquant_gqa.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_turboquant_lowbit.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_prefill_tq4.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_prefill_tq3.cuh");
@@ -121,7 +123,11 @@ fn main() -> Result<()> {
         .source_dir("src")
         .nvcc_thread_patterns(&["flash_api", "flash_decode", "cutlass", "flashinfer"], 2)
         .arg("--expt-relaxed-constexpr")
-        .arg("-O3");
+        .arg("-O3")
+        // Vendored llama.cpp MMQ (src/llamacpp/llama_mmq.cu): ggml headers.
+        .arg("-Isrc/llamacpp/ggml/include")
+        .arg("-Isrc/llamacpp/ggml/src")
+        .arg("-extended-lambda");
 
     // MSVC host defaults to C++14 and its traditional preprocessor; kernels need
     // C++20 (lambda template params) and CCCL (CUDA 13) rejects the old preprocessor.
