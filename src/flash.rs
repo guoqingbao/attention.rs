@@ -318,6 +318,26 @@ pub fn flash_num_splits(max_context_len: usize) -> u32 {
     (needed as u32).clamp(2, NUM_SPLITS)
 }
 
+/// Split count for the TurboQuant k8v4 decode, fixed regardless of context
+/// length. The single-pass kernel launches one block per (head, sequence),
+/// 160 blocks at 32 heads x 5 sequences on an 82-SM RTX 3090, and each block
+/// walks the whole context serially: 146 us per layer at ~2k tokens, 23% of
+/// decode GPU time in an nsys trace (batched decode, 5 slots). Splitting fills the
+/// GPU. For head_dim 128 with four q heads per kv head the split launcher
+/// runs the GQA-grouped kernel (flash_turboquant_gqa.cuh), which reads each kv
+/// head once per group: 67 us at 2300 tokens against 237 us single-pass on a
+/// 3090. The count does
+/// not depend on `max_context_len` so a CUDA graph
+/// captured at one length stays valid at every other; empty splits are
+/// skipped by the reduce. Must not exceed `TQ_NUM_SPLITS`, the workspace
+/// capacity. (The `ATTN_TQ_SPLITS` override was removed: 8 is the measured
+/// setting and there is no reason to run the single pass.)
+pub fn tq_k8v4_num_splits() -> u32 {
+    const SPLITS: u32 = 8;
+    const _: () = assert!(SPLITS <= TQ_NUM_SPLITS);
+    SPLITS
+}
+
 #[cfg(feature = "cuda")]
 pub fn flash_decode(
     query: &Tensor,
@@ -687,8 +707,9 @@ pub fn flash_tq_decode_k8v4_splitk(
     workspace: Option<&Tensor>,
     sliding_window: Option<usize>,
 ) -> Result<Tensor> {
-    let num_splits = flash_num_splits(max_context_len);
-    let use_splitk = num_splits > 1 && max_context_len >= SPLIT_K_THRESHOLD && workspace.is_some();
+    let _ = max_context_len;
+    let num_splits = tq_k8v4_num_splits();
+    let use_splitk = num_splits > 1 && workspace.is_some();
 
     if !use_splitk {
         return flash_tq_decode_k8v4(
@@ -878,11 +899,7 @@ pub fn flash_tq4_decode(
     let num_seqs = query.dim(0)?;
     let block_size_from_absmax = {
         let dims = k_absmax.dims();
-        if dims.len() >= 2 {
-            dims[1]
-        } else {
-            16
-        }
+        if dims.len() >= 2 { dims[1] } else { 16 }
     };
     let q_stride = (num_q_heads * head_dim) as u32;
 
@@ -1074,11 +1091,7 @@ pub fn flash_tq3_decode(
     let num_seqs = query.dim(0)?;
     let block_size_from_absmax = {
         let dims = k_absmax.dims();
-        if dims.len() >= 2 {
-            dims[1]
-        } else {
-            16
-        }
+        if dims.len() >= 2 { dims[1] } else { 16 }
     };
     let q_stride = (num_q_heads * head_dim) as u32;
 
