@@ -834,7 +834,85 @@ template void gpu_topk_topp_sample_vob<256, __nv_bfloat16>(const __nv_bfloat16*,
   #endif
 
 
-  extern "C" void sampling_f32(
+  // ============================================================================
+// Full-vocab temperature multinomial via Gumbel-max (the device-resident draft
+// proposal). One block per row; each thread grid-strides the vocab computing
+// score[v] = logits[b,v]/T + Gumbel(v) (the Gumbel draw keyed by (seed,
+// token_pos, b, v) so every (row, vocab) pair gets an independent draw), then a
+// block argmax yields the sampled index with NO D2H. By the Gumbel-max identity
+// this samples exactly from softmax(logits/T): the drafter's proper proposal
+// distribution q (temperature-matched to the target for maximum overlap ->
+// longer accepted runs), consumed by the lossless rejection verify.
+// ============================================================================
+template<typename T>
+__global__ void gpu_gumbel_sample(
+    const T* __restrict__ logits,  // [B, V]
+    unsigned int* __restrict__ out_tokens,  // [B]
+    int B, int V,
+    float temperature,
+    uint64_t seed,
+    uint64_t token_pos)
+{
+  const int b = blockIdx.x;
+  if (b >= B) return;
+  const T* row = logits + (size_t)b * V;
+  const float inv_t = (temperature > 1e-6f) ? (1.0f / temperature) : 0.0f;
+  const bool greedy = (inv_t == 0.0f);
+
+  float best_score = -CUDART_INF_F;
+  int best_v = 0;
+  for (int v = (int)threadIdx.x; v < V; v += (int)blockDim.x) {
+    const float raw = to_float(row[v]);
+    const float logit = greedy ? raw : raw * inv_t;
+    if (greedy) {
+      if (logit > best_score || (logit == best_score && v < best_v)) {
+        best_score = logit; best_v = v;
+      }
+      continue;
+    }
+    uint2 key = make_uint2((uint32_t)(seed ^ 0x9E3779B97F4A7C15ull),
+                           (uint32_t)(seed >> 32));
+    uint4 ctr = make_uint4((uint32_t)token_pos, (uint32_t)b, (uint32_t)v, 0x5A1DE5A5u);
+    const uint4 r = philox4x32_10(key, ctr);
+    const float u = u01_from_u32(r.x);
+    const float gumbel = -logf(-logf(fmaxf(u, 1e-9f)));
+    const float score = logit + gumbel;
+    if (score > best_score) { best_score = score; best_v = v; }
+  }
+
+  // Block argmax reduction (warp shfl + smem cross-warp).
+  float wbest = best_score; int wv = best_v;
+  for (int off = 16; off > 0; off >>= 1) {
+    const float os = __shfl_xor_sync(0xffffffffu, wbest, off);
+    const int ov = __shfl_xor_sync(0xffffffffu, wv, off);
+    if (os > wbest || (os == wbest && ov < wv)) { wbest = os; wv = ov; }
+  }
+  __shared__ float s_best[32];
+  __shared__ int s_v[32];
+  const int warp = threadIdx.x >> 5;
+  if ((threadIdx.x & 31) == 0) { s_best[warp] = wbest; s_v[warp] = wv; }
+  __syncthreads();
+  if (warp == 0) {
+    const int nw = (int)((blockDim.x + 31) >> 5);
+    wbest = -CUDART_INF_F; wv = 0;
+    for (int w = 0; w < nw; ++w) {
+      const float os = s_best[w]; const int ov = s_v[w];
+      if (os > wbest || (os == wbest && ov < wv)) { wbest = os; wv = ov; }
+    }
+    if (threadIdx.x == 0) out_tokens[b] = (unsigned)wv;
+  }
+}
+
+template<typename T>
+static void launch_gpu_gumbel_sample(
+    const T* logits, unsigned int* out, int B, int V, float temperature,
+    uint64_t seed, uint64_t token_pos, cudaStream_t stream) {
+  const int threads = 256;
+  gpu_gumbel_sample<T><<<B, threads, 0, stream>>>(
+      logits, out, B, V, temperature, seed, token_pos);
+}
+
+extern "C" void sampling_f32(
     const float* logits_d,
     int* out_tokens_d,
     int B,
@@ -1260,6 +1338,32 @@ p.top_p_d = top_p_d;
      p.top_k_d = top_k_d;
      p.seed = seed;
      p.token_pos = token_pos;
-     cudaStream_t stream = (cudaStream_t)stream_ptr;
-     gpu_topk_topp_sample_vob_perseq<256, float>(logits_d, vob_d, out_tokens_d, p, stream);
- }
+cudaStream_t stream = (cudaStream_t)stream_ptr;
+      gpu_topk_topp_sample_vob_perseq<256, float>(logits_d, vob_d, out_tokens_d, p, stream);
+  }
+
+  // Full-vocab temperature multinomial (the Gumbel-max draft proposal). Device-
+  // resident: writes the sampled index to out_tokens_d with no D2H, so the MTP /
+  // DFlash draft loop stays sync-free. temperature <= 0 -> pure argmax (greedy).
+  extern "C" void full_vocab_sample_f32(
+      const float* logits_d, unsigned int* out_tokens_d, int B, int V,
+      float temperature, uint64_t seed, uint64_t token_pos, int64_t stream_ptr) {
+    launch_gpu_gumbel_sample<float>(logits_d, out_tokens_d, B, V, temperature, seed,
+                                   token_pos, (cudaStream_t)stream_ptr);
+  }
+  extern "C" void full_vocab_sample_f16(
+      const void* logits_d, unsigned int* out_tokens_d, int B, int V,
+      float temperature, uint64_t seed, uint64_t token_pos, int64_t stream_ptr) {
+    launch_gpu_gumbel_sample<__half>(reinterpret_cast<const __half*>(logits_d),
+                                     out_tokens_d, B, V, temperature, seed, token_pos,
+                                     (cudaStream_t)stream_ptr);
+  }
+  extern "C" void full_vocab_sample_bf16(
+      const void* logits_d, unsigned int* out_tokens_d, int B, int V,
+      float temperature, uint64_t seed, uint64_t token_pos, int64_t stream_ptr) {
+  #ifndef NO_BF16_KERNEL
+    launch_gpu_gumbel_sample<__nv_bfloat16>(
+        reinterpret_cast<const __nv_bfloat16*>(logits_d), out_tokens_d, B, V,
+        temperature, seed, token_pos, (cudaStream_t)stream_ptr);
+  #endif
+  }
