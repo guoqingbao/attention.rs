@@ -1051,6 +1051,41 @@ extern "C" {
         stream: i64,
     );
 
+    // Full-vocab temperature multinomial (the Gumbel-max draft proposal). Device-
+    // resident: writes the sampled index to out_tokens_d with no D2H. temperature
+    // <= 0 -> pure argmax (greedy). Used by the MTP / DFlash drafter to sample the
+    // proposal q (temperature-matched to the target) for the lossless rejection.
+    pub fn full_vocab_sample_f32(
+        logits_d: *const f32,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+    pub fn full_vocab_sample_f16(
+        logits_d: *const c_void,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+    pub fn full_vocab_sample_bf16(
+        logits_d: *const c_void,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
     // Masked sampling: `mask_d` is a [B,V] F32 grammar allow-matrix (1.0 = legal,
     // 0.0 = illegal) applied in the top-k stage so disallowed tokens are never
     // sampled. Pass null() for unmasked sampling (identical to the plain entries).

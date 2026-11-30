@@ -161,6 +161,84 @@ impl Sampler {
         Ok(tokens)
     }
 
+    /// Device-resident full-vocab temperature multinomial (the Gumbel-max draft
+    /// proposal). Samples from `softmax(logits / temperature)` over the whole
+    /// vocab and returns the sampled indices as a DEVICE tensor (no D2H), so the
+    /// MTP / DFlash draft loop stays sync-free. `temperature <= 0` -> pure argmax.
+    #[cfg(feature = "cuda")]
+    pub fn full_vocab_sample(
+        &self,
+        logits: &Tensor,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Tensor> {
+        let token_pos = self.next_token_pos();
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        use candle_core::cuda_backend::CudaStorageSlice;
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::DType;
+
+        let (b, v) = logits.dims2()?;
+        let dev = logits.device().as_cuda_device()?;
+        let dtype = logits.dtype();
+        let logits = if !logits.is_contiguous() {
+            logits.contiguous()?
+        } else {
+            logits.clone()
+        };
+        let storage = logits.storage_and_layout().0;
+        let cuda_storage = match &*storage {
+            candle_core::Storage::Cuda(s) => s,
+            _ => candle_core::bail!("full_vocab_sample expects a CUDA tensor"),
+        };
+        let out_tokens = unsafe { dev.alloc::<u32>(b) }.w()?;
+        let out_ptr = *out_tokens.device_ptr() as *mut core::ffi::c_void;
+        let stream = *dev.cu_stream() as i64;
+        match dtype {
+            DType::F32 => {
+                let p = match &cuda_storage.slice {
+                    CudaStorageSlice::F32(inp) => *inp.device_ptr() as *const f32,
+                    _ => candle_core::bail!("full_vocab_sample F32 storage mismatch"),
+                };
+                unsafe {
+                    ffi::full_vocab_sample_f32(
+                        p, out_ptr as *mut u32, b as i32, v as i32, temperature, seed, token_pos,
+                        stream,
+                    );
+                }
+            }
+            DType::F16 => {
+                let p = match &cuda_storage.slice {
+                    CudaStorageSlice::F16(inp) => *inp.device_ptr() as *const core::ffi::c_void,
+                    _ => candle_core::bail!("full_vocab_sample F16 storage mismatch"),
+                };
+                unsafe {
+                    ffi::full_vocab_sample_f16(
+                        p, out_ptr as *mut u32, b as i32, v as i32, temperature, seed, token_pos,
+                        stream,
+                    );
+                }
+            }
+            DType::BF16 => {
+                let p = match &cuda_storage.slice {
+                    CudaStorageSlice::BF16(inp) => *inp.device_ptr() as *const core::ffi::c_void,
+                    _ => candle_core::bail!("full_vocab_sample BF16 storage mismatch"),
+                };
+                unsafe {
+                    ffi::full_vocab_sample_bf16(
+                        p, out_ptr as *mut u32, b as i32, v as i32, temperature, seed, token_pos,
+                        stream,
+                    );
+                }
+            }
+            _ => candle_core::bail!(
+                "full_vocab_sample supports F32/F16/BF16, got {dtype:?}"
+            ),
+        }
+        let out = candle_core::CudaStorage::wrap_cuda_slice(out_tokens, dev.clone());
+        Tensor::from_storage(candle_core::Storage::Cuda(out), (b,))
+    }
+
     /// Per-sequence sampling: the temperature, top_p, and top_k are per-row tensors
     /// (shape [B]), so each sequence in the batch samples under its own strategy.
     /// The existing `sample_cuda` (a single shared strategy for the whole batch)
@@ -1001,5 +1079,62 @@ mod tests {
         // Row 1 with top_k=8 + temp 0.01 is also near-greedy, so it lands on 0 too;
         // the assertion is that the per-row top_k did not crash / mis-gate.
         assert_eq!(tokens[1], 0, "row 1: top_k=8 near-greedy also picks the argmax");
+    }
+
+    /// The device-resident full-vocab temperature multinomial (the Gumbel-max draft
+    /// proposal). temperature = 0 must reduce to argmax (deterministic); temperature >
+    /// 0 must sample from softmax(logits / T) (checked Monte-Carlo). This is the q
+    /// the MTP / DFlash drafter uses so the lossless rejection has a true proposal.
+    #[test]
+    fn full_vocab_sample_argmax_at_zero_temperature() {
+        let dev = Device::new_cuda(0).unwrap();
+        let v = 8;
+        let sampler = Sampler::new();
+        let logits = Tensor::from_vec(
+            vec![0.0f32, 5.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            (1, v),
+            &dev,
+        )
+        .unwrap();
+        let idx = sampler.full_vocab_sample(&logits, 0.0, 1234).unwrap();
+        assert_eq!(idx.to_vec1::<u32>().unwrap()[0], 1, "T=0 is the argmax (token 1)");
+    }
+
+    /// Monte-Carlo: the empirical frequencies must match softmax(logits / T). A
+    /// uniform logit row at T=1.0 is uniform (0.25 each over a 4-vocab); a skewed
+    /// row concentrates on the max. This proves the Gumbel-max draw samples the
+    /// intended distribution (the lossless-rejection proposal q).
+    #[test]
+    fn full_vocab_sample_matches_softmax_distribution() {
+        let dev = Device::new_cuda(0).unwrap();
+        let v = 4;
+        let sampler = Sampler::new();
+        // Row 0: uniform logits -> uniform q. Row 1: [0,0,0,10] -> q ~= [0,0,0,1].
+        let logits = Tensor::from_vec(
+            vec![0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+            (2, v),
+            &dev,
+        )
+        .unwrap();
+        let n = 40_000usize;
+        let mut counts = [[0usize; 4]; 2];
+        for _ in 0..n {
+            let idx = sampler.full_vocab_sample(&logits, 1.0, 7).unwrap();
+            let host: Vec<u32> = idx.to_vec1().unwrap();
+            for (row, &tok) in host.iter().enumerate() {
+                counts[row][tok as usize] += 1;
+            }
+        }
+        // Row 0 (uniform): each token ~ 0.25 within a loose Monte-Carlo band.
+        for t in 0..v {
+            let f = counts[0][t] as f64 / n as f64;
+            assert!((f - 0.25).abs() < 0.03, "uniform row token {t}: {f}");
+        }
+        // Row 1 (skewed): token 3 dominates (q(3) ~= 1).
+        assert!(
+            counts[1][3] as f64 / n as f64 > 0.95,
+            "skewed row must land on token 3 (got {})",
+            counts[1][3] as f64 / n as f64
+        );
     }
 }
