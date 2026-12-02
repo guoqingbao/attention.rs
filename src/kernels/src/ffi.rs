@@ -5398,4 +5398,24 @@ extern "C" {
         batch: i32,
         stream: i64,
     );
+
+    // The fused sampling-probability transform (the temperature + the softmax + the
+    // exact top-k + the exact nucleus top-p + the re-normalize in ONE launch). Replaces
+    // the host-side ~8-op candle chain (the `sampling_probs_tensor`) that materialized a
+    // full [rows, vocab] intermediate at every rejection-verify step -- the dominant cost
+    // that made the lossless rejection verify slower than the plain baseline. The
+    // `inv_temperature` is the reciprocal (the 0 = the greedy, the no scaling); the
+    // `top_k` of 0 disables the top-k; the `top_p` of 1.0 disables the nucleus. The
+    // grammar mask is applied by the caller before this kernel (the -inf the illegal
+    // logits), so this kernel is grammar-agnostic.
+    pub fn fused_sampling_probs(
+        logits: *const f32,
+        out: *mut f32,
+        rows: i32,
+        vocab: i32,
+        inv_temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        stream: i64,
+    );
 }

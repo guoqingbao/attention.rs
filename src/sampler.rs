@@ -239,6 +239,60 @@ impl Sampler {
         Tensor::from_storage(candle_core::Storage::Cuda(out), (b,))
     }
 
+    /// The fused sampling-probability transform (the temperature + the softmax + the
+    /// exact top-k + the exact nucleus top-p + the re-normalize in ONE kernel launch).
+    /// This is the p_target the lossless-rejection verify consumes. It replaces the
+    /// host-side ~8-op candle chain (the `LogitsProcessor::sampling_probs_tensor`) that
+    /// materialized a full [rows, vocab] intermediate at every rejection step -- the
+    /// dominant cost that made the lossless rejection verify slower than the plain
+    /// baseline. The grammar mask is applied by the caller before this call (the -inf
+    /// the illegal logits), so this transform is grammar-agnostic.
+    ///
+    /// `inv_temperature` is the reciprocal (the 0 = the greedy, the no scaling); `top_k`
+    /// of 0 disables the top-k; `top_p` of 1.0 disables the nucleus.
+    #[cfg(feature = "cuda")]
+    pub fn fused_sampling_probs(
+        logits: &Tensor,
+        out: &Tensor,
+        inv_temperature: f32,
+        top_k: usize,
+        top_p: f32,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        let (rows, vocab) = logits.dims2()?;
+        let dev = logits.device().as_cuda_device()?;
+        let stream = *dev.cu_stream() as i64;
+        let lptr = {
+            let (s, _) = logits.storage_and_layout();
+            match &*s {
+                candle_core::Storage::Cuda(c) => {
+                    *c.as_cuda_slice::<f32>()?.device_ptr() as *const f32
+                }
+                _ => candle_core::bail!("fused_sampling_probs expects a CUDA F32 logits tensor"),
+            }
+        };
+        let optr = {
+            let (s, _) = out.storage_and_layout();
+            match &*s {
+                candle_core::Storage::Cuda(c) => *c.as_cuda_slice::<f32>()?.device_ptr() as *mut f32,
+                _ => candle_core::bail!("fused_sampling_probs expects a CUDA F32 out tensor"),
+            }
+        };
+        unsafe {
+            ffi::fused_sampling_probs(
+                lptr,
+                optr,
+                rows as i32,
+                vocab as i32,
+                inv_temperature,
+                top_k as i32,
+                top_p,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
     /// Per-sequence sampling: the temperature, top_p, and top_k are per-row tensors
     /// (shape [B]), so each sequence in the batch samples under its own strategy.
     /// The existing `sample_cuda` (a single shared strategy for the whole batch)
@@ -1136,5 +1190,123 @@ mod tests {
             "skewed row must land on token 3 (got {})",
             counts[1][3] as f64 / n as f64
         );
+    }
+
+    /// The fused sampling-probs kernel must match the reference transform (the
+    /// temperature -> softmax -> top-k -> top-p -> renorm) across every strategy + a
+    /// range of row/vocab geometries (the no the shape-mismatch regressions). The CPU
+    /// reference below is the ground truth; the kernel is checked within a tight
+    /// tolerance (the F32 softmax + the selection are deterministic given the inputs).
+    #[test]
+    fn fused_sampling_probs_matches_reference() {
+        use crate::sampler::Sampler;
+        let dev = Device::new_cuda(0).unwrap();
+        // The CPU reference: the temperature scale, the softmax, the top-k zero-out, the
+        // top-p nucleus zero-out, the re-normalize. Mirrors the kernel's semantics exactly.
+        fn reference(
+            logits: &[f32],
+            vocab: usize,
+            inv_temp: f32,
+            top_k: usize,
+            top_p: f32,
+        ) -> Vec<f32> {
+            let scaled: Vec<f32> = logits
+                .iter()
+                .map(|&x| if inv_temp > 0.0 { x * inv_temp } else { x })
+                .collect();
+            let max = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scaled.iter().map(|&x| (x - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let mut probs: Vec<f32> = exps.iter().map(|&e| if sum > 0.0 { e / sum } else { 0.0 }).collect();
+            if top_k > 0 && top_k < vocab {
+                let mut sorted_vals = probs.clone();
+                sorted_vals.sort_by(|a, b| b.total_cmp(a));
+                let thr = sorted_vals[top_k - 1];
+                for p in probs.iter_mut() {
+                    if *p < thr {
+                        *p = 0.0;
+                    }
+                }
+            }
+            if top_p > 0.0 && top_p < 1.0 {
+                let mut order: Vec<usize> = (0..vocab).collect();
+                order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+                let mut csum = 0.0f32;
+                let mut keep = vocab;
+                for (i, &t) in order.iter().enumerate() {
+                    csum += probs[t];
+                    if csum >= top_p {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                let mut sorted_vals = probs.clone();
+                sorted_vals.sort_by(|a, b| b.total_cmp(a));
+                let thr = if keep > 0 { sorted_vals[keep - 1] } else { 0.0 };
+                for p in probs.iter_mut() {
+                    if *p < thr {
+                        *p = 0.0;
+                    }
+                }
+            }
+            let rsum: f32 = probs.iter().sum();
+            if rsum > 0.0 {
+                for p in probs.iter_mut() {
+                    *p /= rsum;
+                }
+            }
+            probs
+        }
+
+        let cases: [(usize, usize, f32, usize, f32); 8] = [
+            // (rows, vocab, inv_temp, top_k, top_p)
+            (1, 8, 0.0, 0, 1.0), // the greedy, the small vocab
+            (4, 64, 1.0, 0, 1.0), // the temperature 1.0 (the inv_temp 1.0), the no filter
+            (2, 32, 0.5, 0, 1.0), // the temperature 2.0 (the inv_temp 0.5, the flatter)
+            (1, 64, 1.0, 4, 1.0), // the top-k 4
+            (3, 64, 1.0, 0, 0.9), // the top-p 0.9
+            (2, 128, 0.7, 8, 0.95), // the top-k 8 + the top-p 0.95
+            (1, 256, 1.0, 16, 1.0), // the top-k 16, the larger vocab
+            (8, 16, 1.0, 0, 0.5), // the many rows, the small vocab, the tight nucleus
+        ];
+        for (rows, vocab, inv_temp, top_k, top_p) in cases.iter() {
+            let rows = *rows;
+            let vocab = *vocab;
+            let inv_temp = *inv_temp;
+            let top_k = *top_k;
+            let top_p = *top_p;
+            // The deterministic pseudo-random logits (the no the external data, the reproducible).
+            let logits: Vec<f32> = (0..rows * vocab)
+                .map(|i| ((i * 2654435761) % 997) as f32 * 0.01 - 5.0)
+                .collect();
+            let logit_t =
+                Tensor::from_vec(logits.clone(), (rows, vocab), &dev).unwrap();
+            let out = Tensor::zeros((rows, vocab), DType::F32, &dev).unwrap();
+            Sampler::fused_sampling_probs(&logit_t, &out, inv_temp, top_k, top_p).unwrap();
+            let got: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
+            for r in 0..rows {
+                let ref_row = reference(
+                    &logits[r * vocab..(r + 1) * vocab],
+                    vocab,
+                    inv_temp,
+                    top_k,
+                    top_p,
+                );
+                let got_row = &got[r * vocab..(r + 1) * vocab];
+                let max_diff = ref_row
+                    .iter()
+                    .zip(got_row.iter())
+                    .map(|(a, b)| (*a - *b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 2e-3,
+                    "rows={rows} vocab={vocab} inv_temp={inv_temp} top_k={top_k} top_p={top_p}: max diff {max_diff}"
+                );
+                // The distribution must be proper (the sums to 1, the no the negative).
+                let gsum: f32 = got_row.iter().sum();
+                assert!((gsum - 1.0).abs() < 1e-3, "row {r} sum {gsum} != 1");
+                assert!(got_row.iter().all(|&x| x >= 0.0), "row {r} has a negative prob");
+            }
+        }
     }
 }
