@@ -113,14 +113,13 @@ pub fn fused_reject(
     let vals: Vec<u32> = out.flatten_all()?.to_vec1()?;
     let num_accepted = vals[0];
     let continuation = vals[1];
-    // Fail-closed sentinel: the kernel writes UINT32_MAX when the all-accepted
-    // bonus draw found no legal token (a degenerate empty allow-set at position
-    // k_max). That means the grammar mask was not exact (it allowed nothing where
-    // it should allow the continuation), so emitting a token here would be an
-    // injection. Refuse instead.
+    // The kernel falls back to the draft token when the residual is empty (the VOB masked
+    // the only residual mass), so a valid continuation is always in 0..vocab. The UINT32_MAX
+    // sentinel now only signals a kernel launch failure (the no the empty-residual case),
+    // which the host treats as a hard error (the fail-closed, the no the silent token-0).
     if continuation == u32::MAX {
         candle_core::bail!(
-            "fused_reject: empty allow-set at the bonus position (num_accepted={num_accepted}); the grammar mask was not exact. Refusing to emit a token (R5 fail-closed)."
+            "fused_reject: kernel failure (the continuation sentinel); the residual draw produced no legal token"
         );
     }
     Ok((num_accepted, continuation))

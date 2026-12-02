@@ -50,6 +50,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/gpu_sampling.cuh");
     println!("cargo:rerun-if-changed=src/gpu_sampling.cu");
     println!("cargo:rerun-if-changed=src/reject.cu");
+    println!("cargo:rerun-if-changed=src/fused_sampling_probs.cu");
     println!("cargo:rerun-if-changed=src/fused_rope.cu");
     println!("cargo:rerun-if-changed=src/fp8_matmul.cu");
     println!("cargo:rerun-if-changed=src/fp8_gemm_cutlass.cu");
