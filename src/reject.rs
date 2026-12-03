@@ -105,7 +105,7 @@ pub fn fused_reject(
             k_max as i32,
             vocab as i32,
             seed,
-            1, // the single-seq verify (the batch=1)
+            1, // single-sequence verify (batch = 1)
             stream,
         );
     }
@@ -114,15 +114,94 @@ pub fn fused_reject(
     let num_accepted = vals[0];
     let continuation = vals[1];
     // The kernel falls back to the draft token when the residual is empty (the VOB masked
-    // the only residual mass), so a valid continuation is always in 0..vocab. The UINT32_MAX
-    // sentinel now only signals a kernel launch failure (the no the empty-residual case),
-    // which the host treats as a hard error (the fail-closed, the no the silent token-0).
+    // the only residual mass), so a valid continuation is always in 0..vocab. The
+    // UINT32_MAX sentinel therefore indicates only a kernel launch failure, which the
+    // host treats as a hard error rather than silently emitting token 0.
     if continuation == u32::MAX {
         candle_core::bail!(
             "fused_reject: kernel failure (the continuation sentinel); the residual draw produced no legal token"
         );
     }
     Ok((num_accepted, continuation))
+}
+
+/// Collective-safe asynchronous form of `fused_reject`. Launches the kernel on the
+/// stream and returns the device output tensor (a [2] U32 holding the accept count and
+/// the continuation token) without synchronizing the device or reading back to the
+/// host. The caller reads the two scalars at a step boundary, outside any NCCL
+/// collective, so no rank issues a device synchronization while peers are still inside
+/// the verify collective. The UINT32_MAX fail-closed check is performed by the caller
+/// after the deferred readback.
+#[cfg(feature = "cuda")]
+pub fn fused_reject_async(
+    target_probs: &Tensor,
+    draft_probs: &Tensor,
+    draft_tokens: &Tensor,
+    vob: Option<&Tensor>,
+    k_max: usize,
+    vocab: usize,
+    seed: u64,
+) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+
+    let dev = target_probs.device();
+    let stream = *dev.as_cuda_device()?.cu_stream() as i64;
+    let words_per_vob = (vocab + 31) / 32;
+
+    // Output scalars (accept count and continuation token), left on-device without a sync.
+    let out = Tensor::zeros((2,), DType::U32, &dev)?;
+
+    fn ptr_f32(t: &Tensor) -> Result<*const f32> {
+        let (s, _) = t.storage_and_layout();
+        match &*s {
+            Storage::Cuda(c) => Ok(*c.as_cuda_slice::<f32>()?.device_ptr() as *const f32),
+            _ => candle_core::bail!("tensor must be on CUDA"),
+        }
+    }
+    fn ptr_u32(t: &Tensor) -> Result<*const u32> {
+        let (s, _) = t.storage_and_layout();
+        match &*s {
+            Storage::Cuda(c) => Ok(*c.as_cuda_slice::<u32>()?.device_ptr() as *const u32),
+            _ => candle_core::bail!("tensor must be on CUDA"),
+        }
+    }
+    fn ptr_u32_mut(t: &Tensor) -> Result<*mut u32> {
+        let (s, _) = t.storage_and_layout();
+        match &*s {
+            Storage::Cuda(c) => Ok(*c.as_cuda_slice::<u32>()?.device_ptr() as *mut u32),
+            _ => candle_core::bail!("tensor must be on CUDA"),
+        }
+    }
+
+    let p_target = ptr_f32(target_probs)?;
+    let p_draft = ptr_f32(draft_probs)?;
+    let p_drafts = ptr_u32(draft_tokens)?;
+    let p_out = ptr_u32_mut(&out)?;
+    let (p_vob, wpv) = match vob {
+        Some(v) => (ptr_u32(v)?, words_per_vob as u32),
+        None => (std::ptr::null(), 0u32),
+    };
+
+    unsafe {
+        ffi::fused_reject(
+            p_target,
+            p_draft,
+            p_drafts,
+            p_out,
+            p_out.add(1),
+            p_vob,
+            wpv,
+            k_max as i32,
+            vocab as i32,
+            seed,
+            1, // single-sequence verify (batch = 1)
+            stream,
+        );
+    }
+    // No device synchronization and no host readback: the output tensor is returned
+    // device-resident. The caller reads the two scalars at a step boundary, outside the
+    // NCCL verify collective, so no rank stalls a peer mid-collective.
+    Ok(out)
 }
 
 #[cfg(all(test, feature = "cuda"))]
