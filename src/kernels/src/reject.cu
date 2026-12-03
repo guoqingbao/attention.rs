@@ -1,17 +1,17 @@
 // Grammar-constrained speculative-decode sampling kernel.
 //
-// The fused rejection sampler (the Leviathan lossless verify): one launch does
-// the min(1, p/q) accept test, the Gumbel-max residual draw, and the all-accepted
-// bonus draw, with an optional per-position VOB mask constraining the draws to
-// the grammar-legal set.
+// Fused rejection sampler (Leviathan lossless verification): a single launch
+// performs the min(1, p/q) acceptance test, the Gumbel-max residual draw, and the
+// all-accepted bonus draw, with an optional per-position VOB mask that constrains
+// the draws to the grammar-legal set.
 //
-// The residual/bonus Gumbel-max is parallelized over the vocab (the 2D grid: the
-// seq on the x-axis, the vocab tiles on the y-axis) so the O(vocab) reduction is
-// done by the block in parallel (the no the prior single-thread serial loop, which
-// was the rejection perf regression). The per-token uniform is a deterministic
-// splitmix64 of (seed, seq, position, token) so every thread computes the same
-// Gumbel score for a given token (the no a per-thread curand state that would
-// break the Gumbel-max identity).
+// The residual and bonus Gumbel-max reductions are parallelized over the
+// vocabulary (2D grid: sequence on the x-axis, vocabulary tiles on the y-axis), so
+// the O(vocab) reduction is distributed across the block. The per-token uniform is
+// a deterministic splitmix64 of (seed, sequence, position, token); every thread
+// therefore computes the same Gumbel score for a given token, which keeps the
+// argmax well-defined and parallelizable (a per-thread curand state would break the
+// Gumbel-max identity).
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -19,9 +19,9 @@
 #include <cfloat>
 #include <cstdio>
 
-// The deterministic per-(seed, seq, pos, token) uniform in [0,1) (the splitmix64,
-// the high 32 bits carry the entropy). Every thread computes the same value for
-// the same token, so the Gumbel-max argmax is well-defined + parallelizable.
+// Deterministic per-(seed, seq, pos, token) uniform in [0,1). splitmix64; the high
+// 32 bits carry the entropy. Every thread computes the same value for the same
+// token, so the Gumbel-max argmax is well-defined and parallelizable.
 static __device__ __forceinline__ float det_uniform(uint64_t seed, unsigned seq,
                                                    unsigned pos, unsigned tok) {
     uint64_t x = seed ^ (0x9E3779B97F4A7C15ull * (seq * 131u + pos * 17u + tok));
@@ -52,9 +52,10 @@ __global__ void fused_reject_kernel(
     const float* dp = draft_probs + (size_t)seq * (size_t)k_max * vocab;
     const uint32_t* vob_seq = vob ? (vob + (size_t)seq * (size_t)k_max * words_per_vob) : nullptr;
 
-    // Phase 1: the accept scan (the sequential over the k_max drafts, the small). Every
-    // thread in the seq computes the same deterministic accept/reject sequence, so they
-    // agree on the reject position + the accept count (the no a per-thread RNG divergence).
+    // Phase 1: the acceptance scan, sequential over the k_max drafts (a short loop).
+    // Every thread in the sequence computes the same deterministic accept/reject
+    // sequence, so all threads agree on the reject position and the accept count
+    // (no per-thread RNG divergence).
     int num_accepted = 0;
     int reject_pos = -1;
     for (int i = 0; i < k_max; i++) {
@@ -134,16 +135,15 @@ __global__ void fused_reject_kernel(
         for (int w = 0; w < nw; w++) {
             if (s_g[w] > bg || (s_g[w] == bg && s_t[w] > bt)) { bg = s_g[w]; bt = s_t[w]; }
         }
-        // The cross-tile (the gridDim.y) reduce: each vocab tile writes its local max to a
-        // shared-per-seq scratch via the out_continuation atomics is overkill; instead the
-        // y-tiles are capped small (the launcher bounds gridDim.y) so a single tile owns
-        // the full vocab when gridDim.y == 1 (the common case, the vocab <= the block).
+        // Cross-tile reduction: when the vocabulary is split across multiple y-tiles, a
+        // global reduction would be required. The launcher caps gridDim.y so that in the
+        // common case a single tile owns the whole vocabulary and the block reduction
+        // above is sufficient; the continuation is therefore written only when
+        // gridDim.y == 1.
         if (gridDim.y == 1) {
-            // The empty-residual fallback: when no legal token has positive residual mass
-            // (the VOB masked the only residual, or the residual is degenerate), fall back
-            // to the draft token at the draw position (the reference blockwise_rejection
-            // behavior, the no the fail-closed UINT32_MAX which the host treats as a mask
-            // correctness error). A valid draw is always in 0..vocab.
+            // If no legal token carries positive residual mass (the VOB masked every
+            // candidate, or the residual is degenerate), fall back to the draft token at
+            // the draw position. A valid draw is always in 0..vocab.
             uint32_t fallback = (draw_pos >= 0 && draw_pos < k_max) ? drafts[draw_pos] : 0u;
             out_continuation[seq] = (bt >= 0) ? (uint32_t)bt : fallback;
         }
@@ -163,12 +163,11 @@ void fused_reject(
     int k_max, int vocab,
     uint64_t seed, int batch, int64_t stream) {
     cudaStream_t s = (cudaStream_t)stream;
-    // Single y-tile: the whole block strides the full vocab (the kernel's `t += stride`
-    // loop with gridDim.y == 1), so the block-reduce covers the entire vocabulary and the
-    // continuation write is well-defined. Tiling the vocab across y-blocks would need a
-    // cross-block global reduce (the scratch + a second kernel), not worth it for the
-    // single-seq spec verify (the batch is 1, the one 256-thread block strides the 248k
-    // vocab in ~970 iterations, the fast).
+    // Launch a single y-tile: the whole block strides the full vocabulary (the kernel's
+    // `t += stride` loop with gridDim.y == 1), so the block reduction covers the entire
+    // vocabulary and the continuation write is well-defined. Splitting the vocabulary
+    // across y-blocks would require a cross-block global reduction (scratch memory plus a
+    // second kernel), which is not worthwhile for the single-sequence speculative verify.
     const int threads = 256;
     dim3 grid(batch, 1);
     dim3 block(threads);
