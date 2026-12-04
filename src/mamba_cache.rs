@@ -273,6 +273,19 @@ fn scatter_rows_accel(dst: &Tensor, slots: &Tensor, src: &Tensor) -> Result<()> 
     Ok(())
 }
 
+/// One GDN state pool's byte range for a sequence's slot (the linearized transfer
+/// unit, the vLLM `ssm_sizes` model). The `pool_idx` indexes the `gdn_pool_bases`
+/// list (the layer-major, conv-then-rec order). The `offset`/`len` are the slot's byte
+/// range within that pool (the `slot * the per-slot stride`). The PD transfer moves
+/// these ranges (the NIXL RDMA / the CUDA-IPC byte copy) instead of shipping per-slot
+/// tensor copies (the sidecar, the shape-mismatch source of the garbled decode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GdnPoolRange {
+    pub pool_idx: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
 pub struct MambaCache {
     /// Per-layer conv states: [max_batch, d_conv, conv_kernel_size - 1]
     conv_states: Vec<Tensor>,
@@ -606,6 +619,102 @@ impl MambaCache {
     /// Get reference to the full recurrent state tensor for a layer
     pub fn recurrent_state(&self, gdn_layer_idx: usize) -> &Tensor {
         &self.recurrent_states[gdn_layer_idx]
+    }
+
+    /// The GDN state pool bases (the layer-major order: conv_0, rec_0, conv_1, rec_1,
+    /// ...). These are the contiguous GPU allocations the PD transfer registers with
+    /// NIXL (the `GpuRegion`) + the CUDA-IPC path opens (the `cuIpcGetMemHandle` on the
+    /// base, the no the per-slot view). The empty vec when the model has no GDN layers.
+    pub fn gdn_pool_bases(&self) -> Vec<Tensor> {
+        let mut out = Vec::with_capacity(self.num_gdn_layers * 2);
+        for layer in 0..self.num_gdn_layers {
+            out.push(self.conv_states[layer].clone());
+            out.push(self.recurrent_states[layer].clone());
+        }
+        out
+    }
+
+    /// The per-slot byte ranges into the `gdn_pool_bases` pools (the linearized GDN
+    /// state for one sequence, the vLLM `ssm_sizes` model). One range per pool (the
+    /// conv + the rec, the layer-major): the `offset` is the slot's byte position within
+    /// the pool (the `slot * the per-slot stride`), the `len` is the per-slot byte count.
+    /// The transfer moves these ranges (the NIXL RDMA / the CUDA-IPC byte copy) instead
+    /// of shipping per-slot tensor copies (the sidecar, the shape-mismatch source).
+    pub fn gdn_pool_ranges(&self, slot: usize) -> Vec<GdnPoolRange> {
+        let mut out = Vec::with_capacity(self.num_gdn_layers * 2);
+        for layer in 0..self.num_gdn_layers {
+            let conv = &self.conv_states[layer];
+            let rec = &self.recurrent_states[layer];
+            // The per-slot stride (the pool's dim[0] is the slot axis, the contiguous).
+            let conv_slot_bytes = conv
+                .dims()
+                .iter()
+                .skip(1)
+                .product::<usize>()
+                * conv.dtype().size_in_bytes();
+            let rec_slot_bytes = rec
+                .dims()
+                .iter()
+                .skip(1)
+                .product::<usize>()
+                * rec.dtype().size_in_bytes();
+            out.push(GdnPoolRange {
+                pool_idx: layer * 2,
+                offset: slot * conv_slot_bytes,
+                len: conv_slot_bytes,
+            });
+            out.push(GdnPoolRange {
+                pool_idx: layer * 2 + 1,
+                offset: slot * rec_slot_bytes,
+                len: rec_slot_bytes,
+            });
+        }
+        out
+    }
+
+    /// Write received GDN state bytes into the local pools at the slot (the D-side
+    /// restore, the no the shape-reconstructed tensor from a separate template). The
+    /// `range_bytes` are the per-range raw slot bytes (the P-side `gdn_range_bytes`, one
+    /// per `gdn_pool_ranges` entry, the layer-major conv-then-rec order); each is
+    /// reconstituted using the LOCAL pool's own shape + dtype (the `from_raw_buffer`, the
+    /// exact slot layout) + written into the local pool's slot slice (the `copy_`). The
+    /// P-side + D-side pools share the layout (the same model), so the range order + the
+    /// byte counts match. The no-op when the model has no GDN layers.
+    pub fn write_gdn_slot_bytes(
+        &mut self,
+        slot: usize,
+        range_bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        if self.num_gdn_layers == 0 {
+            return Ok(());
+        }
+        // The range order is the layer-major conv-then-rec (the `gdn_pool_ranges`): the
+        // index `i` maps to the layer `i / 2` + the conv (`i % 2 == 0`) / the rec pool.
+        for (i, bytes) in range_bytes.iter().enumerate() {
+            let layer = i / 2;
+            if layer >= self.num_gdn_layers {
+                break;
+            }
+            let is_conv = i % 2 == 0;
+            let pool = if is_conv {
+                self.conv_states[layer].clone()
+            } else {
+                self.recurrent_states[layer].clone()
+            };
+            // The slot shape = the pool shape minus the leading batch dim (the slot axis).
+            let slot_shape: Vec<usize> = pool.dims()[1..].to_vec();
+            let t = Tensor::from_raw_buffer(bytes, pool.dtype(), &slot_shape, pool.device())?;
+            if is_conv {
+                self.conv_states[layer]
+                    .narrow(0, slot, 1)?
+                    .copy_(&t.unsqueeze(0)?, 0)?;
+            } else {
+                self.recurrent_states[layer]
+                    .narrow(0, slot, 1)?
+                    .copy_(&t.unsqueeze(0)?, 0)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_batch_conv_state(&self, gdn_layer_idx: usize, slots: &Tensor) -> Result<Tensor> {
