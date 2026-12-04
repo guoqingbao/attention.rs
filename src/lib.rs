@@ -23,6 +23,7 @@ use candle_core::DType;
 use candle_core::{Device, Result, Tensor};
 #[cfg(feature = "cuda")]
 pub use paged_attention::convert_to_fp8;
+pub use mamba_cache::GdnPoolRange;
 use paged_attention::{paged_attention, reshape_and_cache};
 use scale_update::kv_scale_update;
 pub mod fused_rope;
