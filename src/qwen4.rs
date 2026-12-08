@@ -1066,7 +1066,62 @@ pub fn qsa_select_decode_paged(
 }
 
 #[cfg(not(feature = "cuda"))]
+pub fn qsa_update_decode_pending(
+    _raw_keys: &Tensor,
+    _positions: &Tensor,
+    _slots: &Tensor,
+    _pending_accum: &Tensor,
+    _compress_ratio: usize,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("Qwen4 QSA decode selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_update_prefill_pending(
+    _raw_keys: &Tensor,
+    _positions: &Tensor,
+    _cu_seqlens_q: &Tensor,
+    _slots: &Tensor,
+    _pending_accum: &Tensor,
+    _compress_ratio: usize,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("Qwen4 QSA prefill selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_store_groups_paged(
+    _groups: &Tensor,
+    _cache: &Tensor,
+    _positions: &Tensor,
+    _block_tables: &Tensor,
+    _compress_ratio: usize,
+) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA cache operations require cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_store_groups_prefill_paged(
+    _groups: &Tensor,
+    _cache: &Tensor,
+    _positions: &Tensor,
+    _cu_seqlens_q: &Tensor,
+    _block_tables: &Tensor,
+    _compress_ratio: usize,
+) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA cache operations require cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
 pub fn qsa_mask_scores(_scores: &Tensor, _visible_groups: &Tensor) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_mask_scores_positions(
+    _scores: &Tensor,
+    _positions: &Tensor,
+    _compress_ratio: usize,
+) -> Result<()> {
     candle_core::bail!("Qwen4 QSA selection requires cuda feature")
 }
 
