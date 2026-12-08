@@ -632,6 +632,10 @@ __global__ void qsa_sparse_attention_gqa_tiled_kernel(
     old_scale = __shfl_sync(0xffffffff, old_scale, 0);
     next_max = __shfl_sync(0xffffffff, next_max, 0);
     next_sum = __shfl_sync(0xffffffff, next_sum, 0);
+    // Lane 0 produced tile_weights in shared memory. The shuffle broadcasts
+    // register values, but does not order shared-memory accesses on Volta+;
+    // make those weights visible before every lane consumes them.
+    __syncwarp(0xffffffff);
 
     for (int dim = lane; dim < head_dim; dim += 32) {
       float tile_value = 0.0f;

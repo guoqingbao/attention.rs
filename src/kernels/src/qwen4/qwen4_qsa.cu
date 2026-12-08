@@ -298,6 +298,9 @@ __global__ void qwen4_qsa_decode_scores_kernel(
       }
       scores[group] = score * score_scale;
     }
+    // Thread 0 is still consuming warp_sums after the preceding barrier.
+    // Do not let other warps overwrite that shared buffer for the next group.
+    __syncthreads();
   }
 }
 
