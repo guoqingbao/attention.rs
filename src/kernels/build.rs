@@ -76,6 +76,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/trtllm/trtllm_cutlass_heuristic.cpp");
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_hc.cu");
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa.cu");
+    println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa_sparse.cu");
     println!("cargo:rerun-if-changed=src/gdn.cu");
     println!("cargo:rerun-if-changed=src/gdn_flashinfer_prefill.cu");
     println!("cargo:rerun-if-changed=src/mxfp4_gemm.cu");

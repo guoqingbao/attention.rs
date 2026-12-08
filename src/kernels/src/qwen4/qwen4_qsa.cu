@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <float.h>
 #include <math.h>
 
 namespace {
@@ -17,6 +18,23 @@ __device__ __forceinline__ float qsa_to_f32(__nv_bfloat16 x) {
 }
 __device__ __forceinline__ float qsa_to_f32(__half x) { return __half2float(x); }
 __device__ __forceinline__ float qsa_to_f32(float x) { return x; }
+
+template <typename T>
+__device__ __forceinline__ float qsa_load(const T* p, int64_t i) {
+  return qsa_to_f32(p[i]);
+}
+template <typename T>
+__device__ __forceinline__ void qsa_store(T* p, int64_t i, float value) {
+  p[i] = static_cast<T>(value);
+}
+template <>
+__device__ __forceinline__ void qsa_store(__nv_bfloat16* p, int64_t i, float value) {
+  p[i] = __float2bfloat16(value);
+}
+template <>
+__device__ __forceinline__ void qsa_store(__half* p, int64_t i, float value) {
+  p[i] = __float2half(value);
+}
 
 __device__ __forceinline__ float relu(float x) { return x > 0.0f ? x : 0.0f; }
 
@@ -213,6 +231,493 @@ extern "C" int qwen4_qsa_indexer_mask(
         static_cast<float*>(mask_out),
         seq_len, kv_len, n_heads, head_dim, rotary_dim,
         compress_ratio, block_topk, score_scale, mask_min, eps);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Fixed-capacity decode scorer used by eager execution and CUDA graphs. The
+// page-table width fixes the launch shape; the device position masks groups
+// beyond the live context without shape-dependent host metadata.
+template <typename T>
+__global__ void qwen4_qsa_decode_scores_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ cache,
+    const int32_t* __restrict__ block_tables,
+    const int64_t* __restrict__ positions,
+    float* __restrict__ scores,
+    int group_capacity,
+    int sequence_index,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int n_heads,
+    int head_dim,
+    float score_scale) {
+  const int group = blockIdx.x;
+  if (group >= group_capacity) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int pos = static_cast<int>(positions[0]);
+  const int visible_groups = pos < 0 ? 0 : (pos + 1) / compress_ratio;
+  if (group >= visible_groups) {
+    if (tid == 0) scores[group] = -FLT_MAX;
+    return;
+  }
+  const int groups_per_page = page_size / compress_ratio;
+  const int token_pos = group * compress_ratio;
+  const int page = token_pos / page_size;
+  int physical = -1;
+  if (page < max_pages)
+    physical = block_tables[(int64_t)sequence_index * max_pages + page];
+  if (physical < 0) {
+    if (tid == 0) scores[group] = -FLT_MAX;
+    return;
+  }
+  const int within_page = (token_pos % page_size) / compress_ratio;
+  const int64_t key_base =
+      ((int64_t)physical * groups_per_page + within_page) * head_dim;
+
+  __shared__ float warp_sums[4 * 4];
+  for (int head = 0; head < n_heads; ++head) {
+    float dot = 0.0f;
+    for (int dim = tid; dim < head_dim; dim += blockDim.x) {
+      const float qv = qsa_to_f32(q[(int64_t)head * head_dim + dim]);
+      const float kv = qsa_to_f32(cache[key_base + dim]);
+      dot += qv * kv;
+    }
+    for (int mask = 16; mask > 0; mask >>= 1)
+      dot += __shfl_down_sync(0xffffffff, dot, mask);
+    if (lane == 0) warp_sums[head * 4 + warp] = dot;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float score = 0.0f;
+    for (int head = 0; head < n_heads; ++head) {
+      float dot = 0.0f;
+      for (int w = 0; w < 4; ++w) dot += warp_sums[head * 4 + w];
+      score += relu(dot);
+    }
+    scores[group] = score * score_scale;
+  }
+}
+
+extern "C" int qwen4_qsa_decode_scores(
+    const void* query,
+    const void* cache,
+    const int32_t* block_tables,
+    const int64_t* positions,
+    float* scores,
+    int group_capacity,
+    int sequence_index,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int n_heads,
+    int head_dim,
+    int dtype,
+    float score_scale,
+    int64_t stream_) {
+  if (group_capacity <= 0 || sequence_index < 0 || max_pages <= 0 || page_size <= 0 ||
+      compress_ratio <= 0 || page_size % compress_ratio != 0 ||
+      n_heads <= 0 || n_heads > 4 || head_dim <= 0 || head_dim > 128)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (dtype == 0) {
+    qwen4_qsa_decode_scores_kernel<__nv_bfloat16><<<group_capacity, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(query),
+        static_cast<const __nv_bfloat16*>(cache), block_tables, positions,
+        scores, group_capacity, sequence_index, max_pages, page_size,
+        compress_ratio, n_heads, head_dim, score_scale);
+  } else if (dtype == 1) {
+    qwen4_qsa_decode_scores_kernel<__half><<<group_capacity, 128, 0, stream>>>(
+        static_cast<const __half*>(query), static_cast<const __half*>(cache),
+        block_tables, positions, scores, group_capacity, sequence_index,
+        max_pages, page_size, compress_ratio, n_heads, head_dim, score_scale);
+  } else if (dtype == 2) {
+    qwen4_qsa_decode_scores_kernel<float><<<group_capacity, 128, 0, stream>>>(
+        static_cast<const float*>(query), static_cast<const float*>(cache),
+        block_tables, positions, scores, group_capacity, sequence_index,
+        max_pages, page_size, compress_ratio, n_heads, head_dim, score_scale);
+  } else {
+    return (int)cudaErrorInvalidValue;
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Keep the incomplete compressed-index group in a fixed per-slot accumulator.
+// This lets a captured decode graph update it every token without concatenating
+// a different-sized pending tensor on each replay.
+template <typename T>
+__global__ void qwen4_qsa_update_pending_kernel(
+    const T* __restrict__ raw_keys,
+    const int64_t* __restrict__ positions,
+    const int64_t* __restrict__ slots,
+    float* __restrict__ accum,
+    T* __restrict__ pooled,
+    int64_t* __restrict__ group_positions,
+    int batch,
+    int max_slots,
+    int head_dim,
+    int compress_ratio) {
+  const int row = blockIdx.x;
+  const int dim = threadIdx.x;
+  if (row >= batch) return;
+  const int64_t pos = positions[row];
+  const int64_t slot = slots[row];
+  const bool valid_slot = slot >= 0 && slot < max_slots;
+  const bool complete = pos >= 0 && ((pos + 1) % compress_ratio == 0);
+  if (dim == 0) {
+    const int64_t group_start = pos + 1 - compress_ratio;
+    group_positions[row] = group_start > 0 ? group_start : 0;
+  }
+  if (dim >= head_dim) return;
+  const int64_t output_idx = (int64_t)row * head_dim + dim;
+  if (!valid_slot || pos < 0) {
+    qsa_store(pooled, output_idx, 0.0f);
+    return;
+  }
+  const int64_t accum_idx = slot * head_dim + dim;
+  const float value = qsa_load(raw_keys, output_idx);
+  if (pos % compress_ratio == 0)
+    accum[accum_idx] = value;
+  else
+    accum[accum_idx] += value;
+  qsa_store(pooled, output_idx,
+            complete ? accum[accum_idx] / (float)compress_ratio : 0.0f);
+}
+
+__device__ __forceinline__ int qsa_find_sequence(
+    const int32_t* cu_seqlens_q, int num_sequences, int row) {
+  int lo = 0;
+  int hi = num_sequences;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (cu_seqlens_q[mid + 1] <= row)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+// Prefill counterpart to update_decode_pending. Every token row is handled
+// from device positions and cu_seqlens; group boundaries can cross chunk
+// boundaries, so the slot accumulator contributes to the first group only.
+template <typename T>
+__global__ void qwen4_qsa_pool_prefill_kernel(
+    const T* __restrict__ raw_keys,
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ cu_seqlens_q,
+    const int64_t* __restrict__ slots,
+    const float* __restrict__ accum,
+    T* __restrict__ pooled,
+    int64_t* __restrict__ group_positions,
+    int total_rows,
+    int num_sequences,
+    int max_slots,
+    int head_dim,
+    int compress_ratio) {
+  const int row = blockIdx.x;
+  const int dim = threadIdx.x;
+  if (row >= total_rows) return;
+  const int seq = qsa_find_sequence(cu_seqlens_q, num_sequences, row);
+  if (seq >= num_sequences) return;
+  const int seq_start = cu_seqlens_q[seq];
+  const int64_t pos = positions[row];
+  const int64_t group_start = pos + 1 - compress_ratio;
+  if (dim == 0)
+    group_positions[row] = group_start > 0 ? group_start : 0;
+  if (dim >= head_dim) return;
+
+  const int64_t output_idx = (int64_t)row * head_dim + dim;
+  const int64_t slot = slots[seq];
+  if (pos < 0 || slot < 0 || slot >= max_slots ||
+      ((pos + 1) % compress_ratio) != 0) {
+    qsa_store(pooled, output_idx, 0.0f);
+    return;
+  }
+
+  const int64_t chunk_start_pos = positions[seq_start];
+  const bool crosses_chunk = group_start < chunk_start_pos;
+  const int first_row = crosses_chunk
+      ? seq_start
+      : seq_start + (int)(group_start - chunk_start_pos);
+  float sum = crosses_chunk ? accum[slot * head_dim + dim] : 0.0f;
+  for (int source_row = first_row; source_row <= row; ++source_row)
+    sum += qsa_load(raw_keys, (int64_t)source_row * head_dim + dim);
+  qsa_store(pooled, output_idx, sum / (float)compress_ratio);
+}
+
+template <typename T>
+__global__ void qwen4_qsa_update_prefill_accum_kernel(
+    const T* __restrict__ raw_keys,
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ cu_seqlens_q,
+    const int64_t* __restrict__ slots,
+    float* __restrict__ accum,
+    int num_sequences,
+    int max_slots,
+    int head_dim,
+    int compress_ratio) {
+  const int seq = blockIdx.x;
+  const int dim = threadIdx.x;
+  if (seq >= num_sequences || dim >= head_dim) return;
+  const int start = cu_seqlens_q[seq];
+  const int end = cu_seqlens_q[seq + 1];
+  if (start >= end) return;
+  const int64_t slot = slots[seq];
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int64_t start_pos = positions[start];
+  const int64_t end_pos = positions[end - 1];
+  const int64_t remainder = (end_pos + 1) % compress_ratio;
+  const int64_t completed_groups = (end_pos + 1) / compress_ratio -
+                                   start_pos / compress_ratio;
+  float sum = 0.0f;
+  int tail_start = end;
+  if (remainder > 0) {
+    if (completed_groups == 0) {
+      tail_start = start;
+      if (start_pos % compress_ratio != 0)
+        sum = accum[slot * head_dim + dim];
+    } else {
+      tail_start = end - (int)remainder;
+    }
+    for (int row = tail_start; row < end; ++row)
+      sum += qsa_load(raw_keys, (int64_t)row * head_dim + dim);
+  }
+  accum[slot * head_dim + dim] = sum;
+}
+
+extern "C" int qwen4_qsa_update_decode_pending(
+    const void* raw_keys,
+    const int64_t* positions,
+    const int64_t* slots,
+    float* accum,
+    void* pooled,
+    int64_t* group_positions,
+    int batch,
+    int max_slots,
+    int head_dim,
+    int compress_ratio,
+    int dtype,
+    int64_t stream_) {
+  if (batch <= 0 || max_slots <= 0 || head_dim <= 0 || head_dim > 128 ||
+      compress_ratio <= 0)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (dtype == 0) {
+    qwen4_qsa_update_pending_kernel<__nv_bfloat16>
+        <<<batch, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(raw_keys), positions, slots,
+            accum, static_cast<__nv_bfloat16*>(pooled), group_positions,
+            batch, max_slots, head_dim, compress_ratio);
+  } else if (dtype == 1) {
+    qwen4_qsa_update_pending_kernel<__half><<<batch, 128, 0, stream>>>(
+        static_cast<const __half*>(raw_keys), positions, slots, accum,
+        static_cast<__half*>(pooled), group_positions, batch, max_slots,
+        head_dim, compress_ratio);
+  } else if (dtype == 2) {
+    qwen4_qsa_update_pending_kernel<float><<<batch, 128, 0, stream>>>(
+        static_cast<const float*>(raw_keys), positions, slots, accum,
+        static_cast<float*>(pooled), group_positions, batch, max_slots,
+        head_dim, compress_ratio);
+  } else {
+    return (int)cudaErrorInvalidValue;
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <typename T>
+__global__ void qwen4_qsa_store_groups_paged_kernel(
+    const T* __restrict__ groups,
+    T* __restrict__ cache,
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ block_tables,
+    int batch,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int head_dim) {
+  const int row = blockIdx.x;
+  const int dim = threadIdx.x;
+  if (row >= batch || dim >= head_dim) return;
+  const int64_t pos = positions[row];
+  if (pos < 0 || ((pos + 1) % compress_ratio) != 0) return;
+  const int64_t group_start = pos + 1 - compress_ratio;
+  const int page = (int)(group_start / page_size);
+  if (page < 0 || page >= max_pages) return;
+  const int physical = block_tables[(int64_t)row * max_pages + page];
+  if (physical < 0) return;
+  const int groups_per_page = page_size / compress_ratio;
+  const int within_page = (int)((group_start % page_size) / compress_ratio);
+  const int64_t destination =
+      ((int64_t)physical * groups_per_page + within_page) * head_dim + dim;
+  cache[destination] = groups[(int64_t)row * head_dim + dim];
+}
+
+extern "C" int qwen4_qsa_store_groups_paged(
+    const void* groups,
+    void* cache,
+    const int64_t* positions,
+    const int32_t* block_tables,
+    int batch,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int head_dim,
+    int dtype,
+    int64_t stream_) {
+  if (batch <= 0 || max_pages <= 0 || page_size <= 0 || compress_ratio <= 0 ||
+      page_size % compress_ratio != 0 || head_dim <= 0 || head_dim > 128)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (dtype == 0) {
+    qwen4_qsa_store_groups_paged_kernel<__nv_bfloat16>
+        <<<batch, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(groups),
+            static_cast<__nv_bfloat16*>(cache), positions, block_tables,
+            batch, max_pages, page_size, compress_ratio, head_dim);
+  } else if (dtype == 1) {
+    qwen4_qsa_store_groups_paged_kernel<__half><<<batch, 128, 0, stream>>>(
+        static_cast<const __half*>(groups), static_cast<__half*>(cache),
+        positions, block_tables, batch, max_pages, page_size,
+        compress_ratio, head_dim);
+  } else if (dtype == 2) {
+    qwen4_qsa_store_groups_paged_kernel<float><<<batch, 128, 0, stream>>>(
+        static_cast<const float*>(groups), static_cast<float*>(cache),
+        positions, block_tables, batch, max_pages, page_size,
+        compress_ratio, head_dim);
+  } else {
+    return (int)cudaErrorInvalidValue;
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <typename T>
+__global__ void qwen4_qsa_store_groups_prefill_paged_kernel(
+    const T* __restrict__ groups,
+    T* __restrict__ cache,
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ cu_seqlens_q,
+    const int32_t* __restrict__ block_tables,
+    int total_rows,
+    int num_sequences,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int head_dim) {
+  const int row = blockIdx.x;
+  const int dim = threadIdx.x;
+  if (row >= total_rows || dim >= head_dim) return;
+  const int64_t pos = positions[row];
+  if (pos < 0 || ((pos + 1) % compress_ratio) != 0) return;
+  const int seq = qsa_find_sequence(cu_seqlens_q, num_sequences, row);
+  if (seq >= num_sequences) return;
+  const int64_t group_start = pos + 1 - compress_ratio;
+  const int page = (int)(group_start / page_size);
+  if (page < 0 || page >= max_pages) return;
+  const int physical = block_tables[(int64_t)seq * max_pages + page];
+  if (physical < 0) return;
+  const int groups_per_page = page_size / compress_ratio;
+  const int within_page = (int)((group_start % page_size) / compress_ratio);
+  const int64_t destination =
+      ((int64_t)physical * groups_per_page + within_page) * head_dim + dim;
+  cache[destination] = groups[(int64_t)row * head_dim + dim];
+}
+
+extern "C" int qwen4_qsa_update_prefill_pending(
+    const void* raw_keys,
+    const int64_t* positions,
+    const int32_t* cu_seqlens_q,
+    const int64_t* slots,
+    float* accum,
+    void* pooled,
+    int64_t* group_positions,
+    int total_rows,
+    int num_sequences,
+    int max_slots,
+    int head_dim,
+    int compress_ratio,
+    int dtype,
+    int64_t stream_) {
+  if (total_rows <= 0 || num_sequences <= 0 || max_slots <= 0 ||
+      head_dim <= 0 || head_dim > 128 || compress_ratio <= 0)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (dtype == 0) {
+    qwen4_qsa_pool_prefill_kernel<__nv_bfloat16><<<total_rows, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(raw_keys), positions, cu_seqlens_q,
+        slots, accum, static_cast<__nv_bfloat16*>(pooled), group_positions,
+        total_rows, num_sequences, max_slots, head_dim, compress_ratio);
+    qwen4_qsa_update_prefill_accum_kernel<__nv_bfloat16>
+        <<<num_sequences, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(raw_keys), positions,
+            cu_seqlens_q, slots, accum, num_sequences, max_slots, head_dim,
+            compress_ratio);
+  } else if (dtype == 1) {
+    qwen4_qsa_pool_prefill_kernel<__half><<<total_rows, 128, 0, stream>>>(
+        static_cast<const __half*>(raw_keys), positions, cu_seqlens_q, slots,
+        accum, static_cast<__half*>(pooled), group_positions, total_rows,
+        num_sequences, max_slots, head_dim, compress_ratio);
+    qwen4_qsa_update_prefill_accum_kernel<__half><<<num_sequences, 128, 0, stream>>>(
+        static_cast<const __half*>(raw_keys), positions, cu_seqlens_q, slots,
+        accum, num_sequences, max_slots, head_dim, compress_ratio);
+  } else if (dtype == 2) {
+    qwen4_qsa_pool_prefill_kernel<float><<<total_rows, 128, 0, stream>>>(
+        static_cast<const float*>(raw_keys), positions, cu_seqlens_q, slots,
+        accum, static_cast<float*>(pooled), group_positions, total_rows,
+        num_sequences, max_slots, head_dim, compress_ratio);
+    qwen4_qsa_update_prefill_accum_kernel<float><<<num_sequences, 128, 0, stream>>>(
+        static_cast<const float*>(raw_keys), positions, cu_seqlens_q, slots,
+        accum, num_sequences, max_slots, head_dim, compress_ratio);
+  } else {
+    return (int)cudaErrorInvalidValue;
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen4_qsa_store_groups_prefill_paged(
+    const void* groups,
+    void* cache,
+    const int64_t* positions,
+    const int32_t* cu_seqlens_q,
+    const int32_t* block_tables,
+    int total_rows,
+    int num_sequences,
+    int max_pages,
+    int page_size,
+    int compress_ratio,
+    int head_dim,
+    int dtype,
+    int64_t stream_) {
+  if (total_rows <= 0 || num_sequences <= 0 || max_pages <= 0 || page_size <= 0 ||
+      compress_ratio <= 0 || page_size % compress_ratio != 0 ||
+      head_dim <= 0 || head_dim > 128)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (dtype == 0) {
+    qwen4_qsa_store_groups_prefill_paged_kernel<__nv_bfloat16>
+        <<<total_rows, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(groups),
+            static_cast<__nv_bfloat16*>(cache), positions, cu_seqlens_q,
+            block_tables, total_rows, num_sequences, max_pages, page_size,
+            compress_ratio, head_dim);
+  } else if (dtype == 1) {
+    qwen4_qsa_store_groups_prefill_paged_kernel<__half>
+        <<<total_rows, 128, 0, stream>>>(
+            static_cast<const __half*>(groups), static_cast<__half*>(cache),
+            positions, cu_seqlens_q, block_tables, total_rows, num_sequences,
+            max_pages, page_size, compress_ratio, head_dim);
+  } else if (dtype == 2) {
+    qwen4_qsa_store_groups_prefill_paged_kernel<float>
+        <<<total_rows, 128, 0, stream>>>(
+            static_cast<const float*>(groups), static_cast<float*>(cache),
+            positions, cu_seqlens_q, block_tables, total_rows, num_sequences,
+            max_pages, page_size, compress_ratio, head_dim);
+  } else {
+    return (int)cudaErrorInvalidValue;
   }
   return static_cast<int>(cudaGetLastError());
 }

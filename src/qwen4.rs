@@ -25,8 +25,32 @@ fn get_cuda_ptr(t: &Tensor) -> Result<*const std::ffi::c_void> {
             .as_cuda_slice::<f32>()?
             .slice(l.start_offset()..)
             .device_ptr() as *const std::ffi::c_void),
+        (Storage::Cuda(c), DType::U8) => Ok(*c
+            .as_cuda_slice::<u8>()?
+            .slice(l.start_offset()..)
+            .device_ptr() as *const std::ffi::c_void),
+        (Storage::Cuda(c), DType::U32) => Ok(*c
+            .as_cuda_slice::<u32>()?
+            .slice(l.start_offset()..)
+            .device_ptr() as *const std::ffi::c_void),
         _ => candle_core::bail!(
             "qwen4 get_cuda_ptr: unsupported dtype {:?} on {:?}",
+            t.dtype(),
+            t.device()
+        ),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn get_cuda_i64_ptr(t: &Tensor) -> Result<*const i64> {
+    let (s, l) = t.storage_and_layout();
+    match (&*s, t.dtype()) {
+        (Storage::Cuda(c), DType::I64) => Ok(*c
+            .as_cuda_slice::<i64>()?
+            .slice(l.start_offset()..)
+            .device_ptr() as *const i64),
+        _ => candle_core::bail!(
+            "qwen4 expected a CUDA I64 tensor, got {:?} on {:?}",
             t.dtype(),
             t.device()
         ),
@@ -209,15 +233,38 @@ pub fn qsa_indexer_mask(
 ) -> Result<Tensor> {
     let seq_len = q.dim(0)?;
     let kv_len = raw_keys.dim(0)?;
-    // Kernel scores at most 512 complete blocks (stack-buffer limit), i.e.
-    // 512 * compress_ratio visible tokens (2048 for the reference config) — the
-    // exact token budget of Qwen3.8-Flash-Next. Longer contexts truncate block
-    // scoring to the first 512 blocks (mask application is not wired up yet).
-    if kv_len > 512 * compress_ratio {
-        tracing::warn!(
-            kv_len,
-            max_supported = 512 * compress_ratio,
-            "qwen4 qsa_indexer_mask: context exceeds exact block-scoring range"
+    if compress_ratio == 0 {
+        candle_core::bail!("qwen4 qsa_indexer_mask: compress_ratio must be nonzero");
+    }
+    if n_heads == 0 || n_heads > 4 || head_dim == 0 || head_dim > 128 {
+        candle_core::bail!(
+            "qwen4 qsa_indexer_mask supports 1..=4 indexer heads and 1..=128 head dimensions, got n_heads={n_heads}, head_dim={head_dim}"
+        );
+    }
+    if rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        candle_core::bail!(
+            "qwen4 qsa_indexer_mask requires an even rotary_dim no larger than head_dim, got rotary_dim={rotary_dim}, head_dim={head_dim}"
+        );
+    }
+    if q.dim(1)? != n_heads * head_dim
+        || raw_keys.dim(1)? != head_dim
+        || q_norm_weight.dim(0)? != head_dim
+        || k_norm_weight.dim(0)? != head_dim
+    {
+        candle_core::bail!("qwen4 qsa_indexer_mask received inconsistent indexer tensor shapes");
+    }
+    // The CUDA kernel has fixed 512-entry scoring/selection buffers. Refuse
+    // longer contexts instead of returning a mask with silently truncated
+    // block scores. The final incomplete block is visible without scoring.
+    let Some(max_exact_context) = 512usize
+        .checked_mul(compress_ratio)
+        .and_then(|n| n.checked_add(compress_ratio - 1))
+    else {
+        candle_core::bail!("qwen4 qsa_indexer_mask context limit overflow");
+    };
+    if kv_len > max_exact_context {
+        candle_core::bail!(
+            "qwen4 qsa_indexer_mask supports at most {max_exact_context} key tokens, got {kv_len}"
         );
     }
     let device = q.device();
@@ -264,6 +311,818 @@ pub fn qsa_indexer_mask(
     Ok(mask)
 }
 
+/// Store normalized, RoPE-applied QSA group keys in page-aligned side storage.
+#[cfg(feature = "cuda")]
+pub fn qsa_store_groups(groups: &Tensor, cache: &Tensor, destinations: &Tensor) -> Result<()> {
+    let (count, head_dim) = groups.dims2()?;
+    if count == 0 {
+        return Ok(());
+    }
+    if groups.dtype() != cache.dtype() || destinations.dims1()? != count {
+        candle_core::bail!("QSA group store shape or dtype mismatch");
+    }
+    if !groups.device().same_device(cache.device())
+        || !groups.device().same_device(destinations.device())
+    {
+        candle_core::bail!("QSA group store tensors must share a device");
+    }
+    let dtype = dtype_code(groups.dtype())?;
+    let groups = groups.contiguous()?;
+    let destinations = if destinations.dtype() == DType::U32 {
+        destinations.contiguous()?
+    } else {
+        destinations.to_dtype(DType::U32)?.contiguous()?
+    };
+    let stream = get_cuda_stream(groups.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_store_groups(
+            get_cuda_ptr(&groups)?,
+            get_cuda_ptr_mut(cache)?,
+            get_cuda_ptr(&destinations)? as *const i32,
+            count as i32,
+            head_dim as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_store_groups CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
+/// Gather paged compressed keys into sequence-contiguous indexer storage.
+#[cfg(feature = "cuda")]
+pub fn qsa_gather_groups(cache: &Tensor, sources: &Tensor, head_dim: usize) -> Result<Tensor> {
+    let count = sources.dim(0)?;
+    if count == 0 {
+        return Tensor::zeros((0, head_dim), cache.dtype(), cache.device());
+    }
+    if !matches!(cache.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        candle_core::bail!(
+            "QSA compressed cache has unsupported dtype {:?}",
+            cache.dtype()
+        );
+    }
+    let sources = if sources.dtype() == DType::U32 {
+        sources.contiguous()?
+    } else {
+        sources.to_dtype(DType::U32)?.contiguous()?
+    };
+    let groups = Tensor::zeros((count, head_dim), cache.dtype(), cache.device())?;
+    let dtype = dtype_code(cache.dtype())?;
+    let stream = get_cuda_stream(cache.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_gather_groups(
+            get_cuda_ptr(cache)?,
+            get_cuda_ptr_mut(&groups)?,
+            get_cuda_ptr(&sources)? as *const i32,
+            count as i32,
+            head_dim as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_gather_groups CUDA error: {}", ret);
+    }
+    Ok(groups)
+}
+
+/// Fused, graph-capturable decode-time QSA scoring from paged compressed keys.
+/// The fixed launch covers the page-table capacity, while the device position
+/// masks groups beyond the live context. Eager and CUDA-graph decode use this
+/// same path.
+#[cfg(feature = "cuda")]
+pub fn qsa_select_decode_paged(
+    query: &Tensor,
+    cache: &Tensor,
+    block_tables: &Tensor,
+    position: &Tensor,
+    sequence_index: usize,
+    compress_ratio: usize,
+    topk: usize,
+) -> Result<Tensor> {
+    let (rows, n_heads, head_dim) = query.dims3()?;
+    let (num_blocks, groups_per_page, cache_head_dim) = cache.dims3()?;
+    let (num_sequences, max_pages) = block_tables.dims2()?;
+    let page_size = groups_per_page
+        .checked_mul(compress_ratio)
+        .ok_or_else(|| candle_core::Error::Msg("QSA page size overflow".into()))?;
+    if rows != 1
+        || n_heads == 0
+        || n_heads > 4
+        || head_dim == 0
+        || head_dim > 128
+        || cache_head_dim != head_dim
+        || compress_ratio == 0
+        || sequence_index >= num_sequences
+        || position.dim(0)? != 1
+        || position.dtype() != DType::I64
+        || !position.device().same_device(query.device())
+    {
+        candle_core::bail!("QSA paged decode selector received invalid dimensions");
+    }
+    if cache.dim(0)? != num_blocks || !query.device().same_device(cache.device()) {
+        candle_core::bail!("QSA paged decode selector cache/device mismatch");
+    }
+    if query.dtype() != cache.dtype() {
+        candle_core::bail!("QSA paged decode selector query/cache dtype mismatch");
+    }
+    if !matches!(cache.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        candle_core::bail!(
+            "QSA selector cache has unsupported dtype {:?}",
+            cache.dtype()
+        );
+    }
+
+    let group_capacity = groups_per_page
+        .checked_mul(max_pages)
+        .ok_or_else(|| candle_core::Error::Msg("QSA score capacity overflow".into()))?;
+    let output_width = topk.min(group_capacity);
+    if output_width == 0 {
+        return Tensor::zeros((1, 1), DType::U32, query.device());
+    }
+
+    let query = query.contiguous()?;
+    let cache = cache.contiguous()?;
+    let position = position.contiguous()?;
+    let block_tables = if block_tables.dtype() == DType::U32 {
+        block_tables.contiguous()?
+    } else {
+        block_tables.to_dtype(DType::U32)?.contiguous()?
+    };
+    let scores = Tensor::zeros((1, group_capacity), DType::F32, query.device())?;
+    let dtype = dtype_code(query.dtype())?;
+    let stream = get_cuda_stream(query.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_decode_scores(
+            get_cuda_ptr(&query)?,
+            get_cuda_ptr(&cache)?,
+            get_cuda_ptr(&block_tables)? as *const i32,
+            get_cuda_i64_ptr(&position)?,
+            get_cuda_ptr_mut(&scores)? as *mut f32,
+            group_capacity as i32,
+            sequence_index as i32,
+            max_pages as i32,
+            page_size as i32,
+            compress_ratio as i32,
+            n_heads as i32,
+            head_dim as i32,
+            dtype,
+            1.0 / (head_dim as f32).sqrt(),
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA paged decode scoring CUDA error: {}", ret);
+    }
+    qsa_select_topk(&scores, output_width)
+}
+
+/// Update graph-resident partial QSA index keys and produce one fixed-shape
+/// pooled row per decode sequence. `pending_accum` is indexed by the stable
+/// Mamba slot assigned to each sequence.
+#[cfg(feature = "cuda")]
+pub fn qsa_update_decode_pending(
+    raw_keys: &Tensor,
+    positions: &Tensor,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    compress_ratio: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (batch, head_dim) = raw_keys.dims2()?;
+    if batch == 0
+        || positions.dim(0)? != batch
+        || slots.dim(0)? != batch
+        || positions.dtype() != DType::I64
+        || slots.dtype() != DType::I64
+        || compress_ratio == 0
+        || pending_accum.dtype() != DType::F32
+    {
+        candle_core::bail!("QSA graph pending-key update received invalid dimensions");
+    }
+    let (max_slots, accum_dim) = pending_accum.dims2()?;
+    if accum_dim != head_dim || head_dim > 128 {
+        candle_core::bail!("QSA graph pending accumulator shape mismatch");
+    }
+    let raw_keys = raw_keys.contiguous()?;
+    let positions = positions.contiguous()?;
+    let slots = slots.contiguous()?;
+    let pooled = Tensor::zeros((batch, head_dim), raw_keys.dtype(), raw_keys.device())?;
+    let group_positions = Tensor::zeros((batch,), DType::I64, raw_keys.device())?;
+    let dtype = dtype_code(raw_keys.dtype())?;
+    let stream = get_cuda_stream(raw_keys.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_update_decode_pending(
+            get_cuda_ptr(&raw_keys)?,
+            get_cuda_i64_ptr(&positions)?,
+            get_cuda_i64_ptr(&slots)?,
+            get_cuda_ptr_mut(pending_accum)? as *mut f32,
+            get_cuda_ptr_mut(&pooled)?,
+            get_cuda_i64_ptr(&group_positions)? as *mut i64,
+            batch as i32,
+            max_slots as i32,
+            head_dim as i32,
+            compress_ratio as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA pending-key update CUDA error: {}", ret);
+    }
+    Ok((pooled, group_positions))
+}
+
+/// Pool QSA prefill keys on the device and retain only the trailing partial
+/// compression group in the per-slot accumulator.
+#[cfg(feature = "cuda")]
+pub fn qsa_update_prefill_pending(
+    raw_keys: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: &Tensor,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    compress_ratio: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, head_dim) = raw_keys.dims2()?;
+    let (max_slots, accum_dim) = pending_accum.dims2()?;
+    let num_sequences = slots.dim(0)?;
+    if rows == 0
+        || positions.dim(0)? != rows
+        || cu_seqlens_q.dim(0)? != num_sequences + 1
+        || slots.dim(0)? != num_sequences
+        || positions.dtype() != DType::I64
+        || slots.dtype() != DType::I64
+        || cu_seqlens_q.dtype() != DType::U32
+        || pending_accum.dtype() != DType::F32
+        || accum_dim != head_dim
+        || head_dim > 128
+        || compress_ratio == 0
+        || !raw_keys.device().same_device(positions.device())
+        || !raw_keys.device().same_device(cu_seqlens_q.device())
+        || !raw_keys.device().same_device(slots.device())
+        || !raw_keys.device().same_device(pending_accum.device())
+    {
+        candle_core::bail!("QSA prefill pending-key update received invalid dimensions");
+    }
+    let raw_keys = raw_keys.contiguous()?;
+    let positions = positions.contiguous()?;
+    let cu_seqlens_q = cu_seqlens_q.contiguous()?;
+    let slots = slots.contiguous()?;
+    let pooled = Tensor::zeros((rows, head_dim), raw_keys.dtype(), raw_keys.device())?;
+    let group_positions = Tensor::zeros((rows,), DType::I64, raw_keys.device())?;
+    let dtype = dtype_code(raw_keys.dtype())?;
+    let stream = get_cuda_stream(raw_keys.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_update_prefill_pending(
+            get_cuda_ptr(&raw_keys)?,
+            get_cuda_i64_ptr(&positions)?,
+            get_cuda_ptr(&cu_seqlens_q)? as *const i32,
+            get_cuda_i64_ptr(&slots)?,
+            get_cuda_ptr_mut(pending_accum)? as *mut f32,
+            get_cuda_ptr_mut(&pooled)?,
+            get_cuda_i64_ptr(&group_positions)? as *mut i64,
+            rows as i32,
+            num_sequences as i32,
+            max_slots as i32,
+            head_dim as i32,
+            compress_ratio as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA prefill pending-key update CUDA error: {}", ret);
+    }
+    Ok((pooled, group_positions))
+}
+
+/// Store completed decode groups using the live paged block table. The row is
+/// written only when its current position closes a compression group.
+#[cfg(feature = "cuda")]
+pub fn qsa_store_groups_paged(
+    groups: &Tensor,
+    cache: &Tensor,
+    positions: &Tensor,
+    block_tables: &Tensor,
+    compress_ratio: usize,
+) -> Result<()> {
+    let (batch, head_dim) = groups.dims2()?;
+    let (num_blocks, groups_per_page, cache_head_dim) = cache.dims3()?;
+    let (num_sequences, max_pages) = block_tables.dims2()?;
+    if batch == 0
+        || batch > num_sequences
+        || positions.dim(0)? != batch
+        || positions.dtype() != DType::I64
+        || cache_head_dim != head_dim
+        || cache.dim(0)? != num_blocks
+        || compress_ratio == 0
+        || groups.dtype() != cache.dtype()
+        || !groups.device().same_device(cache.device())
+    {
+        candle_core::bail!("QSA graph paged store received invalid dimensions");
+    }
+    let page_size = groups_per_page
+        .checked_mul(compress_ratio)
+        .ok_or_else(|| candle_core::Error::Msg("QSA page size overflow".into()))?;
+    let groups = groups.contiguous()?;
+    let positions = positions.contiguous()?;
+    let cache = cache.contiguous()?;
+    let block_tables = if block_tables.dtype() == DType::U32 {
+        block_tables.contiguous()?
+    } else {
+        block_tables.to_dtype(DType::U32)?.contiguous()?
+    };
+    let dtype = dtype_code(groups.dtype())?;
+    let stream = get_cuda_stream(groups.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_store_groups_paged(
+            get_cuda_ptr(&groups)?,
+            get_cuda_ptr_mut(&cache)?,
+            get_cuda_i64_ptr(&positions)?,
+            get_cuda_ptr(&block_tables)? as *const i32,
+            batch as i32,
+            max_pages as i32,
+            page_size as i32,
+            compress_ratio as i32,
+            head_dim as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA graph paged store CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
+/// Store completed prefill groups using device positions, query offsets, and
+/// paged block tables.
+#[cfg(feature = "cuda")]
+pub fn qsa_store_groups_prefill_paged(
+    groups: &Tensor,
+    cache: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: &Tensor,
+    block_tables: &Tensor,
+    compress_ratio: usize,
+) -> Result<()> {
+    let (rows, head_dim) = groups.dims2()?;
+    let (num_blocks, groups_per_page, cache_head_dim) = cache.dims3()?;
+    let (num_sequences, max_pages) = block_tables.dims2()?;
+    if rows == 0
+        || positions.dim(0)? != rows
+        || cu_seqlens_q.dim(0)? != num_sequences + 1
+        || positions.dtype() != DType::I64
+        || cu_seqlens_q.dtype() != DType::U32
+        || cache_head_dim != head_dim
+        || cache.dim(0)? != num_blocks
+        || compress_ratio == 0
+        || groups.dtype() != cache.dtype()
+        || !groups.device().same_device(cache.device())
+        || !groups.device().same_device(positions.device())
+        || !groups.device().same_device(cu_seqlens_q.device())
+        || !groups.device().same_device(block_tables.device())
+    {
+        candle_core::bail!("QSA prefill paged store received invalid dimensions");
+    }
+    let page_size = groups_per_page
+        .checked_mul(compress_ratio)
+        .ok_or_else(|| candle_core::Error::Msg("QSA page size overflow".into()))?;
+    let groups = groups.contiguous()?;
+    let positions = positions.contiguous()?;
+    let cu_seqlens_q = cu_seqlens_q.contiguous()?;
+    let cache = cache.contiguous()?;
+    let block_tables = if block_tables.dtype() == DType::U32 {
+        block_tables.contiguous()?
+    } else {
+        block_tables.to_dtype(DType::U32)?.contiguous()?
+    };
+    let dtype = dtype_code(groups.dtype())?;
+    let stream = get_cuda_stream(groups.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_store_groups_prefill_paged(
+            get_cuda_ptr(&groups)?,
+            get_cuda_ptr_mut(&cache)?,
+            get_cuda_i64_ptr(&positions)?,
+            get_cuda_ptr(&cu_seqlens_q)? as *const i32,
+            get_cuda_ptr(&block_tables)? as *const i32,
+            rows as i32,
+            num_sequences as i32,
+            max_pages as i32,
+            page_size as i32,
+            compress_ratio as i32,
+            head_dim as i32,
+            dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA prefill paged store CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
+/// Mask future compressed groups in QSA index scores in-place.
+#[cfg(feature = "cuda")]
+pub fn qsa_mask_scores(scores: &Tensor, visible_groups: &Tensor) -> Result<()> {
+    let (rows, groups) = scores.dims2()?;
+    if scores.dtype() != DType::F32 || visible_groups.dim(0)? != rows {
+        candle_core::bail!("QSA score-mask shape or dtype mismatch");
+    }
+    if !scores.is_contiguous() {
+        candle_core::bail!("QSA score-mask expects contiguous scores");
+    }
+    let visible = if visible_groups.dtype() == DType::U32 {
+        visible_groups.contiguous()?
+    } else {
+        visible_groups.to_dtype(DType::U32)?.contiguous()?
+    };
+    let stream = get_cuda_stream(scores.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_mask_scores(
+            get_cuda_ptr_mut(scores)? as *mut f32,
+            get_cuda_ptr(&visible)? as *const i32,
+            rows as i32,
+            groups as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_mask_scores CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
+/// Mask future groups using the query-position tensor directly.
+#[cfg(feature = "cuda")]
+pub fn qsa_mask_scores_positions(
+    scores: &Tensor,
+    positions: &Tensor,
+    compress_ratio: usize,
+) -> Result<()> {
+    let (rows, groups) = scores.dims2()?;
+    if scores.dtype() != DType::F32
+        || positions.dim(0)? != rows
+        || positions.dtype() != DType::I64
+        || compress_ratio == 0
+        || !scores.device().same_device(positions.device())
+    {
+        candle_core::bail!("QSA position score-mask shape or dtype mismatch");
+    }
+    if !scores.is_contiguous() {
+        candle_core::bail!("QSA score-mask expects contiguous scores");
+    }
+    let positions = positions.contiguous()?;
+    let stream = get_cuda_stream(scores.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_mask_scores_positions(
+            get_cuda_ptr_mut(scores)? as *mut f32,
+            get_cuda_i64_ptr(&positions)?,
+            rows as i32,
+            groups as i32,
+            compress_ratio as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_mask_scores_positions CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
+/// Select group IDs for each QSA query row. Scores are modified in-place by
+/// `qsa_mask_scores` first so top-k cannot select future groups.
+#[cfg(feature = "cuda")]
+pub fn qsa_select_topk(scores: &Tensor, topk: usize) -> Result<Tensor> {
+    let (rows, groups) = scores.dims2()?;
+    if scores.dtype() != DType::F32 || topk == 0 || topk > groups {
+        candle_core::bail!("QSA top-k expects F32 [rows, groups] scores and 0 < k <= groups");
+    }
+    let scores = scores.contiguous()?;
+    let indices = Tensor::zeros((rows, topk), DType::U32, scores.device())?;
+    let dev = scores.device().as_cuda_device()?;
+    let stream = *dev.cu_stream() as i64;
+    let ret = unsafe {
+        crate::kernels::ffi::fast_topk_select(
+            get_cuda_ptr(&scores)? as *const f32,
+            get_cuda_ptr_mut(&indices)? as *mut i32,
+            rows as i32,
+            groups as i32,
+            topk as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA fast top-k CUDA error: {}", ret);
+    }
+    Ok(indices)
+}
+
+/// Exact QSA sparse attention over the existing paged KV cache.
+#[cfg(feature = "cuda")]
+pub fn qsa_sparse_attention(
+    query: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    selected_groups: &Tensor,
+    positions: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    cu_seqlens_q: Option<&Tensor>,
+    k_scales: Option<&Tensor>,
+    v_scales: Option<&Tensor>,
+    num_kv_heads: usize,
+    compress_ratio: usize,
+    softmax_scale: f32,
+    is_prefill: bool,
+) -> Result<Tensor> {
+    let (rows, num_heads, head_dim) = query.dims3()?;
+    let (num_seqs, max_pages) = block_tables.dims2()?;
+    let page_size = key_cache.dim(1)?;
+    let topk = selected_groups.dim(1)?;
+    if rows == 0 || num_seqs == 0 || topk == 0 || compress_ratio == 0 {
+        candle_core::bail!("QSA sparse attention received empty or invalid dimensions");
+    }
+    if key_cache.dims().len() != 4 || value_cache.dims().len() != 4 {
+        candle_core::bail!(
+            "QSA sparse attention requires Flash KV pages [blocks, page, heads, dim]"
+        );
+    }
+    if key_cache.dim(0)? != value_cache.dim(0)?
+        || key_cache.dim(1)? != value_cache.dim(1)?
+        || key_cache.dim(2)? != num_kv_heads
+        || value_cache.dim(2)? != num_kv_heads
+        || key_cache.dim(3)? != head_dim
+        || value_cache.dim(3)? != head_dim
+        || num_heads % num_kv_heads != 0
+    {
+        candle_core::bail!("QSA sparse attention KV cache shape mismatch");
+    }
+    let query = query.contiguous()?;
+    let indices = if selected_groups.dtype() == DType::U32 {
+        selected_groups.contiguous()?
+    } else {
+        selected_groups.to_dtype(DType::U32)?.contiguous()?
+    };
+    let positions = if positions.dtype() == DType::U32 {
+        positions.contiguous()?
+    } else {
+        positions.to_dtype(DType::U32)?.contiguous()?
+    };
+    let block_tables = if block_tables.dtype() == DType::U32 {
+        block_tables.contiguous()?
+    } else {
+        block_tables.to_dtype(DType::U32)?.contiguous()?
+    };
+    let context_lens = if context_lens.dtype() == DType::U32 {
+        context_lens.contiguous()?
+    } else {
+        context_lens.to_dtype(DType::U32)?.contiguous()?
+    };
+    let cu_seqlens_q = cu_seqlens_q
+        .map(|t| {
+            if t.dtype() == DType::U32 {
+                t.contiguous()
+            } else {
+                t.to_dtype(DType::U32)?.contiguous()
+            }
+        })
+        .transpose()?;
+
+    let query_dtype = dtype_code(query.dtype())?;
+    let cache_dtype = match key_cache.dtype() {
+        DType::BF16 => 0,
+        DType::F16 => 1,
+        DType::F32 => 2,
+        DType::U8 | DType::F8E4M3 => 3,
+        other => candle_core::bail!("QSA sparse attention unsupported KV cache dtype {other:?}"),
+    };
+    if value_cache.dtype() != key_cache.dtype() {
+        candle_core::bail!("QSA sparse attention K/V cache dtypes differ");
+    }
+    let output = Tensor::zeros((rows, num_heads, head_dim), query.dtype(), query.device())?;
+    // Decode has only one query row per request and otherwise launches very
+    // few CTAs on large GPUs. Split its selected-token set across blocks and
+    // merge the partial online-softmax states; prefill already has enough rows
+    // to occupy the device and keeps a single exact pass per row/head.
+    // Fewer CTAs are launched when a CTA shares a KV tile across a GQA group,
+    // so use finer decode splits to keep enough SMs active. The ungrouped path
+    // retains the larger split to amortize its independent KV loads.
+    let split_size = if head_dim <= 256
+        && num_heads % num_kv_heads == 0
+        && num_heads / num_kv_heads > 1
+        && num_heads / num_kv_heads <= 8
+    {
+        32usize
+    } else {
+        256usize
+    };
+    let selected_token_bound = topk
+        .checked_mul(compress_ratio)
+        .and_then(|n| n.checked_add(compress_ratio.saturating_sub(1)))
+        .ok_or_else(|| candle_core::Error::Msg("QSA selected-token bound overflow".into()))?;
+    let num_splits = if !is_prefill && head_dim <= 256 && selected_token_bound > split_size {
+        selected_token_bound.div_ceil(split_size)
+    } else {
+        1
+    };
+    let partials = if num_splits > 1 {
+        Some(Tensor::zeros(
+            (rows, num_heads, num_splits, head_dim + 2),
+            DType::F32,
+            query.device(),
+        )?)
+    } else {
+        None
+    };
+    let stream = get_cuda_stream(query.device())?;
+    let cu_seqlens_ptr = cu_seqlens_q
+        .as_ref()
+        .map(get_cuda_ptr)
+        .transpose()?
+        .map(|p| p as *const i32)
+        .unwrap_or(std::ptr::null());
+    let k_scales_ptr = k_scales
+        .map(get_cuda_ptr)
+        .transpose()?
+        .map(|p| p as *const f32)
+        .unwrap_or(std::ptr::null());
+    let v_scales_ptr = v_scales
+        .map(get_cuda_ptr)
+        .transpose()?
+        .map(|p| p as *const f32)
+        .unwrap_or(std::ptr::null());
+    let partials_ptr = partials
+        .as_ref()
+        .map(get_cuda_ptr_mut)
+        .transpose()?
+        .map(|p| p as *mut f32)
+        .unwrap_or(std::ptr::null_mut());
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_sparse_attention(
+            get_cuda_ptr(&query)?,
+            get_cuda_ptr(key_cache)?,
+            get_cuda_ptr(value_cache)?,
+            get_cuda_ptr(&block_tables)? as *const i32,
+            get_cuda_ptr(&context_lens)? as *const i32,
+            cu_seqlens_ptr,
+            get_cuda_ptr(&positions)? as *const i32,
+            get_cuda_ptr(&indices)? as *const i32,
+            k_scales_ptr,
+            v_scales_ptr,
+            get_cuda_ptr_mut(&output)?,
+            partials_ptr,
+            rows as i32,
+            num_seqs as i32,
+            num_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            page_size as i32,
+            max_pages as i32,
+            topk as i32,
+            compress_ratio as i32,
+            query_dtype,
+            cache_dtype,
+            if is_prefill { 1 } else { 0 },
+            num_splits as i32,
+            split_size as i32,
+            softmax_scale,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA sparse attention CUDA error: {}", ret);
+    }
+    Ok(output)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_store_groups(_groups: &Tensor, _cache: &Tensor, _destinations: &Tensor) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA cache operations require cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_gather_groups(_cache: &Tensor, _sources: &Tensor, _head_dim: usize) -> Result<Tensor> {
+    candle_core::bail!("Qwen4 QSA cache operations require cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_select_decode_paged(
+    _query: &Tensor,
+    _cache: &Tensor,
+    _block_tables: &Tensor,
+    _position: &Tensor,
+    _sequence_index: usize,
+    _compress_ratio: usize,
+    _topk: usize,
+) -> Result<Tensor> {
+    candle_core::bail!("Qwen4 QSA decode selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_mask_scores(_scores: &Tensor, _visible_groups: &Tensor) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_select_topk(_scores: &Tensor, _topk: usize) -> Result<Tensor> {
+    candle_core::bail!("Qwen4 QSA selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_sparse_attention(
+    _query: &Tensor,
+    _key_cache: &Tensor,
+    _value_cache: &Tensor,
+    _selected_groups: &Tensor,
+    _positions: &Tensor,
+    _block_tables: &Tensor,
+    _context_lens: &Tensor,
+    _cu_seqlens_q: Option<&Tensor>,
+    _k_scales: Option<&Tensor>,
+    _v_scales: Option<&Tensor>,
+    _num_kv_heads: usize,
+    _compress_ratio: usize,
+    _softmax_scale: f32,
+    _is_prefill: bool,
+) -> Result<Tensor> {
+    candle_core::bail!("Qwen4 QSA sparse attention requires cuda feature")
+}
+
+/// Graph-safe single-token update for the Qwen4 PLE dilated causal conv.
+/// `conv_state` is [capacity, (kernel_size - 1) * dilation, channels].
+#[cfg(feature = "cuda")]
+pub fn ple_conv_update_slots(
+    input: &Tensor,
+    weights: &Tensor,
+    conv_state: &mut Tensor,
+    slots: &Tensor,
+    dilation: usize,
+) -> Result<Tensor> {
+    let (batch, channels) = input.dims2()?;
+    let (weight_channels, kernel_size) = weights.dims2()?;
+    let (capacity, state_len, state_channels) = conv_state.dims3()?;
+    if input.dtype() != conv_state.dtype() {
+        candle_core::bail!(
+            "qwen4 PLE conv state dtype mismatch: input={:?}, state={:?}",
+            input.dtype(),
+            conv_state.dtype()
+        );
+    }
+    if weights.dtype() != DType::F32
+        || weight_channels != channels
+        || state_channels != channels
+        || slots.dim(0)? != batch
+        || state_len != (kernel_size - 1) * dilation
+        || slots.dtype() != DType::I64
+        || !slots.device().same_device(input.device())
+        || !weights.device().same_device(input.device())
+        || !conv_state.device().same_device(input.device())
+    {
+        candle_core::bail!(
+            "qwen4 PLE conv shape/device mismatch: input={:?}, weights={:?}, state={:?}, slots={:?}, capacity={capacity}",
+            input.shape(),
+            weights.shape(),
+            conv_state.shape(),
+            slots.shape()
+        );
+    }
+    if batch == 0 {
+        return Tensor::zeros_like(input);
+    }
+    let device = input.device();
+    let dcode = dtype_code(input.dtype())?;
+    let output = Tensor::zeros(input.shape(), input.dtype(), device)?;
+    let input_c = input.contiguous()?;
+    let weights_c = weights.contiguous()?;
+    let slots_c = slots.contiguous()?;
+    let stream = get_cuda_stream(device)?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_ple_conv_update_slots(
+            get_cuda_ptr(&input_c)?,
+            get_cuda_ptr(&weights_c)? as *const f32,
+            get_cuda_ptr_mut(conv_state)?,
+            get_cuda_i64_ptr(&slots_c)?,
+            get_cuda_ptr_mut(&output)?,
+            batch as i32,
+            channels as i32,
+            kernel_size as i32,
+            dilation as i32,
+            state_len as i32,
+            dcode,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_ple_conv_update_slots CUDA error: {ret}");
+    }
+    Ok(output)
+}
+
 #[cfg(not(feature = "cuda"))]
 pub fn hc_read(
     _hyper_input: &Tensor,
@@ -306,4 +1165,15 @@ pub fn qsa_indexer_mask(
     _eps: f32,
 ) -> Result<Tensor> {
     candle_core::bail!("qwen4 qsa_indexer_mask requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn ple_conv_update_slots(
+    _input: &Tensor,
+    _weights: &Tensor,
+    _conv_state: &mut Tensor,
+    _slots: &Tensor,
+    _dilation: usize,
+) -> Result<Tensor> {
+    candle_core::bail!("qwen4 PLE conv requires cuda feature")
 }

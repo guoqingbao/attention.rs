@@ -459,6 +459,89 @@ impl PagedAttention {
         Ok(())
     }
 
+    /// Store current K/V rows in the regular paged cache, then run Qwen4's
+    /// block-indexed sparse attention over that cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_qsa_sparse(
+        &self,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        selected_groups: &Tensor,
+        positions: &Tensor,
+        input_metadata: &InputMetadata,
+        compress_ratio: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        _softcapping: Option<f64>,
+    ) -> Result<Tensor> {
+        let (q_batch, k_batch, v_batch, num_heads, kv_heads, q_head_dim) =
+            Self::batch_major_qkv(query, key, value)?;
+        if kv_heads != num_kv_heads || q_head_dim != head_dim {
+            candle_core::bail!(
+                "Qwen4 QSA projection shape mismatch: q heads={num_heads}, kv heads={kv_heads}, head dim={q_head_dim}"
+            );
+        }
+        let q = q_batch
+            .transpose(1, 2)?
+            .reshape(((), num_heads, q_head_dim))?;
+        let k = k_batch
+            .transpose(1, 2)?
+            .reshape(((), kv_heads, q_head_dim))?;
+        let v = v_batch
+            .transpose(1, 2)?
+            .reshape(((), kv_heads, q_head_dim))?;
+        let slot_mapping = input_metadata.slot_mapping.flatten_all()?;
+
+        #[cfg(feature = "flash")]
+        {
+            let is_fp8_kv = self.k_scale.is_some();
+            if !is_fp8_kv {
+                self.maybe_update_kv_scales(&k, &v)?;
+            }
+            crate::flash::flash_reshape_and_cache(
+                &k,
+                &v,
+                key_cache,
+                value_cache,
+                self.k_scale.as_ref(),
+                self.v_scale.as_ref(),
+                &slot_mapping,
+            )?;
+        }
+        #[cfg(not(feature = "flash"))]
+        {
+            let _ = (&slot_mapping, &k, &v);
+            candle_core::bail!("Qwen4 QSA sparse attention requires the flash paged-cache layout");
+        }
+
+        let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA requires paged block tables".into())
+        })?;
+        let context_lens = input_metadata
+            .context_lens
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Qwen4 QSA requires context lengths".into()))?;
+        crate::qwen4::qsa_sparse_attention(
+            &q,
+            key_cache,
+            value_cache,
+            selected_groups,
+            positions,
+            block_tables,
+            context_lens,
+            input_metadata.cu_seqlens_q.as_ref(),
+            self.k_scale.as_ref(),
+            self.v_scale.as_ref(),
+            num_kv_heads,
+            compress_ratio,
+            self.scale,
+            input_metadata.is_prefill,
+        )
+    }
+
     pub fn new(
         num_attention_heads: usize,
         head_dim: usize,

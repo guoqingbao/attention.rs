@@ -141,6 +141,69 @@ __device__ __forceinline__ uint32_t float_to_sortable(float f) {
     return u ^ mask;
 }
 
+__device__ __forceinline__ bool topk_before_desc(
+    float score_a, int index_a, float score_b, int index_b) {
+    return score_a > score_b || (score_a == score_b && index_a < index_b);
+}
+
+__global__ void fast_topk_sort_selected_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ indices,
+    const int seq_len,
+    const int topk,
+    const int sort_len) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row_scores = scores + (int64_t)row * seq_len;
+    int32_t* row_indices = indices + (int64_t)row * topk;
+
+    extern __shared__ char smem_raw[];
+    float* s_scores = reinterpret_cast<float*>(smem_raw);
+    int* s_indices = reinterpret_cast<int*>(s_scores + sort_len);
+
+    for (int i = tid; i < sort_len; i += blockDim.x) {
+        const bool valid = i < topk;
+        const int index = valid ? row_indices[i] : -1;
+        s_indices[i] = valid ? index : 0x7fffffff;
+        s_scores[i] = valid && index >= 0 ? row_scores[index] : -FLT_MAX;
+    }
+    __syncthreads();
+
+    // Bitonic sorting network. Its comparator matches the legacy selector:
+    // higher score first, then lower group index for exact ties.
+    for (int width = 2; width <= sort_len; width <<= 1) {
+        for (int stride = width >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < sort_len; i += blockDim.x) {
+                const int partner = i ^ stride;
+                if (partner > i) {
+                    const bool ascending = (i & width) == 0;
+                    const bool i_before = topk_before_desc(
+                        s_scores[i], s_indices[i],
+                        s_scores[partner], s_indices[partner]);
+                    const bool partner_before = topk_before_desc(
+                        s_scores[partner], s_indices[partner],
+                        s_scores[i], s_indices[i]);
+                    const bool swap = ascending
+                        ? (!i_before && partner_before)
+                        : (i_before && !partner_before);
+                    if (swap) {
+                        const float score = s_scores[i];
+                        const int index = s_indices[i];
+                        s_scores[i] = s_scores[partner];
+                        s_indices[i] = s_indices[partner];
+                        s_scores[partner] = score;
+                        s_indices[partner] = index;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < topk; i += blockDim.x)
+        row_indices[i] = s_indices[i];
+}
+
 __global__ void fast_topk_radix_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ indices_out,
@@ -155,7 +218,10 @@ __global__ void fast_topk_radix_kernel(
     constexpr int NUM_WARPS = TOPK_NUM_THREADS / TOPK_WARP_SIZE;
 
     extern __shared__ char smem_raw[];
-    int* s_count = reinterpret_cast<int*>(smem_raw);  // [NUM_WARPS] for reduction
+    int* s_count = reinterpret_cast<int*>(smem_raw);  // [TOPK_NUM_THREADS]
+    int* s_equal_count = s_count + TOPK_NUM_THREADS;
+    int* s_equal_prefix = s_equal_count + TOPK_NUM_THREADS;
+    int* s_state = s_equal_prefix + TOPK_NUM_THREADS;
 
     // Radix select: find the threshold value (the k-th largest)
     // Process bits from MSB (bit 31) to LSB (bit 0)
@@ -209,34 +275,50 @@ __global__ void fast_topk_radix_kernel(
         __syncthreads();
     }
 
-    // Now prefix_val defines the threshold: elements with
-    // float_to_sortable(score) >= prefix_val are in the top-k.
-    // Collect their indices.
-    // Use atomic counter in shared memory for output position
-    if (tid == 0) s_count[0] = 0;
+    // Keep tie handling deterministic. The argmax path picks the lowest
+    // index when scores tie; preserving that matters for QSA rows with many
+    // zero scores. Above-threshold candidates can be emitted in any order,
+    // while threshold ties are selected by ascending index.
+    uint32_t threshold_sortable = prefix_val;
+    const int per_thread = (seq_len + TOPK_NUM_THREADS - 1) / TOPK_NUM_THREADS;
+    const int begin = tid * per_thread;
+    const int end = min(seq_len, begin + per_thread);
+    int local_greater = 0;
+    int local_equal = 0;
+    for (int i = begin; i < end; ++i) {
+        uint32_t sv = float_to_sortable(batch_scores[i]);
+        local_greater += sv > threshold_sortable;
+        local_equal += sv == threshold_sortable;
+    }
+    s_count[tid] = local_greater;
+    s_equal_count[tid] = local_equal;
     __syncthreads();
 
-    float threshold = __uint_as_float(
-        (prefix_val >> 31) ? (prefix_val ^ 0xFFFFFFFF) : (prefix_val ^ 0x80000000));
-    // Simpler: just compare sortable values
-    uint32_t threshold_sortable = prefix_val;
-
-    for (int i = tid; i < seq_len; i += TOPK_NUM_THREADS) {
-        uint32_t sv = float_to_sortable(batch_scores[i]);
-        if (sv >= threshold_sortable) {
-            int pos = atomicAdd(s_count, 1);
-            if (pos < topk) {
-                batch_out[pos] = i;
-            }
+    if (tid == 0) {
+        int greater_total = 0;
+        int equal_total = 0;
+        for (int t = 0; t < TOPK_NUM_THREADS; ++t) {
+            greater_total += s_count[t];
+            s_equal_prefix[t] = equal_total;
+            equal_total += s_equal_count[t];
         }
+        s_state[0] = greater_total;
+        s_state[1] = topk - greater_total;
+        s_state[2] = 0;
     }
     __syncthreads();
 
-    // If we collected fewer than topk (due to ties at threshold),
-    // fill remaining with elements exactly at threshold
-    int collected = min(s_count[0], topk);
-    for (int i = collected + tid; i < topk; i += TOPK_NUM_THREADS) {
-        batch_out[i] = -1;
+    int local_equal_rank = 0;
+    for (int i = begin; i < end; ++i) {
+        const uint32_t sv = float_to_sortable(batch_scores[i]);
+        if (sv > threshold_sortable) {
+            const int out = atomicAdd(&s_state[2], 1);
+            if (out < s_state[0]) batch_out[out] = i;
+        } else if (sv == threshold_sortable) {
+            const int tie_rank = s_equal_prefix[tid] + local_equal_rank++;
+            if (tie_rank < s_state[1])
+                batch_out[s_state[0] + tie_rank] = i;
+        }
     }
 }
 
@@ -261,22 +343,36 @@ cudaError_t fast_topk_select(
 
     const cudaStream_t stream = (cudaStream_t)stream_;
 
-    // Small arrays: use bitonic/argmax approach (fits in shared memory)
+    // Repeated argmax is efficient only for small k. QSA requests up to 512
+    // groups; rescanning the row once per selected group becomes the dominant
+    // cost even when the score row is only a few thousand entries. Use the
+    // radix threshold selector for those rows and keep argmax for small-k
+    // callers (such as MoE routing).
     size_t bitonic_smem = seq_len * (sizeof(float) + sizeof(int)) +
                           2 * TOPK_NUM_THREADS * sizeof(float);
-    if (bitonic_smem <= 48 * 1024 && seq_len <= 4096) {
+    if (topk < 64 && bitonic_smem <= 48 * 1024 && seq_len <= 4096) {
         dim3 grid(batch);
         dim3 block(TOPK_NUM_THREADS);
         fast_topk_bitonic_kernel<<<grid, block, bitonic_smem, stream>>>(
             scores, indices_out, seq_len, topk);
     } else {
         // Large arrays: radix-based selection
-        constexpr int NUM_WARPS = TOPK_NUM_THREADS / TOPK_WARP_SIZE;
-        size_t radix_smem = (NUM_WARPS + 1) * sizeof(int) + sizeof(float);
+        size_t radix_smem =
+            (3 * TOPK_NUM_THREADS + 4) * sizeof(int);
         dim3 grid(batch);
         dim3 block(TOPK_NUM_THREADS);
         fast_topk_radix_kernel<<<grid, block, radix_smem, stream>>>(
             scores, indices_out, seq_len, topk);
+        cudaError_t radix_status = cudaGetLastError();
+        if (radix_status != cudaSuccess) return radix_status;
+
+        if (topk >= 64) {
+            int sort_len = 1;
+            while (sort_len < topk) sort_len <<= 1;
+            const size_t sort_smem = sort_len * (sizeof(float) + sizeof(int));
+            fast_topk_sort_selected_kernel<<<batch, TOPK_NUM_THREADS, sort_smem, stream>>>(
+                scores, indices_out, seq_len, topk, sort_len);
+        }
     }
 
     return cudaGetLastError();
