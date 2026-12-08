@@ -151,18 +151,23 @@ __global__ void fast_topk_sort_selected_kernel(
     int32_t* __restrict__ indices,
     const int seq_len,
     const int topk,
-    const int sort_len) {
+    const int sort_len,
+    const int64_t* __restrict__ positions,
+    const int compress_ratio) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const float* row_scores = scores + (int64_t)row * seq_len;
     int32_t* row_indices = indices + (int64_t)row * topk;
+    const int valid_topk = positions == nullptr
+        ? topk
+        : max(0, min(topk, (int)((positions[row] + 1) / compress_ratio)));
 
     extern __shared__ char smem_raw[];
     float* s_scores = reinterpret_cast<float*>(smem_raw);
     int* s_indices = reinterpret_cast<int*>(s_scores + sort_len);
 
     for (int i = tid; i < sort_len; i += blockDim.x) {
-        const bool valid = i < topk;
+        const bool valid = i < valid_topk;
         const int index = valid ? row_indices[i] : -1;
         s_indices[i] = valid ? index : 0x7fffffff;
         s_scores[i] = valid && index >= 0 ? row_scores[index] : -FLT_MAX;
@@ -208,12 +213,24 @@ __global__ void fast_topk_radix_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ indices_out,
     const int seq_len,
-    const int topk) {
+    const int topk,
+    const int64_t* __restrict__ positions,
+    const int compress_ratio) {
 
     const int batch_idx = blockIdx.x;
     const int tid = threadIdx.x;
     const float* batch_scores = scores + (int64_t)batch_idx * seq_len;
     int32_t* batch_out = indices_out + (int64_t)batch_idx * topk;
+
+    const int valid_len = positions == nullptr
+        ? seq_len
+        : max(0, min(seq_len, (int)((positions[batch_idx] + 1) / compress_ratio)));
+    const int effective_topk = min(topk, valid_len);
+    if (valid_len == 0) {
+        for (int i = tid; i < topk; i += TOPK_NUM_THREADS)
+            batch_out[i] = 0;
+        return;
+    }
 
     constexpr int NUM_WARPS = TOPK_NUM_THREADS / TOPK_WARP_SIZE;
 
@@ -230,14 +247,14 @@ __global__ void fast_topk_radix_kernel(
 
     uint32_t prefix = 0;       // accumulated prefix mask
     uint32_t prefix_val = 0;   // accumulated prefix value
-    int remaining_k = topk;
+    int remaining_k = effective_topk;
 
     for (int bit = 31; bit >= 0 && remaining_k > 0; --bit) {
         uint32_t bit_mask = 1u << bit;
 
         // Count elements matching current prefix that have this bit = 1
         int local_count = 0;
-        for (int i = tid; i < seq_len; i += TOPK_NUM_THREADS) {
+        for (int i = tid; i < valid_len; i += TOPK_NUM_THREADS) {
             uint32_t sv = float_to_sortable(batch_scores[i]);
             if ((sv & prefix) == prefix_val) {
                 if (sv & bit_mask) local_count++;
@@ -280,9 +297,9 @@ __global__ void fast_topk_radix_kernel(
     // zero scores. Above-threshold candidates can be emitted in any order,
     // while threshold ties are selected by ascending index.
     uint32_t threshold_sortable = prefix_val;
-    const int per_thread = (seq_len + TOPK_NUM_THREADS - 1) / TOPK_NUM_THREADS;
+    const int per_thread = (valid_len + TOPK_NUM_THREADS - 1) / TOPK_NUM_THREADS;
     const int begin = tid * per_thread;
-    const int end = min(seq_len, begin + per_thread);
+    const int end = min(valid_len, begin + per_thread);
     int local_greater = 0;
     int local_equal = 0;
     for (int i = begin; i < end; ++i) {
@@ -303,7 +320,7 @@ __global__ void fast_topk_radix_kernel(
             equal_total += s_equal_count[t];
         }
         s_state[0] = greater_total;
-        s_state[1] = topk - greater_total;
+        s_state[1] = effective_topk - greater_total;
         s_state[2] = 0;
     }
     __syncthreads();
@@ -320,6 +337,9 @@ __global__ void fast_topk_radix_kernel(
                 batch_out[s_state[0] + tie_rank] = i;
         }
     }
+
+    for (int i = effective_topk + tid; i < topk; i += TOPK_NUM_THREADS)
+        batch_out[i] = 0;
 }
 
 
@@ -362,7 +382,7 @@ cudaError_t fast_topk_select(
         dim3 grid(batch);
         dim3 block(TOPK_NUM_THREADS);
         fast_topk_radix_kernel<<<grid, block, radix_smem, stream>>>(
-            scores, indices_out, seq_len, topk);
+            scores, indices_out, seq_len, topk, nullptr, 1);
         cudaError_t radix_status = cudaGetLastError();
         if (radix_status != cudaSuccess) return radix_status;
 
@@ -371,10 +391,39 @@ cudaError_t fast_topk_select(
             while (sort_len < topk) sort_len <<= 1;
             const size_t sort_smem = sort_len * (sizeof(float) + sizeof(int));
             fast_topk_sort_selected_kernel<<<batch, TOPK_NUM_THREADS, sort_smem, stream>>>(
-                scores, indices_out, seq_len, topk, sort_len);
+                scores, indices_out, seq_len, topk, sort_len, nullptr, 1);
         }
     }
 
+    return cudaGetLastError();
+}
+
+cudaError_t fast_topk_select_with_positions(
+    const float* scores,
+    int32_t* indices_out,
+    int batch,
+    int max_seq_len,
+    int topk,
+    const int64_t* positions,
+    int compress_ratio,
+    int64_t stream_) {
+    if (scores == nullptr || indices_out == nullptr || positions == nullptr ||
+        batch <= 0 || max_seq_len <= 0 || topk <= 0 || compress_ratio <= 0)
+        return cudaErrorInvalidValue;
+
+    const cudaStream_t stream = (cudaStream_t)stream_;
+    const size_t radix_smem = (3 * TOPK_NUM_THREADS + 4) * sizeof(int);
+    fast_topk_radix_kernel<<<batch, TOPK_NUM_THREADS, radix_smem, stream>>>(
+        scores, indices_out, max_seq_len, topk, positions, compress_ratio);
+    cudaError_t radix_status = cudaGetLastError();
+    if (radix_status != cudaSuccess) return radix_status;
+
+    int sort_len = 1;
+    while (sort_len < topk) sort_len <<= 1;
+    const size_t sort_smem = sort_len * (sizeof(float) + sizeof(int));
+    fast_topk_sort_selected_kernel<<<batch, TOPK_NUM_THREADS, sort_smem, stream>>>(
+        scores, indices_out, max_seq_len, topk, sort_len, positions,
+        compress_ratio);
     return cudaGetLastError();
 }
 

@@ -238,6 +238,8 @@ extern "C" int qwen4_qsa_indexer_mask(
 // Fixed-capacity decode scorer used by eager execution and CUDA graphs. The
 // page-table width fixes the launch shape; the device position masks groups
 // beyond the live context without shape-dependent host metadata.
+constexpr int kQsaDecodeMaxGrid = 2048;
+
 template <typename T>
 __global__ void qwen4_qsa_decode_scores_kernel(
     const T* __restrict__ q,
@@ -253,52 +255,49 @@ __global__ void qwen4_qsa_decode_scores_kernel(
     int n_heads,
     int head_dim,
     float score_scale) {
-  const int group = blockIdx.x;
-  if (group >= group_capacity) return;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int pos = static_cast<int>(positions[0]);
   const int visible_groups = pos < 0 ? 0 : (pos + 1) / compress_ratio;
-  if (group >= visible_groups) {
-    if (tid == 0) scores[group] = -FLT_MAX;
-    return;
-  }
   const int groups_per_page = page_size / compress_ratio;
-  const int token_pos = group * compress_ratio;
-  const int page = token_pos / page_size;
-  int physical = -1;
-  if (page < max_pages)
-    physical = block_tables[(int64_t)sequence_index * max_pages + page];
-  if (physical < 0) {
-    if (tid == 0) scores[group] = -FLT_MAX;
-    return;
-  }
-  const int within_page = (token_pos % page_size) / compress_ratio;
-  const int64_t key_base =
-      ((int64_t)physical * groups_per_page + within_page) * head_dim;
-
   __shared__ float warp_sums[4 * 4];
-  for (int head = 0; head < n_heads; ++head) {
-    float dot = 0.0f;
-    for (int dim = tid; dim < head_dim; dim += blockDim.x) {
-      const float qv = qsa_to_f32(q[(int64_t)head * head_dim + dim]);
-      const float kv = qsa_to_f32(cache[key_base + dim]);
-      dot += qv * kv;
+  const int group_limit = min(group_capacity, visible_groups);
+  for (int group = blockIdx.x; group < group_limit; group += gridDim.x) {
+    const int token_pos = group * compress_ratio;
+    const int page = token_pos / page_size;
+    int physical = -1;
+    if (page < max_pages)
+      physical = block_tables[(int64_t)sequence_index * max_pages + page];
+    if (physical < 0) {
+      if (tid == 0) scores[group] = -FLT_MAX;
+      continue;
     }
-    for (int mask = 16; mask > 0; mask >>= 1)
-      dot += __shfl_down_sync(0xffffffff, dot, mask);
-    if (lane == 0) warp_sums[head * 4 + warp] = dot;
-  }
-  __syncthreads();
-  if (tid == 0) {
-    float score = 0.0f;
+
+    const int within_page = (token_pos % page_size) / compress_ratio;
+    const int64_t key_base =
+        ((int64_t)physical * groups_per_page + within_page) * head_dim;
     for (int head = 0; head < n_heads; ++head) {
       float dot = 0.0f;
-      for (int w = 0; w < 4; ++w) dot += warp_sums[head * 4 + w];
-      score += relu(dot);
+      for (int dim = tid; dim < head_dim; dim += blockDim.x) {
+        const float qv = qsa_to_f32(q[(int64_t)head * head_dim + dim]);
+        const float kv = qsa_to_f32(cache[key_base + dim]);
+        dot += qv * kv;
+      }
+      for (int mask = 16; mask > 0; mask >>= 1)
+        dot += __shfl_down_sync(0xffffffff, dot, mask);
+      if (lane == 0) warp_sums[head * 4 + warp] = dot;
     }
-    scores[group] = score * score_scale;
+    __syncthreads();
+    if (tid == 0) {
+      float score = 0.0f;
+      for (int head = 0; head < n_heads; ++head) {
+        float dot = 0.0f;
+        for (int w = 0; w < 4; ++w) dot += warp_sums[head * 4 + w];
+        score += relu(dot);
+      }
+      scores[group] = score * score_scale;
+    }
   }
 }
 
@@ -323,19 +322,20 @@ extern "C" int qwen4_qsa_decode_scores(
       n_heads <= 0 || n_heads > 4 || head_dim <= 0 || head_dim > 128)
     return (int)cudaErrorInvalidValue;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  const int grid_size = min(group_capacity, kQsaDecodeMaxGrid);
   if (dtype == 0) {
-    qwen4_qsa_decode_scores_kernel<__nv_bfloat16><<<group_capacity, 128, 0, stream>>>(
+    qwen4_qsa_decode_scores_kernel<__nv_bfloat16><<<grid_size, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(query),
         static_cast<const __nv_bfloat16*>(cache), block_tables, positions,
         scores, group_capacity, sequence_index, max_pages, page_size,
         compress_ratio, n_heads, head_dim, score_scale);
   } else if (dtype == 1) {
-    qwen4_qsa_decode_scores_kernel<__half><<<group_capacity, 128, 0, stream>>>(
+    qwen4_qsa_decode_scores_kernel<__half><<<grid_size, 128, 0, stream>>>(
         static_cast<const __half*>(query), static_cast<const __half*>(cache),
         block_tables, positions, scores, group_capacity, sequence_index,
         max_pages, page_size, compress_ratio, n_heads, head_dim, score_scale);
   } else if (dtype == 2) {
-    qwen4_qsa_decode_scores_kernel<float><<<group_capacity, 128, 0, stream>>>(
+    qwen4_qsa_decode_scores_kernel<float><<<grid_size, 128, 0, stream>>>(
         static_cast<const float*>(query), static_cast<const float*>(cache),
         block_tables, positions, scores, group_capacity, sequence_index,
         max_pages, page_size, compress_ratio, n_heads, head_dim, score_scale);

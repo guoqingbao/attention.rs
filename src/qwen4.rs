@@ -477,7 +477,7 @@ pub fn qsa_select_decode_paged(
     if ret != 0 {
         candle_core::bail!("qwen4 QSA paged decode scoring CUDA error: {}", ret);
     }
-    qsa_select_topk(&scores, output_width)
+    qsa_select_topk_positions(&scores, output_width, &position, compress_ratio)
 }
 
 /// Update graph-resident partial QSA index keys and produce one fixed-shape
@@ -817,6 +817,49 @@ pub fn qsa_select_topk(scores: &Tensor, topk: usize) -> Result<Tensor> {
     };
     if ret != 0 {
         candle_core::bail!("qwen4 QSA fast top-k CUDA error: {}", ret);
+    }
+    Ok(indices)
+}
+
+/// Select QSA groups using the live device position while preserving the
+/// fixed output shape required by CUDA graph replay.
+#[cfg(feature = "cuda")]
+pub fn qsa_select_topk_positions(
+    scores: &Tensor,
+    topk: usize,
+    positions: &Tensor,
+    compress_ratio: usize,
+) -> Result<Tensor> {
+    let (rows, groups) = scores.dims2()?;
+    if scores.dtype() != DType::F32
+        || positions.dim(0)? != rows
+        || positions.dtype() != DType::I64
+        || topk == 0
+        || topk > groups
+        || compress_ratio == 0
+        || !scores.device().same_device(positions.device())
+    {
+        candle_core::bail!("QSA position-aware top-k received invalid dimensions");
+    }
+    let scores = scores.contiguous()?;
+    let positions = positions.contiguous()?;
+    let indices = Tensor::zeros((rows, topk), DType::U32, scores.device())?;
+    let dev = scores.device().as_cuda_device()?;
+    let stream = *dev.cu_stream() as i64;
+    let ret = unsafe {
+        crate::kernels::ffi::fast_topk_select_with_positions(
+            get_cuda_ptr(&scores)? as *const f32,
+            get_cuda_ptr_mut(&indices)? as *mut i32,
+            rows as i32,
+            groups as i32,
+            topk as i32,
+            get_cuda_i64_ptr(&positions)?,
+            compress_ratio as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4 QSA position-aware top-k CUDA error: {}", ret);
     }
     Ok(indices)
 }

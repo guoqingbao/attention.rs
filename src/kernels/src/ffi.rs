@@ -4912,6 +4912,17 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn fast_topk_select_with_positions(
+        scores: *const f32,
+        indices_out: *mut i32,
+        batch: c_int,
+        max_seq_len: c_int,
+        topk: c_int,
+        positions: *const i64,
+        compress_ratio: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn dflash_select_candidates(
         hidden: *const c_void,
         unary_logits: *const f32,
