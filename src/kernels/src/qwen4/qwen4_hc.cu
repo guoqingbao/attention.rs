@@ -285,3 +285,91 @@ extern "C" int qwen4_hc_write(
     }
     return (int)cudaGetLastError();
 }
+
+template <typename T>
+__global__ void qwen4_ple_conv_update_slots_kernel(
+    const T* __restrict__ input,       // [batch, channels]
+    const float* __restrict__ weights, // [channels, kernel_size]
+    T* __restrict__ state,             // [capacity, state_len, channels]
+    const int64_t* __restrict__ slots, // [batch]
+    T* __restrict__ output,            // [batch, channels]
+    int batch,
+    int channels,
+    int kernel_size,
+    int dilation,
+    int state_len) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= batch * channels) return;
+
+    const int batch_idx = index / channels;
+    const int channel = index % channels;
+    const int64_t slot = slots[batch_idx];
+    if (slot < 0) return;
+
+    T* state_ptr = state + (slot * state_len * channels) + channel;
+    const float* weight_ptr = weights + channel * kernel_size;
+    float acc = hc_to_f32(input[index]) * weight_ptr[kernel_size - 1];
+    for (int k = 0; k < kernel_size - 1; ++k) {
+        const int history_pos = k * dilation;
+        acc += hc_to_f32(state_ptr[history_pos * channels]) * weight_ptr[k];
+    }
+
+    // Match the eager Candle path: round the convolution accumulator to the
+    // model dtype before applying SiLU, then round the result once more.
+    T rounded_conv;
+    hc_from_f32(acc, &rounded_conv);
+    const float conv = hc_to_f32(rounded_conv);
+    const float silu = conv / (1.0f + expf(-conv));
+    hc_from_f32(silu, &output[index]);
+
+    // Shift the dilated history by one token and append this input.
+    for (int i = 0; i < state_len - 1; ++i) {
+        state_ptr[i * channels] = state_ptr[(i + 1) * channels];
+    }
+    state_ptr[(state_len - 1) * channels] = input[index];
+}
+
+// Graph-safe single-token PLE depthwise causal convolution. State is stored in
+// model dtype just like the eager implementation; arithmetic accumulates in
+// FP32 and supports Qwen4's dilation of ngram_size.
+extern "C" int qwen4_ple_conv_update_slots(
+    const void* input,
+    const float* weights,
+    void* state,
+    const int64_t* slots,
+    void* output,
+    int batch,
+    int channels,
+    int kernel_size,
+    int dilation,
+    int state_len,
+    int dtype,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0) return 0;
+    if (kernel_size < 2 || kernel_size > 16 || dilation < 1 ||
+        state_len != (kernel_size - 1) * dilation) {
+        return -1;
+    }
+    constexpr int threads = 256;
+    const int blocks = (batch * channels + threads - 1) / threads;
+    if (dtype == 1) {
+        qwen4_ple_conv_update_slots_kernel<__half><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const __half*>(input), weights,
+            reinterpret_cast<__half*>(state), slots,
+            reinterpret_cast<__half*>(output), batch, channels, kernel_size,
+            dilation, state_len);
+    } else if (dtype == 2) {
+        qwen4_ple_conv_update_slots_kernel<float><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float*>(input), weights,
+            reinterpret_cast<float*>(state), slots,
+            reinterpret_cast<float*>(output), batch, channels, kernel_size,
+            dilation, state_len);
+    } else {
+        qwen4_ple_conv_update_slots_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(input), weights,
+            reinterpret_cast<__nv_bfloat16*>(state), slots,
+            reinterpret_cast<__nv_bfloat16*>(output), batch, channels,
+            kernel_size, dilation, state_len);
+    }
+    return (int)cudaGetLastError();
+}

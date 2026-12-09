@@ -4665,6 +4665,21 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_ple_conv_update_slots(
+        input: *const c_void,
+        weights: *const f32,
+        state: *mut c_void,
+        slots: *const i64,
+        output: *mut c_void,
+        batch: c_int,
+        channels: c_int,
+        kernel_size: c_int,
+        dilation: c_int,
+        state_len: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn qwen4_qsa_indexer_mask(
         q: *const c_void,
         raw_keys: *const c_void,
@@ -4684,6 +4699,154 @@ extern "C" {
         mask_min: f32,
         eps: f32,
         dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_store_groups(
+        groups: *const c_void,
+        cache: *mut c_void,
+        destinations: *const i32,
+        count: c_int,
+        head_dim: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_gather_groups(
+        cache: *const c_void,
+        groups: *mut c_void,
+        sources: *const i32,
+        count: c_int,
+        head_dim: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_decode_scores(
+        query: *const c_void,
+        cache: *const c_void,
+        block_tables: *const i32,
+        positions: *const i64,
+        scores: *mut f32,
+        group_capacity: c_int,
+        sequence_index: c_int,
+        max_pages: c_int,
+        page_size: c_int,
+        compress_ratio: c_int,
+        n_heads: c_int,
+        head_dim: c_int,
+        dtype: c_int,
+        score_scale: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_update_decode_pending(
+        raw_keys: *const c_void,
+        positions: *const i64,
+        slots: *const i64,
+        accum: *mut f32,
+        pooled: *mut c_void,
+        group_positions: *mut i64,
+        batch: c_int,
+        max_slots: c_int,
+        head_dim: c_int,
+        compress_ratio: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_update_prefill_pending(
+        raw_keys: *const c_void,
+        positions: *const i64,
+        cu_seqlens_q: *const i32,
+        slots: *const i64,
+        accum: *mut f32,
+        pooled: *mut c_void,
+        group_positions: *mut i64,
+        total_rows: c_int,
+        num_sequences: c_int,
+        max_slots: c_int,
+        head_dim: c_int,
+        compress_ratio: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_store_groups_paged(
+        groups: *const c_void,
+        cache: *mut c_void,
+        positions: *const i64,
+        block_tables: *const i32,
+        batch: c_int,
+        max_pages: c_int,
+        page_size: c_int,
+        compress_ratio: c_int,
+        head_dim: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_store_groups_prefill_paged(
+        groups: *const c_void,
+        cache: *mut c_void,
+        positions: *const i64,
+        cu_seqlens_q: *const i32,
+        block_tables: *const i32,
+        total_rows: c_int,
+        num_sequences: c_int,
+        max_pages: c_int,
+        page_size: c_int,
+        compress_ratio: c_int,
+        head_dim: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_mask_scores(
+        scores: *mut f32,
+        visible_groups: *const i32,
+        rows: c_int,
+        groups: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_mask_scores_positions(
+        scores: *mut f32,
+        positions: *const i64,
+        rows: c_int,
+        groups: c_int,
+        compress_ratio: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_sparse_attention(
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        block_tables: *const i32,
+        context_lens: *const i32,
+        cu_seqlens_q: *const i32,
+        positions: *const i32,
+        selected_groups: *const i32,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        output: *mut c_void,
+        partials: *mut f32,
+        total_queries: c_int,
+        num_seqs: c_int,
+        num_heads: c_int,
+        num_kv_heads: c_int,
+        head_dim: c_int,
+        page_size: c_int,
+        max_pages: c_int,
+        topk: c_int,
+        compress_ratio: c_int,
+        query_dtype: c_int,
+        cache_dtype: c_int,
+        is_prefill: c_int,
+        num_splits: c_int,
+        split_size: c_int,
+        softmax_scale: f32,
         stream: i64,
     ) -> c_int;
 
@@ -4746,6 +4909,17 @@ extern "C" {
         batch: c_int,
         seq_len: c_int,
         topk: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn fast_topk_select_with_positions(
+        scores: *const f32,
+        indices_out: *mut i32,
+        batch: c_int,
+        max_seq_len: c_int,
+        topk: c_int,
+        positions: *const i64,
+        compress_ratio: c_int,
         stream: i64,
     ) -> c_int;
 
