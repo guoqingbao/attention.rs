@@ -804,13 +804,23 @@ impl PagedAttention {
     ) -> Result<Tensor> {
         // head_dim > 256: FlashAttn/FlashInfer don't support it.
         // TurboQuant: only native flash path supports turbo KV cache.
-        // Both cases force use of native flash path below.
+        // The speculative-decoding verification (is_mtp_verify): force the native flash paged
+        // attention. The flashinfer paged-prefill uses a plan/run split (the plan computes the
+        // workspace layout from the qo/kv lengths, the run consumes it); under a CUDA graph the
+        // plan is captured once with placeholder lengths and not re-run at replay, so a verify
+        // whose real context length differs from the capture placeholder reads a stale plan and
+        // garbles. The native flash paged prefill is a single fused call (the qo/kv lengths are
+        // kernel arguments read at launch), so it is graph-safe. Note: the flashinfer causal
+        // mask itself is offset-aware (it computes the query start as kv_len - qo_len), so the
+        // garble is the plan/run staleness, not a mask misalignment.
+        // Both cases force use of the native flash path below.
 
         #[cfg(feature = "flash")]
-        let force_native_flash =
-            self.head_dim > 256 || input_metadata.flashinfer_metadata.is_none();
+        let force_native_flash = self.head_dim > 256
+            || input_metadata.flashinfer_metadata.is_none()
+            || input_metadata.is_mtp_verify;
         #[cfg(not(feature = "flash"))]
-        let force_native_flash = false;
+        let force_native_flash = input_metadata.is_mtp_verify;
 
         #[cfg(feature = "flashattn")]
         let skip_flashattn = {
