@@ -604,6 +604,13 @@ impl PagedAttention {
         })
     }
 
+    /// Chunked scaled-dot-product attention over packed prefill sequences.
+    ///
+    /// The library never builds a causal mask here: `attention_mask` is
+    /// supplied by the caller, one additive `[1, 1, seq, seq]`-broadcastable
+    /// tensor per sequence in `input_metadata.cu_seqlens_q`. Passing `None`
+    /// means unmasked (bidirectional) attention, which is what encoder-style
+    /// callers want; decoder callers must pass their causal mask.
     #[allow(unused_variables)]
     pub fn sdp_prefill(
         &self,
