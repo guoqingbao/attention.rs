@@ -140,12 +140,14 @@ pub struct TurboquantLayerCache {
     pub v_quant: Tensor,
 }
 
-// Keyed by CUDA device ordinal: the cache holds DEVICE tensors (absmax +
-// quantized KV), and multi-GPU data parallelism initializes one engine per
-// device. A single process-global slot meant the second engine's init
-// OVERWROTE the first's — every kernel on device 0 then dereferenced
-// device-1 pointers: sticky CUDA_ERROR_ILLEGAL_ADDRESS on both (observed
-// on a 2×RTX 3090 data-parallel setup).
+// Keyed by CUDA device ordinal. The cache holds DEVICE tensors (absmax +
+// quantized KV), so it must not be shared between devices. Multi-process
+// tensor parallelism (one device per process, `nccl` feature) never has more
+// than one entry; the keying matters for embedders that host several
+// engines on different GPUs inside ONE process (e.g. data parallelism),
+// where a single global slot would be overwritten by the last engine to
+// initialize and kernels on the other device would dereference foreign
+// pointers.
 static TURBOQUANT_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<usize, TurboquantGlobalCache>>,
 > = std::sync::OnceLock::new();
@@ -1103,55 +1105,61 @@ impl PagedAttention {
                             self.v_scale.as_ref(),
                             &slot_mapping,
                         )?;
-                        if let Some(r) = with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
-                            crate::flash::flash_tq_store_k8v4(
-                                &key_p,
-                                &value_p,
-                                key_cache.as_ref().unwrap(),
-                                &tq.v_absmax,
-                                &tq.v_quant,
-                                &slot_mapping,
-                                self.k_scale.as_ref(),
-                            )
-                        }) {
+                        if let Some(r) =
+                            with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
+                                crate::flash::flash_tq_store_k8v4(
+                                    &key_p,
+                                    &value_p,
+                                    key_cache.as_ref().unwrap(),
+                                    &tq.v_absmax,
+                                    &tq.v_quant,
+                                    &slot_mapping,
+                                    self.k_scale.as_ref(),
+                                )
+                            })
+                        {
                             r?;
                         }
                     }
                     Some(TurboquantMode::Turbo4) => {
                         // Turbo4: both K and V stored ONLY in TQ buffers (no standard cache)
-                        if let Some(r) = with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
-                            crate::flash::flash_tq4_store(
-                                &key_p,
-                                &value_p,
-                                tq.k_absmax.as_ref().unwrap(),
-                                tq.k_quant.as_ref().unwrap(),
-                                &tq.v_absmax,
-                                &tq.v_quant,
-                                &slot_mapping,
-                                key_value_heads_p,
-                                head_size_p,
-                                tq_bs,
-                            )
-                        }) {
+                        if let Some(r) =
+                            with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
+                                crate::flash::flash_tq4_store(
+                                    &key_p,
+                                    &value_p,
+                                    tq.k_absmax.as_ref().unwrap(),
+                                    tq.k_quant.as_ref().unwrap(),
+                                    &tq.v_absmax,
+                                    &tq.v_quant,
+                                    &slot_mapping,
+                                    key_value_heads_p,
+                                    head_size_p,
+                                    tq_bs,
+                                )
+                            })
+                        {
                             r?;
                         }
                     }
                     Some(TurboquantMode::Turbo3) => {
                         // Turbo3: both K and V stored ONLY in TQ buffers (no standard cache)
-                        if let Some(r) = with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
-                            crate::flash::flash_tq3_store(
-                                &key_p,
-                                &value_p,
-                                tq.k_absmax.as_ref().unwrap(),
-                                tq.k_quant.as_ref().unwrap(),
-                                &tq.v_absmax,
-                                &tq.v_quant,
-                                &slot_mapping,
-                                key_value_heads_p,
-                                head_size_p,
-                                tq_bs,
-                            )
-                        }) {
+                        if let Some(r) =
+                            with_turboquant_layer(tq_device, self.layer_idx, |tq, _| {
+                                crate::flash::flash_tq3_store(
+                                    &key_p,
+                                    &value_p,
+                                    tq.k_absmax.as_ref().unwrap(),
+                                    tq.k_quant.as_ref().unwrap(),
+                                    &tq.v_absmax,
+                                    &tq.v_quant,
+                                    &slot_mapping,
+                                    key_value_heads_p,
+                                    head_size_p,
+                                    tq_bs,
+                                )
+                            })
+                        {
                             r?;
                         }
                     }
