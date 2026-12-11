@@ -1949,6 +1949,7 @@ extern "C" {
         out_data_type: i32,
         plan_info_vec: *const i64,
         stream: i64,
+        causal: i32,
     );
 
     #[cfg(feature = "flashinfer")]

@@ -905,9 +905,14 @@ impl PagedAttention {
                             self.scale as f32,
                             Some(self.sliding_window.unwrap_or(0) as i32),
                             Some(softcapping.unwrap_or(0.0f64) as f32),
-                            plan_info,
-                            fm.use_cuda_graph,
-                        );
+plan_info,
+                             fm.use_cuda_graph,
+// The speculative-decoding verification (is_mtp_verify) uses the unmasked attention (the
+                              // query tokens attend to the full KV context, because the causal
+                              // mask would be misaligned by the sequence length). The standard
+                              // prefill uses the causal mask.
+                              !input_metadata.is_mtp_verify,
+                         );
                     } else {
                         let plan_info = fm.decode_plan_info.as_ref().ok_or_else(|| {
                             candle_core::Error::msg(

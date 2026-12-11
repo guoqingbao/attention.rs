@@ -967,6 +967,7 @@ pub fn prefill_with_plan(
     logits_soft_cap: Option<f32>,
     plan_info: &[i64],
     enable_cuda_graph: bool,
+    causal: bool,
 ) -> Result<Tensor> {
     let op = FlashInferPrefillWithPlan {
         key_cache: key_cache.clone(),
@@ -987,6 +988,7 @@ pub fn prefill_with_plan(
         logits_soft_cap: logits_soft_cap.unwrap_or(0.0f32),
         plan_info: plan_info.to_vec(),
         enable_cuda_graph,
+        causal,
     };
     q.apply_op1(op)
 }
@@ -1010,6 +1012,11 @@ struct FlashInferPrefillWithPlan {
     pub logits_soft_cap: f32,
     pub plan_info: Vec<i64>,
     pub enable_cuda_graph: bool,
+    /// The causal-mask flag. True for the standard prefill (the query begins at position 0, so
+    /// the causal mask is correct). False for the speculative-decoding verification (the query
+    /// begins at the sequence length, so the causal boundary is misaligned by that length and
+    /// the unmasked full-context attention is used instead).
+    pub causal: bool,
 }
 
 impl candle::CustomOp1 for FlashInferPrefillWithPlan {
@@ -1130,6 +1137,7 @@ impl FlashInferPrefillWithPlan {
                 out_data_type,
                 self.plan_info.as_ptr(),
                 *dev.cu_stream() as i64,
+                self.causal as i32,
             );
         }
 
