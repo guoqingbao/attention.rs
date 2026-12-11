@@ -687,8 +687,9 @@ pub fn flash_tq_decode_k8v4_splitk(
     workspace: Option<&Tensor>,
     sliding_window: Option<usize>,
 ) -> Result<Tensor> {
-    let num_splits = flash_num_splits(max_context_len);
-    let use_splitk = num_splits > 1 && max_context_len >= SPLIT_K_THRESHOLD && workspace.is_some();
+    let _ = max_context_len;
+    let num_splits = 8.min(TQ_NUM_SPLITS);
+    let use_splitk = num_splits > 1 && workspace.is_some();
 
     if !use_splitk {
         return flash_tq_decode_k8v4(
