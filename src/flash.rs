@@ -879,7 +879,11 @@ pub fn flash_tq4_decode(
     let num_seqs = query.dim(0)?;
     let block_size_from_absmax = {
         let dims = k_absmax.dims();
-        if dims.len() >= 2 { dims[1] } else { 16 }
+        if dims.len() >= 2 {
+            dims[1]
+        } else {
+            16
+        }
     };
     let q_stride = (num_q_heads * head_dim) as u32;
 
@@ -1071,7 +1075,11 @@ pub fn flash_tq3_decode(
     let num_seqs = query.dim(0)?;
     let block_size_from_absmax = {
         let dims = k_absmax.dims();
-        if dims.len() >= 2 { dims[1] } else { 16 }
+        if dims.len() >= 2 {
+            dims[1]
+        } else {
+            16
+        }
     };
     let q_stride = (num_q_heads * head_dim) as u32;
 
