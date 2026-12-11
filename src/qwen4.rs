@@ -877,6 +877,8 @@ pub fn qsa_sparse_attention(
     cu_seqlens_q: Option<&Tensor>,
     k_scales: Option<&Tensor>,
     v_scales: Option<&Tensor>,
+    tq_v_absmax: Option<&Tensor>,
+    tq_v_quant: Option<&Tensor>,
     num_kv_heads: usize,
     compress_ratio: usize,
     softmax_scale: f32,
@@ -946,6 +948,24 @@ pub fn qsa_sparse_attention(
     if value_cache.dtype() != key_cache.dtype() {
         candle_core::bail!("QSA sparse attention K/V cache dtypes differ");
     }
+    let use_tq_v4 = !is_prefill && tq_v_absmax.is_some() && tq_v_quant.is_some();
+    if tq_v_absmax.is_some() != tq_v_quant.is_some() {
+        candle_core::bail!("QSA Turbo8 requires both V absmax and packed V tensors");
+    }
+    if use_tq_v4 {
+        if cache_dtype != 3 {
+            candle_core::bail!("QSA Turbo8 requires an FP8 K cache");
+        }
+        let absmax = tq_v_absmax.unwrap();
+        let quant = tq_v_quant.unwrap();
+        if absmax.dims() != [key_cache.dim(0)?, page_size, num_kv_heads]
+            || absmax.dtype() != DType::F32
+            || quant.dims() != [key_cache.dim(0)?, page_size, num_kv_heads, head_dim / 2]
+            || quant.dtype() != DType::U8
+        {
+            candle_core::bail!("QSA Turbo8 V cache shape or dtype mismatch");
+        }
+    }
     let output = Tensor::zeros((rows, num_heads, head_dim), query.dtype(), query.device())?;
     // Decode has only one query row per request and otherwise launches very
     // few CTAs on large GPUs. Split its selected-token set across blocks and
@@ -998,6 +1018,24 @@ pub fn qsa_sparse_attention(
         .transpose()?
         .map(|p| p as *const f32)
         .unwrap_or(std::ptr::null());
+    let tq_v_absmax_ptr = if use_tq_v4 {
+        tq_v_absmax
+            .map(get_cuda_ptr)
+            .transpose()?
+            .map(|p| p as *const f32)
+            .unwrap_or(std::ptr::null())
+    } else {
+        std::ptr::null()
+    };
+    let tq_v_quant_ptr = if use_tq_v4 {
+        tq_v_quant
+            .map(get_cuda_ptr)
+            .transpose()?
+            .map(|p| p as *const u8)
+            .unwrap_or(std::ptr::null())
+    } else {
+        std::ptr::null()
+    };
     let partials_ptr = partials
         .as_ref()
         .map(get_cuda_ptr_mut)
@@ -1016,6 +1054,8 @@ pub fn qsa_sparse_attention(
             get_cuda_ptr(&indices)? as *const i32,
             k_scales_ptr,
             v_scales_ptr,
+            tq_v_absmax_ptr,
+            tq_v_quant_ptr,
             get_cuda_ptr_mut(&output)?,
             partials_ptr,
             rows as i32,
@@ -1143,6 +1183,8 @@ pub fn qsa_sparse_attention(
     _cu_seqlens_q: Option<&Tensor>,
     _k_scales: Option<&Tensor>,
     _v_scales: Option<&Tensor>,
+    _tq_v_absmax: Option<&Tensor>,
+    _tq_v_quant: Option<&Tensor>,
     _num_kv_heads: usize,
     _compress_ratio: usize,
     _softmax_scale: f32,

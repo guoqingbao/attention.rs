@@ -4830,6 +4830,8 @@ extern "C" {
         selected_groups: *const i32,
         k_scales: *const f32,
         v_scales: *const f32,
+        tq_v_absmax: *const f32,
+        tq_v_quant: *const u8,
         output: *mut c_void,
         partials: *mut f32,
         total_queries: c_int,
