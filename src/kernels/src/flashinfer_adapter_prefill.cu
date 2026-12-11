@@ -347,7 +347,8 @@ void flashinfer_prefill_run_wrapper(
     int32_t data_type,
     int32_t out_data_type,
     const int64_t* plan_info_vec,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int32_t causal)
 {
 #ifdef USE_FLASHINFER
     if (plan_info_vec == nullptr) {
@@ -406,26 +407,36 @@ void flashinfer_prefill_run_wrapper(
             using AttentionNoSWA = DefaultAttentionAlias<false, false, false, false>;
             using AttentionSWA   = DefaultAttentionAlias<false, true,  false, false>;
             DISPATCH_HEAD_DIM_SM90(head_dim, HEAD_DIM, {
-                if (use_swa) {
-                    if (plan_info.same_schedule_for_all_heads) {
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            HEAD_DIM, HEAD_DIM, MaskMode::kCausal, true, true, AttentionSWA>(
-                            params, false, stream);
+                auto run_mask = [&](auto mask_mode) {
+                    if (use_swa) {
+                        if (plan_info.same_schedule_for_all_heads) {
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                HEAD_DIM, HEAD_DIM, mask_mode, true, true, AttentionSWA>(
+                                params, false, stream);
+                        } else {
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                HEAD_DIM, HEAD_DIM, mask_mode, true, false, AttentionSWA>(
+                                params, false, stream);
+                        }
                     } else {
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            HEAD_DIM, HEAD_DIM, MaskMode::kCausal, true, false, AttentionSWA>(
-                            params, false, stream);
+                        if (plan_info.same_schedule_for_all_heads) {
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                HEAD_DIM, HEAD_DIM, mask_mode, false, true, AttentionNoSWA>(
+                                params, false, stream);
+                        } else {
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                HEAD_DIM, HEAD_DIM, mask_mode, false, false, AttentionNoSWA>(
+                                params, false, stream);
+                        }
                     }
+                };
+                if (causal) {
+                    run_mask(MaskMode::kCausal);
                 } else {
-                    if (plan_info.same_schedule_for_all_heads) {
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            HEAD_DIM, HEAD_DIM, MaskMode::kCausal, false, true, AttentionNoSWA>(
-                            params, false, stream);
-                    } else {
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            HEAD_DIM, HEAD_DIM, MaskMode::kCausal, false, false, AttentionNoSWA>(
-                            params, false, stream);
-                    }
+                    // The non-causal path (the speculative-decoding verification): the query tokens
+                    // attend to the full KV context, because the causal boundary would be
+                    // misaligned by the sequence length.
+                    run_mask(MaskMode::kNone);
                 }
             });
         };
@@ -497,22 +508,48 @@ void flashinfer_prefill_run_wrapper(
 
                 bool use_swa = (window_left > 0);
                 DISPATCH_CTA_TILE_Q(plan_info.cta_tile_q, CTA_TILE_Q, {
-                    if (use_swa) {
-                        using AttentionType = DefaultAttentionAlias<false, true, false, false>;
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
-                            PosEncodingMode::kNone, false, MaskMode::kCausal,
-                            AttentionType, ParamsType>(
-                            params, tmp_v, tmp_s, false, stream
-                        );
+                    if (causal) {
+                        if (use_swa) {
+                            using AttentionType = DefaultAttentionAlias<false, true, false, false>;
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
+                                PosEncodingMode::kNone, false, MaskMode::kCausal,
+                                AttentionType, ParamsType>(
+                                params, tmp_v, tmp_s, false, stream
+                            );
+                        } else {
+                            using AttentionType = DefaultAttentionAlias<false, false, false, false>;
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
+                                PosEncodingMode::kNone, false, MaskMode::kCausal,
+                                AttentionType, ParamsType>(
+                                params, tmp_v, tmp_s, false, stream
+                            );
+                        }
                     } else {
-                        using AttentionType = DefaultAttentionAlias<false, false, false, false>;
-                        BatchPrefillWithPagedKVCacheDispatched<
-                            CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
-                            PosEncodingMode::kNone, false, MaskMode::kCausal,
-                            AttentionType, ParamsType>(
-                            params, tmp_v, tmp_s, false, stream
-                        );
+                        // The non-causal path (the speculative-decoding verification): the query
+                        // tokens attend to the full KV context. The causal mask is wrong here
+                        // because the verification queries begin at the sequence length rather
+                        // than at position 0, so the causal boundary is misaligned by that length
+                        // (producing garbled output). The unmasked mode lets every query token
+                        // attend to the whole KV context, which is correct for the verification.
+                        if (use_swa) {
+                            using AttentionType = DefaultAttentionAlias<false, true, false, false>;
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
+                                PosEncodingMode::kNone, false, MaskMode::kNone,
+                                AttentionType, ParamsType>(
+                                params, tmp_v, tmp_s, false, stream
+                            );
+                        } else {
+                            using AttentionType = DefaultAttentionAlias<false, false, false, false>;
+                            BatchPrefillWithPagedKVCacheDispatched<
+                                CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
+                                PosEncodingMode::kNone, false, MaskMode::kNone,
+                                AttentionType, ParamsType>(
+                                params, tmp_v, tmp_s, false, stream
+                            );
+                        }
                     }
                 });
             });

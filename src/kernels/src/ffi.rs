@@ -346,6 +346,201 @@ extern "C" {
         stream: i64,
     );
 
+    /// The big/little cross-model ridge GEMV (the fused-head W + b, the proportional
+    /// layer/head map). Computes dst = W*src + b for the cross-model KV translation.
+    /// The `rope_theta` is the RoPE base (0.0 means no strip, the raw-KV map;
+    /// the > 0 = the content-space strip, the extension).
+    pub fn ridge_gemm_f32(
+        src: *const c_void,
+        W: *const c_void,
+        b: *const c_void,
+        dst: *mut c_void,
+        num_src_layers: i32,
+        src_heads: i32,
+        num_tgt_layers: i32,
+        tgt_heads: i32,
+        num_blocks: i32,
+        block_size: i32,
+        d_s: i32,
+        d_t: i32,
+        rope_theta: f32,
+        stream: i64,
+    );
+
+    // The fused batched LoRA shrink/expand GEMM (the multi-tenant serving). The
+    // `x` is the `[rows, in_features]` activation, the `a` is the stacked
+    // `[num_slots, in_features, rank]`, the `b` is the stacked `[num_slots, rank,
+    // out_features]`, the `scale` is the `[num_slots]` f32. The `slot_map` is the
+    // `[rows]` u32 compacted slot index (the `LORA_FUSED_BASE_SLOT` sentinel =
+    // the base model, no delta). The `active_slots` is the `[num_active]` u32 map
+    // from the compacted index to the actual bank slot. The `buf` is the
+    // `[rows, num_active, rank]` f32 scratch (compacted, only the full bank width).
+    // The shrink fills the buf; the expand writes the delta into the `out`
+    // (`[rows, out_features]`, fresh tensor, the caller adds it to the base).
+    pub fn lora_shrink_f16(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        num_active: i32,
+        stream: i64,
+    );
+    pub fn lora_shrink_bf16(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        num_active: i32,
+        stream: i64,
+    );
+    pub fn lora_shrink_f32(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        num_active: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_f16(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        num_active: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_bf16(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        num_active: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_f32(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_map: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        num_active: i32,
+        stream: i64,
+    );
+
+    // The stacked (additive multi-adapter) shrink/expand. The CSR layout:
+    // slot_offsets [rows+1] u32, slot_ids [total] u32 (compacted index per
+    // (row, adapter) pair), active_slots [num_active] u32 (compacted -> bank
+    // slot). The buf is [rows, max_stack, rank] f32; only the first
+    // stack_count[row] middle entries are used. The out is [rows, out_features]
+    // (the additive delta, written fresh).
+    pub fn lora_shrink_stacked_f16(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+    pub fn lora_shrink_stacked_bf16(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+    pub fn lora_shrink_stacked_f32(
+        x: *const c_void,
+        a: *const c_void,
+        scale: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        buf: *mut c_void,
+        rows: i32,
+        in_features: i32,
+        rank: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_stacked_f16(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_stacked_bf16(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+    pub fn lora_expand_stacked_f32(
+        buf: *const c_void,
+        b: *const c_void,
+        slot_offsets: *const c_void,
+        slot_ids: *const c_void,
+        active_slots: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        rank: i32,
+        out_features: i32,
+        max_stack: i32,
+        stream: i64,
+    );
+
     pub fn mamba_scatter_rows_f16(
         src: *const c_void,
         dst: *mut c_void,
@@ -851,6 +1046,178 @@ extern "C" {
         K: i32,
         temperature: f32,
         top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    // Full-vocab temperature multinomial (the Gumbel-max draft proposal). Device-
+    // resident: writes the sampled index to out_tokens_d with no D2H. temperature
+    // <= 0 -> pure argmax (greedy). Used by the MTP / DFlash drafter to sample the
+    // proposal q (temperature-matched to the target) for the lossless rejection.
+    pub fn full_vocab_sample_f32(
+        logits_d: *const f32,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+    pub fn full_vocab_sample_f16(
+        logits_d: *const c_void,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+    pub fn full_vocab_sample_bf16(
+        logits_d: *const c_void,
+        out_tokens_d: *mut u32,
+        B: i32,
+        V: i32,
+        temperature: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    // Masked sampling: `mask_d` is a [B,V] F32 grammar allow-matrix (1.0 = legal,
+    // 0.0 = illegal) applied in the top-k stage so disallowed tokens are never
+    // sampled. Pass null() for unmasked sampling (identical to the plain entries).
+    pub fn sampling_masked_f32(
+        logits_d: *const f32,
+        mask_d: *const f32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    pub fn sampling_masked_f16(
+        logits_d: *const c_void,
+        mask_d: *const f32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    pub fn sampling_masked_bf16(
+        logits_d: *const c_void,
+        mask_d: *const f32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    // VOB (Valid Output Boundary) sampling: `vob_d` is a [B, V/32] U32 bitset
+    // (bit i set = token allowed). 8x less data than the F32 mask path.
+    pub fn sampling_vob_f32(
+        logits_d: *const f32,
+        vob_d: *const u32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    pub fn sampling_vob_f16(
+        logits_d: *const c_void,
+        vob_d: *const u32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    pub fn sampling_vob_bf16(
+        logits_d: *const c_void,
+        vob_d: *const u32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        K: i32,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    // Per-sequence sampling (the additive path, the QoS-gated): the temperature / top_p /
+    // top_k are per-batch-row device tensors (the [B]), so each sequence samples with its
+    // own strategy. The existing single-strategy entries are unchanged.
+    pub fn sampling_perseq_f32(
+        logits_d: *const f32,
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        temperature_d: *const f32, // [B]
+        top_p_d: *const f32,       // [B]
+        top_k_d: *const u32,       // [B]
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    pub fn sampling_perseq_masked_f32(
+        logits_d: *const f32,
+        mask_d: *const f32, // [B,V] 1.0=legal 0.0=illegal, or null
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        temperature_d: *const f32, // [B]
+        top_p_d: *const f32,       // [B]
+        top_k_d: *const u32,       // [B]
+        seed: u64,
+        token_pos: u64,
+        stream: i64,
+    );
+
+    // VOB + per-seq: the compact [B, V/32] U32 grammar bitset fused with the per-row
+    // QoS strategy. The candidate-pool width is the per-seq contract K=256 (the
+    // sibling sampling_perseq_masked_f32). The existing sampling_vob_f32 (the
+    // shared-strategy VOB) is unchanged.
+    pub fn sampling_vob_perseq_f32(
+        logits_d: *const f32,
+        vob_d: *const u32, // [B, V/32] bitset, or null
+        out_tokens_d: *mut i32,
+        B: i32,
+        V: i32,
+        temperature_d: *const f32, // [B]
+        top_p_d: *const f32,       // [B]
+        top_k_d: *const u32,       // [B]
         seed: u64,
         token_pos: u64,
         stream: i64,
@@ -1582,6 +1949,7 @@ extern "C" {
         out_data_type: i32,
         plan_info_vec: *const i64,
         stream: i64,
+        causal: i32,
     );
 
     #[cfg(feature = "flashinfer")]
@@ -4937,6 +5305,22 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn dflash_select_candidates_masked(
+        hidden: *const c_void,
+        unary_logits: *const f32,
+        candidate_ids: *const u32,
+        predecessor_codebook: *const f32,
+        successor_codebook: *const f32,
+        anchor_token: *const u32,
+        allow: *const f32,
+        selected_tokens: *mut u32,
+        sequence_len: c_int,
+        rank: c_int,
+        topk: c_int,
+        vocab_size: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn dflash_grouped_conv_bf16(
         hidden: *const c_void,
         delta: *const c_void,
@@ -5167,4 +5551,46 @@ extern "C" {
         eps: f32,
         stream: i64,
     ) -> c_int;
+
+    // The fused speculative-decode rejection sampler (the Leviathan lossless
+    // verify). One launch does the min(1, p/q) accept test + the Gumbel-max
+    // residual draw + the all-accepted bonus draw, with an optional per-position
+    // VOB mask (bit set = allowed) constraining the residual + bonus draws to the
+    // grammar-legal set. The `vob` is null (the words_per_vob 0) for the plain
+    // (no-grammar) path. The seed keys the per-row Philox RNG (the reproducible,
+    // batch-independent rejection draws).
+    pub fn fused_reject(
+        target_probs: *const f32,
+        draft_probs: *const f32,
+        draft_tokens: *const u32,
+        out_num_accepted: *mut u32,
+        out_continuation: *mut u32,
+        vob: *const u32,
+        words_per_vob: u32,
+        k_max: i32,
+        vocab: i32,
+        seed: u64,
+        batch: i32,
+        stream: i64,
+    );
+
+    // The fused sampling-probability transform (the temperature + the softmax + the
+    // exact top-k + the exact nucleus top-p + the re-normalize in ONE launch). Replaces
+    // the host-side ~8-op candle chain (the `sampling_probs_tensor`) that materialized a
+    // full [rows, vocab] intermediate at every rejection-verify step -- the dominant cost
+    // that made the lossless rejection verify slower than the plain baseline. The
+    // `inv_temperature` is the reciprocal (the 0 = the greedy, the no scaling); the
+    // `top_k` of 0 disables the top-k; the `top_p` of 1.0 disables the nucleus. The
+    // grammar mask is applied by the caller before this kernel (the -inf the illegal
+    // logits), so this kernel is grammar-agnostic.
+    pub fn fused_sampling_probs(
+        logits: *const f32,
+        out: *mut f32,
+        rows: i32,
+        vocab: i32,
+        inv_temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        stream: i64,
+    );
 }

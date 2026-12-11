@@ -8,6 +8,7 @@ compile_error!("Enable exactly one backend feature: `cuda` or `metal`.");
 compile_error!("Features `flashinfer` and `flashattn` are mutually exclusive. Enable only one.");
 
 #[cfg(feature = "cuda")]
+pub mod reject;
 pub mod graph_workspace;
 pub mod moe;
 pub mod moe_w2;
@@ -22,6 +23,7 @@ use candle_core::DType;
 use candle_core::{Device, Result, Tensor};
 #[cfg(feature = "cuda")]
 pub use paged_attention::convert_to_fp8;
+pub use mamba_cache::GdnPoolRange;
 use paged_attention::{paged_attention, reshape_and_cache};
 use scale_update::kv_scale_update;
 pub mod fused_rope;
@@ -36,6 +38,8 @@ pub use kernels;
 pub use metal_kernels;
 pub mod cache;
 pub mod cuda_utils;
+#[cfg(feature = "cuda")]
+pub mod cuda_ipc;
 pub mod deepseek_v4;
 #[cfg(feature = "cuda")]
 pub mod expert_cache;
@@ -49,6 +53,10 @@ pub mod norm;
 pub mod nvfp4_linear;
 pub mod ops;
 pub mod qwen4;
+#[cfg(feature = "cuda")]
+pub mod ridge_gemm;
+#[cfg(feature = "cuda")]
+pub mod lora_fused;
 pub mod silu_and_mul;
 pub mod swiglu;
 
@@ -991,9 +999,14 @@ impl PagedAttention {
                             self.scale as f32,
                             Some(self.sliding_window.unwrap_or(0) as i32),
                             Some(softcapping.unwrap_or(0.0f64) as f32),
-                            plan_info,
-                            fm.use_cuda_graph,
-                        );
+plan_info,
+                             fm.use_cuda_graph,
+// The speculative-decoding verification (is_mtp_verify) uses the unmasked attention (the
+                              // query tokens attend to the full KV context, because the causal
+                              // mask would be misaligned by the sequence length). The standard
+                              // prefill uses the causal mask.
+                              !input_metadata.is_mtp_verify,
+                         );
                     } else {
                         let plan_info = fm.decode_plan_info.as_ref().ok_or_else(|| {
                             candle_core::Error::msg(
