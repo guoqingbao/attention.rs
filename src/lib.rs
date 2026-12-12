@@ -496,6 +496,21 @@ impl PagedAttention {
         }
         #[cfg(feature = "flash")]
         {
+            let tq_mode = get_turboquant_mode();
+            match tq_mode {
+                Some(TurboquantMode::Turbo4) => {
+                    candle_core::bail!(
+                        "Qwen4 QSA does not support Turbo4 KV cache yet; use Turbo8 or native FP8"
+                    );
+                }
+                Some(TurboquantMode::Turbo3) => {
+                    candle_core::bail!(
+                        "Qwen4 QSA does not support Turbo3 KV cache yet; use Turbo8 or native FP8"
+                    );
+                }
+                _ => {}
+            }
+
             let (q_batch, k_batch, v_batch, num_heads, kv_heads, q_head_dim) =
                 Self::batch_major_qkv(query, key, value)?;
             if kv_heads != num_kv_heads || q_head_dim != head_dim {
@@ -528,6 +543,39 @@ impl PagedAttention {
                 &slot_mapping,
             )?;
 
+            // Turbo8 keeps the standard FP8 cache for prefill and QSA key
+            // lookup, while decode consumes the compressed 4-bit values.
+            // Store the TQ values alongside the ordinary cache on every QSA
+            // step so the decode kernel sees the same cache positions.
+            let tq_v4 = if tq_mode == Some(TurboquantMode::Turbo8) {
+                let stored = with_turboquant_layer(self.layer_idx, |tq, mode| {
+                    if mode != TurboquantMode::Turbo8 {
+                        return Err(candle_core::Error::Msg(
+                            "Qwen4 QSA Turbo8 layer cache has a mismatched mode".into(),
+                        ));
+                    }
+                    crate::flash::flash_tq_store_k8v4(
+                        &k,
+                        &v,
+                        key_cache,
+                        &tq.v_absmax,
+                        &tq.v_quant,
+                        &slot_mapping,
+                        self.k_scale.as_ref(),
+                    )?;
+                    Ok((tq.v_absmax.clone(), tq.v_quant.clone()))
+                })
+                .ok_or_else(|| {
+                    candle_core::Error::Msg(format!(
+                        "Qwen4 QSA Turbo8 cache is missing for layer {}",
+                        self.layer_idx
+                    ))
+                })??;
+                Some(stored)
+            } else {
+                None
+            };
+
             let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
                 candle_core::Error::Msg("Qwen4 QSA requires paged block tables".into())
             })?;
@@ -545,6 +593,16 @@ impl PagedAttention {
                 input_metadata.cu_seqlens_q.as_ref(),
                 self.k_scale.as_ref(),
                 self.v_scale.as_ref(),
+                if input_metadata.is_prefill {
+                    None
+                } else {
+                    tq_v4.as_ref().map(|(absmax, _)| absmax)
+                },
+                if input_metadata.is_prefill {
+                    None
+                } else {
+                    tq_v4.as_ref().map(|(_, quant)| quant)
+                },
                 num_kv_heads,
                 compress_ratio,
                 self.scale,
