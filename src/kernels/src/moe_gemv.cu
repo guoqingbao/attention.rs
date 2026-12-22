@@ -11,8 +11,7 @@
  * - moe_gemv_kernel_fp8: FP8 weights with block-wise scales, warp-per-row design
  *   with shared memory input caching and 128-bit vectorized loads
  *
- * SM80+ (Ampere/Ada) uses FP8 dequantization intrinsics.
- * SM90+ (Hopper/Blackwell) uses __nv_cvt_fp8x2_to_halfraw2 for paired FP8 conversion.
+ * SM89+ uses native paired E4M3 conversion. Earlier devices unpack through FP16.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -72,40 +71,6 @@ inline __device__ void zero(__nv_bfloat162& dst) {
 inline __device__ void zero(half2& dst) {
   dst.x = __half_as_ushort(__float2half(0));
   dst.y = __half_as_ushort(__float2half(0));
-}
-
-// FP8 dequantization: converts 4 packed FP8 values (uint32) to 4 floats.
-// On SM90+, uses __nv_cvt_fp8x2_to_halfraw2 for paired conversion.
-// On SM80+ uses scalar __nv_cvt_fp8_to_halfraw.
-// On older archs, uses software conversion.
-__device__ __forceinline__ void fp8x4_to_float4(
-    uint32_t packed, float &f0, float &f1, float &f2, float &f3) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && !defined(NO_HARDWARE_FP8)
-  // Blackwell: convert 2 FP8 values at a time
-  __half2_raw pair0 = __nv_cvt_fp8x2_to_halfraw2(
-      static_cast<__nv_fp8x2_storage_t>(packed & 0xFFFF), __NV_E4M3);
-  __half2_raw pair1 = __nv_cvt_fp8x2_to_halfraw2(
-      static_cast<__nv_fp8x2_storage_t>((packed >> 16) & 0xFFFF), __NV_E4M3);
-  f0 = __half2float(*reinterpret_cast<__half*>(&pair0.x));
-  f1 = __half2float(*reinterpret_cast<__half*>(&pair0.y));
-  f2 = __half2float(*reinterpret_cast<__half*>(&pair1.x));
-  f3 = __half2float(*reinterpret_cast<__half*>(&pair1.y));
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(NO_HARDWARE_FP8)
-  // Ampere/Ada: scalar conversion
-  __half_raw h0 = __nv_cvt_fp8_to_halfraw((packed >>  0) & 0xFF, __NV_E4M3);
-  __half_raw h1 = __nv_cvt_fp8_to_halfraw((packed >>  8) & 0xFF, __NV_E4M3);
-  __half_raw h2 = __nv_cvt_fp8_to_halfraw((packed >> 16) & 0xFF, __NV_E4M3);
-  __half_raw h3 = __nv_cvt_fp8_to_halfraw((packed >> 24) & 0xFF, __NV_E4M3);
-  f0 = __half2float(*reinterpret_cast<__half*>(&h0));
-  f1 = __half2float(*reinterpret_cast<__half*>(&h1));
-  f2 = __half2float(*reinterpret_cast<__half*>(&h2));
-  f3 = __half2float(*reinterpret_cast<__half*>(&h3));
-#else
-  f0 = vllm::fp8::softmax_fp8_to_float_e4m3((packed >>  0) & 0xFF);
-  f1 = vllm::fp8::softmax_fp8_to_float_e4m3((packed >>  8) & 0xFF);
-  f2 = vllm::fp8::softmax_fp8_to_float_e4m3((packed >> 16) & 0xFF);
-  f3 = vllm::fp8::softmax_fp8_to_float_e4m3((packed >> 24) & 0xFF);
-#endif
 }
 
 } // namespace vllm_rs
@@ -391,24 +356,12 @@ __device__ __forceinline__ float smem_to_float(nv_bfloat16 v) {
 }
 #endif
 
-// Dequant + FMA helper: converts 4 packed FP8 values and accumulates dot product
-// against 4 input values from shared memory.
-// SM90+ half path: native half2 FMA for double throughput.
-// SM90+ bf16 path: native __nv_bfloat162 FMA for double throughput.
-// Pre-SM90: scalar float FMA.
+// Convert E4M3 in pairs, then accumulate with FP32 FMA.
 template <typename T>
 __device__ __forceinline__ void fp8x4_dot_half2(
     uint32_t packed, const T *smem, int offset, float &acc) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && !defined(NO_HARDWARE_FP8)
-  // Use HW FP8→half conversion (exact for E4M3), then accumulate in float32
-  // for full precision. Avoids half2/bf162 intermediate arithmetic that loses
-  // mantissa bits during multiply-add.
-  __half2_raw pair = __nv_cvt_fp8x2_to_halfraw2(
-      static_cast<__nv_fp8x2_storage_t>(packed & 0xFFFF), __NV_E4M3);
-  __half2_raw pair2 = __nv_cvt_fp8x2_to_halfraw2(
-      static_cast<__nv_fp8x2_storage_t>((packed >> 16) & 0xFFFF), __NV_E4M3);
-  float2 wf01 = __half22float2(*reinterpret_cast<half2*>(&pair));
-  float2 wf23 = __half22float2(*reinterpret_cast<half2*>(&pair2));
+  const float2 wf01 = vllm::fp8::fp8_pair_to_float2(packed);
+  const float2 wf23 = vllm::fp8::fp8_pair_to_float2(packed >> 16);
   // Read the cached activation row as two packed 32-bit values instead of four
   // scalar 16-bit shared-memory loads: this kernel is L1/LSU bound (ncu: 97%
   // l1tex throughput on MoE decode), not DRAM bound.
@@ -430,14 +383,6 @@ __device__ __forceinline__ void fp8x4_dot_half2(
   acc = fmaf(in01.y, wf01.y, acc);
   acc = fmaf(in23.x, wf23.x, acc);
   acc = fmaf(in23.y, wf23.y, acc);
-#else
-  float wf0, wf1, wf2, wf3;
-  vllm_rs::fp8x4_to_float4(packed, wf0, wf1, wf2, wf3);
-  acc = fmaf(smem_to_float(smem[offset + 0]), wf0, acc);
-  acc = fmaf(smem_to_float(smem[offset + 1]), wf1, acc);
-  acc = fmaf(smem_to_float(smem[offset + 2]), wf2, acc);
-  acc = fmaf(smem_to_float(smem[offset + 3]), wf3, acc);
-#endif
 }
 
 // Warp-per-row FP8 GEMV. Input cached in shared memory in native T format.
@@ -676,6 +621,51 @@ __global__ void moe_gemv_kernel_fp8_single(
   }
 }
 
+// Each warp keeps its slice of the activation in registers and applies it
+// to two adjacent expert rows. The 128-column scale never splits a vector.
+template <typename T, int K, int Rows>
+__global__ void moe_fp8_decode_128(
+    const T* __restrict__ x, const uint8_t* __restrict__ weights,
+    const float* __restrict__ scales, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ experts, const float* __restrict__ routing,
+    T* __restrict__ out, int num_experts, int topk, int n) {
+    const int token = ids[blockIdx.y];
+    const int expert = experts[blockIdx.y];
+    const int lane = threadIdx.x % 32;
+    const int row = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * Rows;
+    if (expert < 0 || expert >= num_experts || row >= n) return;
+    const T* input = x + (size_t)(routing ? token : token / topk) * K;
+    const uint8_t* w = weights + ((size_t)expert * n + row) * K;
+    const float* s = scales + ((size_t)expert * (n / 128) + row / 128) * (K / 128);
+    float lo[Rows] = {}, hi[Rows] = {};
+    #pragma unroll
+    for (int offset = lane * 16; offset < K; offset += 512) {
+        uint4 vals[2] = {*reinterpret_cast<const uint4*>(input + offset),
+                         *reinterpret_cast<const uint4*>(input + offset + 8)};
+        const T* a = reinterpret_cast<const T*>(vals);
+        const float scale = s[offset / 128];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const uint4 p = *reinterpret_cast<const uint4*>(w + r * K + offset);
+            float l = 0.f, h = 0.f;
+            fp8x4_dot_half2(p.x, a, 0, l);
+            fp8x4_dot_half2(p.y, a, 4, l);
+            fp8x4_dot_half2(p.z, a, 8, h);
+            fp8x4_dot_half2(p.w, a, 12, h);
+            lo[r] = fmaf(scale, l, lo[r]);
+            hi[r] = fmaf(scale, h, hi[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float sum = vllm_rs::warp_reduce_sum(lo[r] + hi[r]);
+        if (lane == 0) {
+            if (routing) sum *= routing[token];
+            vllm::from_float(out[(size_t)token * n + row + r], sum);
+        }
+    }
+}
+
 extern "C" void moe_gemv_fp8(
     const void *input,
     const uint8_t *weights,
@@ -694,6 +684,28 @@ extern "C" void moe_gemv_fp8(
     int dtype,
     cudaStream_t stream) {
 
+  if (block_size_n == 128 && block_size_k == 128 && size_n % 128 == 0 &&
+      (size_k == 512 || size_k == 2048)) {
+    auto launch_decode = [&](auto value, auto width) {
+      using T = decltype(value);
+      constexpr int K = decltype(width)::value;
+      constexpr int rows = 2;
+      constexpr int threads = 128;
+      const dim3 grid(size_n / (rows * (threads / 32)), size_m);
+      moe_fp8_decode_128<T, K, rows><<<grid, threads, 0, stream>>>(
+          static_cast<const T*>(input), weights, weight_scales, sorted_token_ids,
+          expert_ids, topk_weights, static_cast<T*>(output), num_experts, topk, size_n);
+    };
+    auto dispatch = [&](auto value) {
+      if (size_k == 512) launch_decode(value, std::integral_constant<int, 512>{});
+      else launch_decode(value, std::integral_constant<int, 2048>{});
+    };
+    if (dtype == 0) dispatch(half{});
+#ifndef NO_BF16_KERNEL
+    else if (dtype == 1) dispatch(nv_bfloat16{});
+#endif
+    return;
+  }
   // Shared memory: K elements in native T format (half/bf16 = 2 bytes each)
   int elem_size = (dtype == 0) ? sizeof(half) : sizeof(nv_bfloat16);
   int smem_bytes = size_k * elem_size;

@@ -3658,6 +3658,52 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "cuda", not(feature = "cutlass")))]
+    #[test]
+    fn fp8_decode_matches_generic_gemv() -> candle_core::Result<()> {
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+        let sorted = Tensor::new(&[2u32, 4, 0, 6, 3, 5, 1, 7], &dev)?;
+        let experts = Tensor::new(&[0u32, 0, 0, 0, 1, 1, 1, 1], &dev)?;
+        let n = 256;
+        for (k, down) in [(2048, false), (512, true)] {
+            let w = Tensor::from_vec(
+                (0..2 * n * k)
+                    .map(|i| ((i * 37) % 255) as u8)
+                    .map(|v| if v == 127 { 0 } else { v })
+                    .collect(),
+                (2, n, k),
+                &dev,
+            )?;
+            let scales = Tensor::rand(0.001f32, 0.02, (2, n / 128, k / 128), &dev)?;
+            let small = Tensor::stack(&[&scales, &scales], 3)?.flatten_from(2)?;
+            let routing = down
+                .then(|| Tensor::rand(0.01f32, 0.8, (4, 2), &dev))
+                .transpose()?;
+            for dtype in [DType::F16, DType::BF16] {
+                if dtype == DType::BF16 && sm < 80 {
+                    continue;
+                }
+                let x = Tensor::rand(-1f32, 1., (if down { 8 } else { 4 }, k), &dev)?
+                    .to_dtype(dtype)?;
+                let run = |sc, block| {
+                    super::moe_gemm_fp8(
+                        &x, &w, sc, &routing, &sorted, &experts, 2, 128, block, false,
+                    )
+                };
+                let diff = (run(&scales, 128)? - run(&small, 64)?)?.to_dtype(DType::F32)?;
+                assert_eq!(
+                    diff.abs()?.max_all()?.to_scalar::<f32>()?,
+                    0.,
+                    "{dtype:?} k={k}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn assert_metadata_eq(actual: RoutedRowsMetadata, expected: RoutedRowsMetadata) {
         assert_eq!(actual.sorted_token_ids, expected.sorted_token_ids);
         assert_eq!(actual.scatter_ids, expected.scatter_ids);

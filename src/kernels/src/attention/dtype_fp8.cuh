@@ -209,6 +209,23 @@ static inline __device__ float softmax_fp8_to_float_e4m3(uint8_t x) {
   }
 
 
+// Decode two E4M3 values without rounding the scale or the product.
+static __device__ __forceinline__ float2 fp8_pair_to_float2(uint16_t bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(NO_HARDWARE_FP8)
+  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+  return __half22float2(half2(h));
+#else
+  // Insert the two sign bits and align both mantissas with binary16.
+  // The bias difference is eight, including for E4M3 subnormals.
+  const uint32_t lanes = __byte_perm(bits, 0, 0x4140);
+  const uint32_t raw = ((lanes & 0x007f007fu) << 7) | ((lanes & 0x00800080u) << 8);
+  const float2 h = __half22float2(__halves2half2(__ushort_as_half(raw), __ushort_as_half(raw >> 16)));
+  const float nan = __uint_as_float(0x7fc00000u);
+  return make_float2((bits & 0x007f) == 0x007f ? nan : h.x * 256.f,
+                     (bits & 0x7f00) == 0x7f00 ? nan : h.y * 256.f);
+#endif
+}
+
 template <typename Tout, typename Tin>
 __inline__ __device__ Tout scaled_vec_conversion(
     const Tin& x, const float scale) {
@@ -233,12 +250,9 @@ __inline__ __device__ uint32_t scaled_vec_conversion<uint32_t, uint16_t>(
     uint16_t u16[2];
     uint32_t u32;
   } tmp;
-  uint8_t b0 = (uint8_t)(a & 0xFFu);
-  uint8_t b1 = (uint8_t)((a >> 8u) & 0xFFu);
-  tmp.u16[0] = __half_as_ushort(
-      __float2half(dispatch_fp8_to_float(b0) * scale));
-  tmp.u16[1] = __half_as_ushort(
-      __float2half(dispatch_fp8_to_float(b1) * scale));
+  const float2 v = fp8_pair_to_float2(a);
+  tmp.u16[0] = __half_as_ushort(__float2half(v.x * scale));
+  tmp.u16[1] = __half_as_ushort(__float2half(v.y * scale));
   return tmp.u32;
 }
 
@@ -281,10 +295,9 @@ template <>
 __inline__ __device__ __nv_bfloat162 scaled_vec_conversion<__nv_bfloat162, uint16_t>(
     const uint16_t& a, const float scale) {
   __nv_bfloat162 res;
-  uint8_t b0 = (uint8_t)(a & 0xFFu);
-  uint8_t b1 = (uint8_t)((a >> 8u) & 0xFFu);
-  res.x = scaled_vec_conversion<__nv_bfloat16, uint8_t>(b0, scale);
-  res.y = scaled_vec_conversion<__nv_bfloat16, uint8_t>(b1, scale);
+  const float2 v = fp8_pair_to_float2(a);
+  res.x = __float2bfloat16(v.x * scale);
+  res.y = __float2bfloat16(v.y * scale);
   return res;
 }
 
