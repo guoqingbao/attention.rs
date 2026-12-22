@@ -452,6 +452,17 @@ __global__ void qwen4_qsa_pool_prefill_kernel(
   qsa_store(pooled, output_idx, sum / (float)compress_ratio);
 }
 
+// For packed projections keys points at the first key, after the query heads.
+template <typename T>
+__device__ __forceinline__ float qsa_key(const T* keys, int row, int d,
+                                         int stride, int kv_heads, int dim) {
+  const T* p = keys + (int64_t)row * stride + d;
+  if (kv_heads == 1) return qsa_load(p, 0);
+  float sum = 0.f;
+  for (int h = 0; h < kv_heads; ++h) sum += qsa_load(p, h * dim);
+  return sum / kv_heads;
+}
+
 template <typename T>
 __global__ void qwen4_qsa_update_prefill_accum_kernel(
     const T* __restrict__ raw_keys,
@@ -462,7 +473,7 @@ __global__ void qwen4_qsa_update_prefill_accum_kernel(
     int num_sequences,
     int max_slots,
     int head_dim,
-    int compress_ratio) {
+    int compress_ratio, int stride = 0, int kv_heads = 1) {
   const int seq = blockIdx.x;
   const int dim = threadIdx.x;
   if (seq >= num_sequences || dim >= head_dim) return;
@@ -488,7 +499,7 @@ __global__ void qwen4_qsa_update_prefill_accum_kernel(
       tail_start = end - (int)remainder;
     }
     for (int row = tail_start; row < end; ++row)
-      sum += qsa_load(raw_keys, (int64_t)row * head_dim + dim);
+      sum += qsa_key(raw_keys, row, dim, stride ? stride : head_dim, kv_heads, head_dim);
   }
   accum[slot * head_dim + dim] = sum;
 }
@@ -722,5 +733,137 @@ extern "C" int qwen4_qsa_store_groups_prefill_paged(
   } else {
     return (int)cudaErrorInvalidValue;
   }
+  return static_cast<int>(cudaGetLastError());
+}
+
+// One warp per head. Query warps read the projection directly. The key warp
+// pools a complete group before RMSNorm and rotates at the group's first token.
+// Prefill reads the previous tail here and updates it in a second launch, so
+// blocks spanning a chunk boundary never race with writes to their slot.
+template <typename T, typename R>
+__global__ void qsa_prepare_packed_kernel(
+    const T* packed, const void* q_weight, const void* k_weight,
+    const R* cos, const R* sin, const int64_t* positions, const int32_t* cu,
+    const int64_t* slots, float* accum, R* queries, R* groups,
+    int sequences, int max_slots, int heads, int kv_heads, int dim,
+    int ratio, int rotary_dim, int max_pos, float eps, bool interleaved,
+    bool norm_f32) {
+  const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+  const bool key = head == heads;
+  const int stride = (heads + kv_heads) * dim;
+  const T* keys = packed + heads * dim;
+  const void* weight = key ? k_weight : q_weight;
+  R* out = key ? groups + (int64_t)row * dim
+               : queries + ((int64_t)row * heads + head) * dim;
+  const int64_t pos = positions[row];
+  int64_t rope_pos = pos;
+  int first = row;
+  bool carry = false;
+  float* state = nullptr;
+  bool valid = pos >= 0 && pos < max_pos;
+  if (key && valid) {
+    const int seq = cu ? qsa_find_sequence(cu, sequences, row) : row;
+    const int64_t slot = seq < sequences ? slots[seq] : -1;
+    valid = slot >= 0 && slot < max_slots;
+    if (valid) {
+      state = accum + slot * dim;
+      rope_pos = pos + 1 - ratio;
+      if (cu) {
+        const int start = cu[seq];
+        carry = rope_pos < positions[start];
+        first = carry ? start : row + 1 - ratio;
+        valid = (pos + 1) % ratio == 0 && first >= start;
+      } else {
+        carry = pos % ratio != 0;
+      }
+    }
+  }
+  if (!valid) {
+    for (int d = lane; d < dim; d += 32) qsa_store(out, d, 0.f);
+    return;
+  }
+
+  float x[4], sum_sq = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int d = lane + i * 32;
+    if (d >= dim) break;
+    float v;
+    if (!key) {
+      v = qsa_load(packed, (int64_t)row * stride + head * dim + d);
+    } else {
+      float sum = carry ? state[d] : 0.f;
+      for (int r = first; r <= row; ++r)
+        sum += qsa_key(keys, r, d, stride, kv_heads, dim);
+      if (!cu) state[d] = sum;
+      v = sum / ratio;
+    }
+    // Preserve the rounding of the original projection-precision RMSNorm
+    // even when the shared rotary tables and index cache are F32.
+    x[i] = norm_f32 ? v : qsa_to_f32(static_cast<T>(v));
+    sum_sq = fmaf(x[i], x[i], sum_sq);
+  }
+  if (key && !cu && (pos + 1) % ratio != 0) {
+    for (int d = lane; d < dim; d += 32) qsa_store(out, d, 0.f);
+    return;
+  }
+  for (int mask = 16; mask; mask >>= 1)
+    sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, mask);
+  const float scale = rsqrtf(sum_sq / dim + eps);
+  __shared__ float normed[128];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int d = lane + i * 32;
+    if (d >= dim) break;
+    const float w = norm_f32 ? static_cast<const float*>(weight)[d]
+                             : qsa_load(static_cast<const T*>(weight), d);
+    const float v = x[i] * scale * w;
+    normed[d] = norm_f32 ? v : qsa_to_f32(static_cast<T>(v));
+  }
+  __syncwarp();
+  const int half_dim = rotary_dim / 2;
+  for (int i = lane; i < half_dim; i += 32) {
+    const int a = interleaved ? 2 * i : i;
+    const int b = interleaved ? a + 1 : a + half_dim;
+    const int64_t idx = rope_pos * half_dim + i;
+    const float c = qsa_load(cos, idx), s = qsa_load(sin, idx);
+    qsa_store(out, a, normed[a] * c - normed[b] * s);
+    qsa_store(out, b, normed[b] * c + normed[a] * s);
+  }
+  for (int d = lane + rotary_dim; d < dim; d += 32)
+    qsa_store(out, d, normed[d]);
+}
+
+extern "C" int qwen4_qsa_prepare_packed(
+    const void* packed, const void* q_weight, const void* k_weight,
+    const void* cos, const void* sin, const int64_t* positions, const int32_t* cu,
+    const int64_t* slots, float* accum, void* queries, void* groups,
+    int rows, int sequences, int max_slots, int heads, int kv_heads, int dim,
+    int ratio, int rotary_dim, int max_pos, float eps, int interleaved,
+    int input_dtype, int norm_dtype, int rope_dtype, int64_t stream_) {
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  auto launch = [&](auto input, auto table) {
+    using T = decltype(input);
+    using R = decltype(table);
+    const T* x = static_cast<const T*>(packed);
+    qsa_prepare_packed_kernel<T, R><<<dim3(rows, heads + 1), 32, 0, stream>>>(
+        x, q_weight, k_weight, static_cast<const R*>(cos), static_cast<const R*>(sin),
+        positions, cu, slots, accum, static_cast<R*>(queries), static_cast<R*>(groups),
+        sequences, max_slots, heads, kv_heads, dim, ratio, rotary_dim, max_pos, eps,
+        interleaved != 0, norm_dtype == 2);
+    if (cu) {
+      qwen4_qsa_update_prefill_accum_kernel<T><<<sequences, 128, 0, stream>>>(
+          x + heads * dim, positions, cu, slots, accum, sequences, max_slots, dim,
+          ratio, (heads + kv_heads) * dim, kv_heads);
+    }
+  };
+  if (input_dtype == 1 && rope_dtype == 2) launch(__half{}, float{});
+  else if (input_dtype == 1 && rope_dtype == 1) launch(__half{}, __half{});
+  else if (input_dtype == 2 && rope_dtype == 2) launch(float{}, float{});
+#ifndef NO_BF16_KERNEL
+  else if (input_dtype == 0 && rope_dtype == 2) launch(__nv_bfloat16{}, float{});
+  else if (input_dtype == 0 && rope_dtype == 0) launch(__nv_bfloat16{}, __nv_bfloat16{});
+#endif
+  else return (int)cudaErrorInvalidValue;
   return static_cast<int>(cudaGetLastError());
 }

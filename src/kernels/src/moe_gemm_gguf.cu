@@ -190,16 +190,21 @@ extern "C" void moe_gemm_gguf(
     const int kx_padded = pad(size_k, MATRIX_ROW_PADDING);
     const int num_blocks = ceil_div(kx_padded, QUANTIZE_BLOCK_SIZE);
     int m = topk_weights ? size_m : size_m / topk;
-    dim3 grid_dim_quant(num_blocks, m, 1);
-    dim3 block_dim_quant(QUANTIZE_BLOCK_SIZE, 1, 1);
-    int y_size_in_bytes =
-        m * (kx_padded / QK8_1 * sizeof(block_q8_1));
+    // A long prefill can exceed the CUDA grid.y limit for IQ formats
+    // without a grouped kernel. Keep the original token indices for routing.
+    constexpr int max_grid_y = 65535;
+    const size_t row_bytes = (kx_padded / QK8_1) * sizeof(block_q8_1);
     void* y_q8_1 = nullptr;
-    cudaMallocAsync(&y_q8_1, y_size_in_bytes, stream);
-    quantize_q8_1<<<grid_dim_quant, block_dim_quant, 0, stream>>>(inputs, y_q8_1, size_k, kx_padded);
+    cudaMallocAsync(&y_q8_1, m * row_bytes, stream);
+    for (int base = 0; base < m; base += max_grid_y) {
+        const dim3 grid_quant(num_blocks, min(m - base, max_grid_y));
+        quantize_q8_1<<<grid_quant, QUANTIZE_BLOCK_SIZE, 0, stream>>>(
+            inputs + (size_t)base * size_k, static_cast<uint8_t*>(y_q8_1) + base * row_bytes,
+            size_k, kx_padded);
+    }
 
     const int nWraps = 4;
-    dim3 grid_dim(ceil_div(size_n, nWraps), size_m, 1);
+    dim3 grid_dim(ceil_div(size_n, nWraps), min(size_m, max_grid_y), ceil_div(size_m, max_grid_y));
     dim3 block_dim(WARP_SIZE, nWraps, 1);
 
     //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5,

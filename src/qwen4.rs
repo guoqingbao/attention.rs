@@ -480,6 +480,162 @@ pub fn qsa_select_decode_paged(
     qsa_select_topk_positions(&scores, output_width, &position, compress_ratio)
 }
 
+/// Prepare QSA queries and compressed keys from a single token-major
+/// [Q heads | K heads] projection. Weights include the RMSNorm offset.
+/// Pass cumulative query lengths for prefill, or None for one row per
+/// decode slot. Both outputs follow the rotary tables' dtype.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare_packed(
+    packed: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: Option<&Tensor>,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    compress_ratio: usize,
+    eps: f32,
+    interleaved: bool,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, width) = packed.dims2()?;
+    let dim = q_weight.dims1()?;
+    let (max_pos, pairs) = cos.dims2()?;
+    let sequences = slots.dims1()?;
+    let (max_slots, state_dim) = pending_accum.dims2()?;
+    let dev = packed.device();
+    if rows == 0
+        || rows > i32::MAX as usize
+        || width > i32::MAX as usize
+        || heads == 0
+        || heads >= 65535
+        || kv_heads == 0
+        || !(1..=128).contains(&dim)
+        || heads.checked_add(kv_heads).and_then(|n| n.checked_mul(dim)) != Some(width)
+        || state_dim != dim
+        || k_weight.dims() != [dim]
+        || positions.dims() != [rows]
+        || sequences == 0
+        || sequences > rows
+        || max_slots == 0
+        || max_slots > i32::MAX as usize
+        || compress_ratio == 0
+        || compress_ratio > i32::MAX as usize
+        || max_pos == 0
+        || max_pos > i32::MAX as usize
+        || pairs == 0
+        || pairs > dim / 2
+        || sin.dims() != cos.dims()
+    {
+        candle_core::bail!("invalid Qwen4 packed indexer dimensions");
+    }
+    if positions.dtype() != DType::I64
+        || slots.dtype() != DType::I64
+        || pending_accum.dtype() != DType::F32
+        || k_weight.dtype() != q_weight.dtype()
+        || sin.dtype() != cos.dtype()
+        || (q_weight.dtype() != packed.dtype() && q_weight.dtype() != DType::F32)
+        || (cos.dtype() != packed.dtype() && cos.dtype() != DType::F32)
+    {
+        candle_core::bail!(
+            "invalid Qwen4 packed indexer dtypes: projection {:?}, norm {:?}, RoPE {:?}",
+            packed.dtype(),
+            q_weight.dtype(),
+            cos.dtype()
+        );
+    }
+    for t in [
+        packed,
+        q_weight,
+        k_weight,
+        cos,
+        sin,
+        positions,
+        slots,
+        pending_accum,
+    ]
+    .into_iter()
+    .chain(cu_seqlens_q)
+    {
+        if !t.is_contiguous() || !dev.same_device(t.device()) {
+            candle_core::bail!("Qwen4 packed indexer expects contiguous tensors on one device");
+        }
+    }
+    let cu = match cu_seqlens_q {
+        Some(t) if t.dtype() == DType::U32 && t.dims() == [sequences + 1] => {
+            get_cuda_ptr(t)? as *const i32
+        }
+        None if sequences == rows => std::ptr::null(),
+        _ => candle_core::bail!("Qwen4 packed indexer sequence offsets do not match slots"),
+    };
+    let stream = get_cuda_stream(dev)?;
+    let input_dtype = dtype_code(packed.dtype())?;
+    let norm_dtype = dtype_code(q_weight.dtype())?;
+    let rope_dtype = dtype_code(cos.dtype())?;
+    // Every warp writes its entire output, including incomplete and padded rows.
+    let queries = unsafe { Tensor::empty_((rows, heads, dim), cos.dtype(), dev)? };
+    let groups = unsafe { Tensor::empty_((rows, dim), cos.dtype(), dev)? };
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_prepare_packed(
+            get_cuda_ptr(packed)?,
+            get_cuda_ptr(q_weight)?,
+            get_cuda_ptr(k_weight)?,
+            get_cuda_ptr(cos)?,
+            get_cuda_ptr(sin)?,
+            get_cuda_i64_ptr(positions)?,
+            cu,
+            get_cuda_i64_ptr(slots)?,
+            get_cuda_ptr_mut(pending_accum)? as *mut f32,
+            get_cuda_ptr_mut(&queries)?,
+            get_cuda_ptr_mut(&groups)?,
+            rows as i32,
+            sequences as i32,
+            max_slots as i32,
+            heads as i32,
+            kv_heads as i32,
+            dim as i32,
+            compress_ratio as i32,
+            (pairs * 2) as i32,
+            max_pos as i32,
+            eps,
+            interleaved as i32,
+            input_dtype,
+            norm_dtype,
+            rope_dtype,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("Qwen4 packed indexer CUDA error: {ret}");
+    }
+    Ok((queries, groups))
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments, unused_variables)]
+pub fn qsa_prepare_packed(
+    packed: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: Option<&Tensor>,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    compress_ratio: usize,
+    eps: f32,
+    interleaved: bool,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("Qwen4 packed indexer requires cuda feature")
+}
+
 /// Update graph-resident partial QSA index keys and produce one fixed-shape
 /// pooled row per decode sequence. `pending_accum` is indexed by the stable
 /// Mamba slot assigned to each sequence.

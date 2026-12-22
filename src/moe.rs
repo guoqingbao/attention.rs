@@ -3220,7 +3220,9 @@ pub fn moe_gemm_gguf(
 
         assert!(size_k % 8 == 0, "size_k must divisible by 8");
         unsafe {
-            if is_prefill {
+            // Only formats 0..=9 have grouped WMMA specializations. Other
+            // IQ formats use the indexed kernel, including for long prompts.
+            if is_prefill && gguf_dtype <= 9 {
                 let input = input.to_dtype(dtype)?;
                 let (input, _) = input.storage_and_layout();
                 let (input_ptr, input_dtype) = match &*input {
