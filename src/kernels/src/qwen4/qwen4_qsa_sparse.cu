@@ -487,7 +487,7 @@ __global__ void qsa_sparse_attention_tiled_kernel(
 // memory, then reused by the query-head warps. This avoids rereading the same
 // sparse KV data independently for every head in the GQA group. Its 16-token
 // tile also halves loop and barrier counts versus the 8-token version.
-template <typename Q>
+template <typename Q, int FixedDim>
 __global__ void qsa_sparse_attention_gqa_tiled_kernel(
     const Q* __restrict__ q,
     const void* __restrict__ key_cache,
@@ -517,6 +517,7 @@ __global__ void qsa_sparse_attention_gqa_tiled_kernel(
     int num_splits,
     int split_size,
     float softmax_scale) {
+  if constexpr (FixedDim != 0) head_dim = FixedDim;
   constexpr int kTileTokens = 16;
   __shared__ int64_t cache_indices[kTileTokens];
   const int row = blockIdx.x;
@@ -563,7 +564,13 @@ __global__ void qsa_sparse_attention_gqa_tiled_kernel(
   float* tile_keys = shared;
   float* tile_values = tile_keys + kTileTokens * head_dim;
   float* tile_scores = tile_values + kTileTokens * head_dim;
-  float* tile_weights = tile_scores + group_size * kTileTokens;
+  // One warp owns a query head throughout the tile loop.
+  float query[8];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    if (d < head_dim) query[i] = qsa_load(q, q_base + d);
+  }
 
   float accumulator[8] = {0.0f};
   float running_max = -FLT_MAX;
@@ -634,57 +641,48 @@ __global__ void qsa_sparse_attention_gqa_tiled_kernel(
     }
     __syncthreads();
 
-    const Q* query = q + q_base;
+    #pragma unroll
     for (int token = 0; token < kTileTokens; ++token) {
-      float dot = 0.0f;
-      if (cache_indices[token] >= 0) {
-        for (int dim = lane; dim < head_dim; dim += 32) {
-          dot += qsa_load(query, dim) * tile_keys[token * head_dim + dim];
-        }
-        for (int mask = 16; mask > 0; mask >>= 1)
-          dot += __shfl_down_sync(0xffffffff, dot, mask);
+      float dot = 0.f;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) dot += query[i] * tile_keys[token * head_dim + d];
       }
-      if (lane == 0) {
+      #pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1)
+        dot += __shfl_down_sync(0xffffffff, dot, mask);
+      if (lane == 0)
         tile_scores[warp * kTileTokens + token] =
             cache_indices[token] >= 0 ? dot * softmax_scale : -FLT_MAX;
+    }
+    __syncwarp();
+
+    // Compute exponentials in parallel, then broadcast each weight once
+    // for all eight output dimensions. Preserve the original FP32 sum order.
+    const float score = lane < kTileTokens ? tile_scores[warp * kTileTokens + lane] : -FLT_MAX;
+    float next_max = fmaxf(running_max, score);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+      next_max = fmaxf(next_max, __shfl_xor_sync(0xffffffff, next_max, mask));
+    const float old_scale = running_sum == 0.f ? 0.f : expf(running_max - next_max);
+    const float weight = score == -FLT_MAX ? 0.f : expf(score - next_max);
+    float tile_sum = 0.f;
+    float values[8] = {};
+    #pragma unroll
+    for (int token = 0; token < kTileTokens; ++token) {
+      const float w = __shfl_sync(0xffffffff, weight, token);
+      tile_sum += w;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) values[i] += w * tile_values[token * head_dim + d];
       }
     }
-    __syncthreads();
-
-    float old_scale = 0.0f;
-    float next_max = running_max;
-    float next_sum = running_sum;
-    if (lane == 0) {
-      float tile_max = -FLT_MAX;
-      for (int token = 0; token < kTileTokens; ++token)
-        tile_max = fmaxf(tile_max, tile_scores[warp * kTileTokens + token]);
-      next_max = fmaxf(running_max, tile_max);
-      old_scale = running_sum == 0.0f ? 0.0f : expf(running_max - next_max);
-      float tile_sum = 0.0f;
-      for (int token = 0; token < kTileTokens; ++token) {
-        const float score = tile_scores[warp * kTileTokens + token];
-        const float weight = score == -FLT_MAX ? 0.0f : expf(score - next_max);
-        tile_weights[warp * kTileTokens + token] = weight;
-        tile_sum += weight;
-      }
-      next_sum = running_sum * old_scale + tile_sum;
-    }
-    old_scale = __shfl_sync(0xffffffff, old_scale, 0);
-    next_max = __shfl_sync(0xffffffff, next_max, 0);
-    next_sum = __shfl_sync(0xffffffff, next_sum, 0);
-    // Lane 0 produced tile_weights in shared memory. The shuffle broadcasts
-    // register values, but does not order shared-memory accesses on Volta+;
-    // make those weights visible before every lane consumes them.
-    __syncwarp(0xffffffff);
-
-    for (int dim = lane; dim < head_dim; dim += 32) {
-      float tile_value = 0.0f;
-      for (int token = 0; token < kTileTokens; ++token)
-        tile_value += tile_weights[warp * kTileTokens + token] *
-            tile_values[token * head_dim + dim];
-      const int reg = dim / 32;
-      accumulator[reg] = accumulator[reg] * old_scale + tile_value;
-    }
+    const float next_sum = running_sum * old_scale + tile_sum;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+      accumulator[i] = accumulator[i] * old_scale + values[i];
     running_max = next_max;
     running_sum = next_sum;
     __syncthreads();
@@ -809,8 +807,11 @@ void launch_sparse_attention_gqa(
   const dim3 grid(total_queries, num_kv_heads, num_splits);
   const dim3 block(32 * group_size);
   const size_t shared_bytes =
-      (2 * kTileTokens * head_dim + 2 * group_size * kTileTokens) * sizeof(float);
-  qsa_sparse_attention_gqa_tiled_kernel<Q><<<grid, block, shared_bytes, stream>>>(
+      (2 * kTileTokens * head_dim + group_size * kTileTokens) * sizeof(float);
+  auto kernel = head_dim == 256 ? qsa_sparse_attention_gqa_tiled_kernel<Q, 256>
+                                : head_dim == 128 ? qsa_sparse_attention_gqa_tiled_kernel<Q, 128>
+                                : qsa_sparse_attention_gqa_tiled_kernel<Q, 0>;
+  kernel<<<grid, block, shared_bytes, stream>>>(
       static_cast<const Q*>(query), key_cache, value_cache, block_tables,
       context_lens, cu_seqlens_q, positions, selected_groups, k_scales,
       v_scales, tq_v_absmax, tq_v_quant, static_cast<Q*>(output), partials,

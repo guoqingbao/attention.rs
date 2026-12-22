@@ -13,7 +13,7 @@
 //   write:
 //     hyper_out[h] = hyper_in[h] + inject[h] * block_out        elementwise
 //
-// One thread block per token; 256 threads per block.
+// Grouped read uses separate normalization, projection and mixing stages.
 //
 // Dtype-generic: BF16 (SM80+), F16 (SM70/75 fallback), F32. All math is
 // done in FP32; only loads/stores convert, so no arch-specific intrinsics
@@ -163,6 +163,80 @@ __global__ void qwen4_hc_read_kernel(
     }
 }
 
+// Match Candle's grouped RMS reduction. Each thread folds four lanes of
+// the original 1024-lane tree before the block and warp reductions.
+template <typename T>
+__global__ void hc_group_norm(const T* input, const T* weight, T* out,
+                              int hc, int hidden, float eps) {
+    const int lane = threadIdx.x;
+    const size_t base = (size_t)blockIdx.x * hidden;
+    const int w = (blockIdx.x % hc) * hidden;
+    float sums[4] = {};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        for (int j = lane + 256 * i; j < hidden; j += 1024) {
+            const float x = hc_to_f32(input[base + j]);
+            sums[i] += __fmul_rn(x, x);
+        }
+    }
+    __shared__ float buf[256];
+    buf[lane] = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    __syncthreads();
+    for (int stride = 128; stride >= 32; stride >>= 1) {
+        if (lane < stride) buf[lane] += buf[lane + stride];
+        __syncthreads();
+    }
+    if (lane < 32) {
+        float sum = buf[lane];
+        for (int step = 16; step; step >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, step);
+        if (lane == 0) buf[0] = sqrtf(__fmul_rn(sum, 1.f / hidden) + eps);
+    }
+    __syncthreads();
+    for (int j = lane; j < hidden; j += 256) {
+        const float x = hc_to_f32(input[base + j]) / buf[0];
+        hc_from_f32(x * (1.f + hc_to_f32(weight[w + j])), out + base + j);
+    }
+}
+
+// The last hc rows of the packed down projection produce the write gates.
+template <typename T>
+__global__ void hc_activate(const T* packed, T* down, T* inject, int tokens,
+                            int hc, int rank) {
+    const int width = rank + (inject ? hc : 0);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * width) return;
+    const int token = i / width;
+    const int col = i % width;
+    const float x = hc_to_f32(packed[i]) / hc;
+    const float denom = 1.f + expf(-x);
+    if (col < rank)
+        hc_from_f32(x / denom, down + token * rank + col);
+    else
+        hc_from_f32(2.f / denom, inject + token * hc + col - rank);
+}
+
+template <typename T>
+__global__ void hc_mix(const T* normed, const T* logits, T* mixed,
+                       int tokens, int hc, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * hidden) return;
+    const int token = i / hidden;
+    const int col = i % hidden;
+    float sum = 0.f;
+    for (int h = 0; h < hc; ++h) {
+        const size_t idx = ((size_t)token * hc + h) * hidden + col;
+        // Preserve activation rounding at the sigmoid and product boundaries.
+        T gate, product;
+        hc_from_f32(1.f / (1.f + expf(-hc_to_f32(logits[idx]))), &gate);
+        hc_from_f32(hc_to_f32(gate) * hc_to_f32(normed[idx]), &product);
+        sum += hc_to_f32(product);
+    }
+    T rounded;
+    hc_from_f32(sum, &rounded);
+    hc_from_f32(hc_to_f32(rounded) / hc, mixed + i);
+}
+
 template <typename T>
 __global__ void qwen4_hc_write_kernel(
     const T* __restrict__ hyper_input, // [seq, hc*hidden]
@@ -180,7 +254,7 @@ __global__ void qwen4_hc_write_kernel(
     const T* gate = inject + (size_t)token * hc;
     T* o = out + (size_t)token * hc_hidden;
 
-    for (int i = threadIdx.x; i < hc_hidden; i += QWEN4_HC_THREADS) {
+    for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < hc_hidden; i += blockDim.x * gridDim.y) {
         const int h = i / hidden;
         const float g = hc_to_f32(gate[h]);
         hc_from_f32(hc_to_f32(hyper[i]) + g * hc_to_f32(block[i - h * hidden]), &o[i]);
@@ -261,22 +335,24 @@ extern "C" int qwen4_hc_write(
     cudaStream_t stream) {
     if (seq_len <= 0) return 0;
     if (hc <= 0 || hc > QWEN4_HC_MAX_HC || hidden <= 0) return -1;
+    // A single token must be able to occupy more than one SM.
+    const dim3 grid(seq_len, min(32, (hc * hidden + 255) / 256));
     if (dtype == 1) {
-        qwen4_hc_write_kernel<__half><<<seq_len, QWEN4_HC_THREADS, 0, stream>>>(
+        qwen4_hc_write_kernel<__half><<<grid, QWEN4_HC_THREADS, 0, stream>>>(
             reinterpret_cast<const __half*>(hyper_input),
             reinterpret_cast<const __half*>(block_output),
             reinterpret_cast<const __half*>(inject),
             reinterpret_cast<__half*>(out),
             seq_len, hc, hidden);
     } else if (dtype == 2) {
-        qwen4_hc_write_kernel<float><<<seq_len, QWEN4_HC_THREADS, 0, stream>>>(
+        qwen4_hc_write_kernel<float><<<grid, QWEN4_HC_THREADS, 0, stream>>>(
             reinterpret_cast<const float*>(hyper_input),
             reinterpret_cast<const float*>(block_output),
             reinterpret_cast<const float*>(inject),
             reinterpret_cast<float*>(out),
             seq_len, hc, hidden);
     } else {
-        qwen4_hc_write_kernel<__nv_bfloat16><<<seq_len, QWEN4_HC_THREADS, 0, stream>>>(
+        qwen4_hc_write_kernel<__nv_bfloat16><<<grid, QWEN4_HC_THREADS, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(hyper_input),
             reinterpret_cast<const __nv_bfloat16*>(block_output),
             reinterpret_cast<const __nv_bfloat16*>(inject),
@@ -284,6 +360,46 @@ extern "C" int qwen4_hc_write(
             seq_len, hc, hidden);
     }
     return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_hc_group_norm(const void* input, const void* weight, void* out,
+    int tokens, int hc, int hidden, float eps, int dtype, cudaStream_t stream) {
+    auto launch = [&](auto value) {
+        using T = decltype(value);
+        hc_group_norm<<<tokens * hc, 256, 0, stream>>>(static_cast<const T*>(input),
+            static_cast<const T*>(weight), static_cast<T*>(out), hc, hidden, eps);
+    };
+    if (dtype == 0) launch(__nv_bfloat16{});
+    else if (dtype == 1) launch(half{});
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+
+extern "C" int qwen4_hc_activate(const void* packed, void* down, void* inject,
+    int tokens, int hc, int rank, int dtype, cudaStream_t stream) {
+    const int count = tokens * (rank + (inject ? hc : 0));
+    auto launch = [&](auto value) {
+        using T = decltype(value);
+        hc_activate<<<(count + 255) / 256, 256, 0, stream>>>(static_cast<const T*>(packed),
+            static_cast<T*>(down), static_cast<T*>(inject), tokens, hc, rank);
+    };
+    if (dtype == 0) launch(__nv_bfloat16{});
+    else if (dtype == 1) launch(half{});
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+
+extern "C" int qwen4_hc_mix(const void* normed, const void* logits, void* mixed,
+    int tokens, int hc, int hidden, int dtype, cudaStream_t stream) {
+    auto launch = [&](auto value) {
+        using T = decltype(value);
+        hc_mix<<<(tokens * hidden + 255) / 256, 256, 0, stream>>>(static_cast<const T*>(normed),
+            static_cast<const T*>(logits), static_cast<T*>(mixed), tokens, hc, hidden);
+    };
+    if (dtype == 0) launch(__nv_bfloat16{});
+    else if (dtype == 1) launch(half{});
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
 }
 
 template <typename T>

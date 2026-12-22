@@ -167,6 +167,105 @@ pub fn hc_read(
     Ok((mixed, inject, normed_scratch))
 }
 
+/// Grouped RMSNorm and gated residual read. The two dense projections use
+/// cuBLAS so even single-token decode can distribute their rows across SMs.
+/// Optional injection rows follow the low-rank rows of the down projection.
+#[cfg(feature = "cuda")]
+pub fn hc_read_grouped(
+    input: &Tensor,
+    norm_weight: &Tensor,
+    packed_down: &Tensor,
+    up: &Tensor,
+    hc: usize,
+    eps: f32,
+) -> Result<(Tensor, Option<Tensor>)> {
+    use crate::kernels::ffi;
+    let (tokens, width) = input.dims2()?;
+    let (up_rows, rank) = up.dims2()?;
+    let (down_rows, down_cols) = packed_down.dims2()?;
+    let dtype = input.dtype();
+    let device = input.device();
+    if hc == 0
+        || width == 0
+        || width % hc != 0
+        || rank == 0
+        || up_rows != width
+        || down_cols != width
+        || (down_rows != rank && down_rows != rank + hc)
+        || norm_weight.dims() != [width]
+        || !matches!(dtype, DType::F16 | DType::BF16)
+        || tokens == 0
+        || tokens.saturating_mul(width.max(down_rows)) > i32::MAX as usize
+    {
+        candle_core::bail!("invalid Qwen4 grouped hyper-connection dimensions or dtype");
+    }
+    check_same_dtype("hc_read_grouped", dtype, &[norm_weight, packed_down, up])?;
+    for t in [input, norm_weight, packed_down, up] {
+        if !device.same_device(t.device()) || !t.is_contiguous() {
+            candle_core::bail!("hc_read_grouped requires contiguous inputs on one device");
+        }
+    }
+    let code = dtype_code(dtype)?;
+    let stream = get_cuda_stream(device)?;
+    let hidden = width / hc;
+    let normed = Tensor::zeros((tokens, width), dtype, device)?;
+    let check = |rc: i32| -> Result<()> {
+        if rc != 0 {
+            candle_core::bail!("Qwen4 grouped hyper-connection CUDA error: {rc}");
+        }
+        Ok(())
+    };
+    unsafe {
+        check(ffi::qwen4_hc_group_norm(
+            get_cuda_ptr(input)?,
+            get_cuda_ptr(norm_weight)?,
+            get_cuda_ptr_mut(&normed)?,
+            tokens as i32,
+            hc as i32,
+            hidden as i32,
+            eps,
+            code,
+            stream,
+        ))?;
+    }
+    let packed = normed.matmul(&packed_down.t()?)?;
+    let down = Tensor::zeros((tokens, rank), dtype, device)?;
+    let inject = (down_rows != rank)
+        .then(|| Tensor::zeros((tokens, hc), dtype, device))
+        .transpose()?;
+    unsafe {
+        check(ffi::qwen4_hc_activate(
+            get_cuda_ptr(&packed)?,
+            get_cuda_ptr_mut(&down)?,
+            inject
+                .as_ref()
+                .map(get_cuda_ptr_mut)
+                .transpose()?
+                .unwrap_or(std::ptr::null_mut()),
+            tokens as i32,
+            hc as i32,
+            rank as i32,
+            code,
+            stream,
+        ))?;
+    }
+    let logits = down.matmul(&up.t()?)?;
+    let mixed = Tensor::zeros((tokens, hidden), dtype, device)?;
+    unsafe {
+        check(ffi::qwen4_hc_mix(
+            get_cuda_ptr(&normed)?,
+            get_cuda_ptr(&logits)?,
+            get_cuda_ptr_mut(&mixed)?,
+            tokens as i32,
+            hc as i32,
+            hidden as i32,
+            code,
+            stream,
+        ))?;
+    }
+    Ok((mixed, inject))
+}
+
 /// Hyper-Connection write (Gated Residual post-block).
 #[cfg(feature = "cuda")]
 pub fn hc_write(
@@ -1472,4 +1571,108 @@ pub fn ple_conv_update_slots(
     _dilation: usize,
 ) -> Result<Tensor> {
     candle_core::bail!("qwen4 PLE conv requires cuda feature")
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn sparse_gqa_skips_masked_groups_and_includes_tail() -> candle_core::Result<()> {
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::new_cuda(0)?;
+    let table = Tensor::new(&[[0u32, 1]], &dev)?;
+    let lens = Tensor::new(&[23u32], &dev)?;
+    let pos = Tensor::new(&[22u32], &dev)?;
+    let cu = Tensor::new(&[0u32, 1], &dev)?;
+    let groups = Tensor::new(
+        &[[2u32, 1, 3, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX]],
+        &dev,
+    )?;
+    for dim in [128, 256] {
+        let q = Tensor::zeros((1, 8, dim), DType::F16, &dev)?;
+        let k = Tensor::zeros((2, 16, 1, dim), DType::F16, &dev)?;
+        let v = Tensor::arange(0u32, 32, &dev)?
+            .to_dtype(DType::F16)?
+            .reshape((2, 16, 1, 1))?
+            .broadcast_as(k.shape())?
+            .contiguous()?;
+        for prefill in [true, false] {
+            let out = qsa_sparse_attention(
+                &q,
+                &k,
+                &v,
+                &groups,
+                &pos,
+                &table,
+                &lens,
+                prefill.then_some(&cu),
+                None,
+                None,
+                None,
+                None,
+                1,
+                4,
+                1.,
+                prefill,
+            )?;
+            // Uniform scores over tokens 0..15 and the uncompressed tail 20..22.
+            let error = (out.to_dtype(DType::F32)? - 183. / 19.)?;
+            assert!(error.abs()?.max_all()?.to_scalar::<f32>()? < 0.005);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+    let (hc, hidden, rank) = (4, 2048, 256);
+    let width = hc * hidden;
+    for dtype in [DType::F16, DType::BF16] {
+        if dtype == DType::BF16 && sm < 80 {
+            continue;
+        }
+        let norm = Tensor::rand(-0.25f32, 0.25, width, &dev)?.to_dtype(dtype)?;
+        let down = Tensor::rand(-0.01f32, 0.01, (rank + hc, width), &dev)?.to_dtype(dtype)?;
+        let up = Tensor::rand(-0.1f32, 0.1, (width, rank), &dev)?.to_dtype(dtype)?;
+        for (tokens, combine) in [(1, true), (9, true), (3, false)] {
+            let x = Tensor::rand(-2f32, 2., (tokens, width), &dev)?.to_dtype(dtype)?;
+            let packed = down.narrow(0, 0, if combine { rank + hc } else { rank })?;
+            let (mixed, gates) = hc_read_grouped(&x, &norm, &packed, &up, hc, 1e-6)?;
+            let xf = x.to_dtype(DType::F32)?.reshape((tokens, hc, hidden))?;
+            let rms = (xf.sqr()?.mean_keepdim(2)? + 1e-6)?.sqrt()?;
+            let flat = xf
+                .broadcast_div(&rms)?
+                .flatten_from(1)?
+                .broadcast_mul(&(norm.to_dtype(DType::F32)? + 1.)?)?
+                .to_dtype(dtype)?;
+            let dn = flat.matmul(&packed.narrow(0, 0, rank)?.t()?)?;
+            let act = candle_nn::ops::silu(&(dn / hc as f64)?)?;
+            let mask = candle_nn::ops::sigmoid(&act.matmul(&up.t()?)?)?;
+            let expected = (&flat * mask)?.reshape((tokens, hc, hidden))?.mean(1)?;
+            let check = |a: &Tensor, b: &Tensor| -> Result<()> {
+                let diff = (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?;
+                let err = diff.abs()?.max_all()?.to_scalar::<f32>()?;
+                let tol = if dtype == DType::BF16 { 0.016 } else { 0.002 };
+                assert!(err < tol, "{dtype:?} {tokens} rows: max error {err}");
+                Ok(())
+            };
+            check(&mixed, &expected)?;
+            if combine {
+                let projection = flat.matmul(&packed.narrow(0, rank, hc)?.t()?)?;
+                let reference = (candle_nn::ops::sigmoid(&(projection / hc as f64)?)? * 2.)?;
+                let gates = gates.unwrap();
+                check(&gates, &reference)?;
+                let out = hc_write(&x, &mixed, &gates, hc, hidden)?;
+                let delta = gates
+                    .to_dtype(DType::F32)?
+                    .unsqueeze(2)?
+                    .broadcast_mul(&mixed.to_dtype(DType::F32)?.unsqueeze(1)?)?;
+                check(&out, &(xf + delta)?.flatten_from(1)?.to_dtype(dtype)?)?;
+            } else {
+                assert!(gates.is_none());
+            }
+        }
+    }
+    Ok(())
 }

@@ -4653,6 +4653,37 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_hc_group_norm(
+        input: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        tokens: c_int,
+        hc: c_int,
+        hidden: c_int,
+        eps: f32,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+    pub fn qwen4_hc_activate(
+        packed: *const c_void,
+        down: *mut c_void,
+        inject: *mut c_void,
+        tokens: c_int,
+        hc: c_int,
+        rank: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+    pub fn qwen4_hc_mix(
+        normed: *const c_void,
+        logits: *const c_void,
+        mixed: *mut c_void,
+        tokens: c_int,
+        hc: c_int,
+        hidden: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn qwen4_hc_write(
         hyper_input: *const c_void,
         block_out: *const c_void,

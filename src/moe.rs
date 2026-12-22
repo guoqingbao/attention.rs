@@ -9,7 +9,7 @@ use candle_core::{Result, Tensor};
 #[cfg(feature = "cuda")]
 use kernels::ffi;
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(all(feature = "cuda", feature = "cutlass"), test))]
 fn pad_to(val: usize, align: usize) -> usize {
     (val + align - 1) / align * align
 }
@@ -1613,6 +1613,9 @@ pub fn moe_gemm_nvfp4(
     weight_half_scales: Option<&Tensor>,
 ) -> Result<Tensor> {
     use candle_core::{DType, Storage};
+
+    #[cfg(not(feature = "cutlass"))]
+    let _ = (input_scales, weight_scales_swizzled);
 
     fn cuda_ptr(s: &Storage, dtype: DType) -> candle_core::Result<u64> {
         match s {
@@ -3507,6 +3510,199 @@ pub fn moe_gemm_gguf(
 #[cfg(test)]
 mod tests {
     use super::{build_routed_rows_metadata, RoutedRowsMetadata};
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gguf_indexed_prefill_crosses_grid_y_limit() -> candle_core::Result<()> {
+        use candle_core::quantized::{ggml_file::qtensor_from_ggml, GgmlDType};
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let (rows, n, k) = (65536, 4, 256);
+        // IQ4_NL uses indexed GEMV even for prefill. Nibble 8 maps to +1.
+        let mut block = [0x88; 18];
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        let weights = qtensor_from_ggml(
+            GgmlDType::IQ4_NL,
+            &block.repeat(n * k / 32),
+            vec![1, n, k],
+            &dev,
+        )?;
+        let x = Tensor::ones((rows, k), DType::F32, &dev)?;
+        let sorted = Tensor::arange(0u32, rows as u32, &dev)?;
+        let experts = Tensor::zeros(rows, DType::U32, &dev)?;
+        let out =
+            super::moe_gemm_gguf(&x, &weights, &None, &sorted, &experts, 1, true, DType::F16)?;
+        // Check every row, including the second grid slice and quantization window.
+        let error = (out - k as f64)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(error < 0.25, "maximum error {error}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gguf_grouped_prefill_matches_indexed_across_tiles() -> candle_core::Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+        let (tokens, topk, experts) = (137usize, 2usize, 4usize);
+        let count = tokens * topk;
+        // Skewed segments cross the 32-row boundary, with one empty expert.
+        let mut ids: Vec<_> = (0..count as u32).collect();
+        let expert = |i: u32| {
+            if i % 2 == 0 {
+                0u32
+            } else if i % 7 == 0 {
+                2
+            } else {
+                3
+            }
+        };
+        ids.sort_by_key(|&i| expert(i));
+        let expert_ids = Tensor::from_vec(ids.iter().map(|&i| expert(i)).collect(), count, &dev)?;
+        let sorted = Tensor::from_vec(ids, count, &dev)?;
+        for ty in [GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K] {
+            for (down, n) in [(false, 64), (true, 64), (true, 48)] {
+                let k = if down { 512 } else { 2048 };
+                let w = Tensor::rand(-0.1f32, 0.1, (experts, n, k), &dev)?;
+                let w = QTensor::quantize_on_device(&w, ty, &dev)?;
+                let x = Tensor::rand(-1f32, 1., (if down { count } else { tokens }, k), &dev)?;
+                let scales = down
+                    .then(|| Tensor::rand(0.05f32, 0.7, (tokens, topk), &dev))
+                    .transpose()?;
+                for dtype in [DType::F16, DType::BF16] {
+                    if sm < 80 && dtype == DType::BF16 {
+                        continue;
+                    }
+                    let run = |prefill| {
+                        super::moe_gemm_gguf(
+                            &x,
+                            &w,
+                            &scales,
+                            &sorted,
+                            &expert_ids,
+                            topk,
+                            prefill,
+                            dtype,
+                        )
+                    };
+                    let reference = run(false)?;
+                    let out = run(true)?;
+                    let diff = (&out - &reference)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                    let norm = reference.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                    let err = (diff / norm).sqrt();
+                    // Indexed GEMV quantizes activations to Q8_1. WMMA uses F16/BF16.
+                    assert!(
+                        err < 0.01,
+                        "{ty:?} {dtype:?} down={down} relative RMS {err}"
+                    );
+                    for _ in 0..3 {
+                        let delta = (run(true)? - &out)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                        assert_eq!(delta, 0., "{ty:?} {dtype:?} down={down}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "cutlass")))]
+    #[test]
+    fn fp8_prefill_matches_generic_wmma_for_partial_segments() -> candle_core::Result<()> {
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+        let (tokens, n, k) = (137usize, 192usize, 256usize);
+        let rows = tokens * 2;
+        let ids = (0..rows as u32)
+            .step_by(2)
+            .chain((1..rows as u32).step_by(2));
+        let sorted = Tensor::from_vec(ids.collect(), rows, &dev)?;
+        let experts =
+            Tensor::from_vec((0..rows).map(|i| (i / tokens) as u32).collect(), rows, &dev)?;
+        let w = Tensor::from_vec(
+            (0..2 * n * k).map(|i| (i % 120) as u8).collect(),
+            (2, n, k),
+            &dev,
+        )?;
+        let scales = Tensor::rand(0.01f32, 0.05, (2, 2, 2), &dev)?;
+        // Duplicating each K scale gives the same weights at a 64-column
+        // block size, which exercises the generic WMMA implementation.
+        let small = Tensor::stack(&[&scales, &scales], 3)?.flatten_from(2)?;
+        for down in [false, true] {
+            let x = Tensor::rand(-1f32, 1., (if down { rows } else { tokens }, k), &dev)?;
+            let routing = down
+                .then(|| Tensor::rand(0.1f32, 0.8, (tokens, 2), &dev))
+                .transpose()?;
+            for dtype in [DType::F16, DType::BF16] {
+                if sm < 80 && dtype == DType::BF16 {
+                    continue;
+                }
+                let x = x.to_dtype(dtype)?;
+                let run = |sc, block| {
+                    super::moe_gemm_fp8(
+                        &x, &w, sc, &routing, &sorted, &experts, 2, 128, block, true,
+                    )
+                };
+                let diff = (run(&scales, 128)? - run(&small, 64)?)?.to_dtype(DType::F32)?;
+                assert_eq!(
+                    diff.abs()?.max_all()?.to_scalar::<f32>()?,
+                    0.,
+                    "{dtype:?} down={down}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "cutlass")))]
+    #[test]
+    fn fp8_decode_matches_generic_gemv() -> candle_core::Result<()> {
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+        let sorted = Tensor::new(&[2u32, 4, 0, 6, 3, 5, 1, 7], &dev)?;
+        let experts = Tensor::new(&[0u32, 0, 0, 0, 1, 1, 1, 1], &dev)?;
+        let n = 256;
+        for (k, down) in [(2048, false), (512, true)] {
+            let w = Tensor::from_vec(
+                (0..2 * n * k)
+                    .map(|i| ((i * 37) % 255) as u8)
+                    .map(|v| if v == 127 { 0 } else { v })
+                    .collect(),
+                (2, n, k),
+                &dev,
+            )?;
+            let scales = Tensor::rand(0.001f32, 0.02, (2, n / 128, k / 128), &dev)?;
+            let small = Tensor::stack(&[&scales, &scales], 3)?.flatten_from(2)?;
+            let routing = down
+                .then(|| Tensor::rand(0.01f32, 0.8, (4, 2), &dev))
+                .transpose()?;
+            for dtype in [DType::F16, DType::BF16] {
+                if dtype == DType::BF16 && sm < 80 {
+                    continue;
+                }
+                let x = Tensor::rand(-1f32, 1., (if down { 8 } else { 4 }, k), &dev)?
+                    .to_dtype(dtype)?;
+                let run = |sc, block| {
+                    super::moe_gemm_fp8(
+                        &x, &w, sc, &routing, &sorted, &experts, 2, 128, block, false,
+                    )
+                };
+                let diff = (run(&scales, 128)? - run(&small, 64)?)?.to_dtype(DType::F32)?;
+                assert_eq!(
+                    diff.abs()?.max_all()?.to_scalar::<f32>()?,
+                    0.,
+                    "{dtype:?} k={k}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn assert_metadata_eq(actual: RoutedRowsMetadata, expected: RoutedRowsMetadata) {
         assert_eq!(actual.sorted_token_ids, expected.sorted_token_ids);

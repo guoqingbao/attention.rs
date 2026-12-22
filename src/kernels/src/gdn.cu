@@ -2647,9 +2647,11 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
     const float* beta_base = beta + start * token_stride_g + v_head_idx;
     T* out_base = out + start * token_stride_v + v_head_idx * v_dim;
 
-    __shared__ float q_buf[2][BK];
-    __shared__ float k_buf[2][BK];
-    __shared__ float scalars[2][2];
+    // Stage a group of timesteps together. Each warp fetches one Q/K
+    // pair and the value columns needed by all warps in this block.
+    constexpr int steps = WARPS_PER_BLOCK;
+    __shared__ float q_buf[steps][BK], k_buf[steps][BK];
+    __shared__ float scalars[steps][2], values[steps][WARPS_PER_BLOCK];
 
     const bool v_valid = (v_idx < v_dim);
 
@@ -2666,49 +2668,28 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
         }
     }
 
-    constexpr int TOTAL_THREADS = WARPS_PER_BLOCK * GDN_WARP_SIZE;
-    const int tid = warp_id * GDN_WARP_SIZE + lane;
-
-    if (seq_len > 0) {
-        for (int j = tid; j < BK; j += TOTAL_THREADS) {
-            if (j < k_dim) {
-                q_buf[0][j] = to_float(q_base[j]) * q_scale;
-                k_buf[0][j] = to_float(k_base[j]);
-            } else {
-                q_buf[0][j] = 0.0f;
-                k_buf[0][j] = 0.0f;
+    for (int base = 0; base < seq_len; base += steps) {
+        const int token = base + warp_id;
+        if (token < seq_len) {
+#pragma unroll
+            for (int j = lane; j < BK; j += GDN_WARP_SIZE) {
+                q_buf[warp_id][j] = to_float(q_base[token * token_stride_qk + j]) * q_scale;
+                k_buf[warp_id][j] = to_float(k_base[token * token_stride_qk + j]);
             }
-        }
-        if (tid == 0) {
-            scalars[0][0] = expf(to_float(g_base[0]));
-            scalars[0][1] = to_float(beta_base[0]);
+            const int col = blockIdx.x * WARPS_PER_BLOCK + lane;
+            if (lane < WARPS_PER_BLOCK && col < v_dim)
+                values[warp_id][lane] = to_float(v_base[token * token_stride_v + col]);
+            if (lane == 0) {
+                scalars[warp_id][0] = expf(g_base[token * token_stride_g]);
+                scalars[warp_id][1] = beta_base[token * token_stride_g];
+            }
         }
         __syncthreads();
-    }
 
-    for (int t = 0; t < seq_len; ++t) {
-        const int cur = t & 1;
-        const int nxt = 1 - cur;
-
-        if (t + 1 < seq_len) {
-            const T* q_next = q_base + (t + 1) * token_stride_qk;
-            const T* k_next = k_base + (t + 1) * token_stride_qk;
-            for (int j = tid; j < BK; j += TOTAL_THREADS) {
-                if (j < k_dim) {
-                    q_buf[nxt][j] = to_float(q_next[j]) * q_scale;
-                    k_buf[nxt][j] = to_float(k_next[j]);
-                } else {
-                    q_buf[nxt][j] = 0.0f;
-                    k_buf[nxt][j] = 0.0f;
-                }
-            }
-            if (tid == 0) {
-                scalars[nxt][0] = expf(to_float(g_base[(t + 1) * token_stride_g]));
-                scalars[nxt][1] = to_float(beta_base[(t + 1) * token_stride_g]);
-            }
-        }
-
-        if (v_valid) {
+        // Only the recurrence is serial. Keep the state in registers.
+        const int count = min(steps, seq_len - base);
+        for (int cur = 0; v_valid && cur < count; ++cur) {
+            const int t = base + cur;
             const float decay = scalars[cur][0];
             const float beta_t = scalars[cur][1];
 
@@ -2720,7 +2701,7 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
                 kv_partial = __fmaf_rn(s_shard[r], k_buf[cur][k_idx], kv_partial);
             }
             const float kv_mem = warp_reduce_sum(kv_partial);
-            const float delta = (to_float(v_base[t * token_stride_v + v_idx]) - kv_mem) * beta_t;
+            const float delta = (values[cur][warp_id] - kv_mem) * beta_t;
 
             float y_partial = 0.0f;
 #pragma unroll
