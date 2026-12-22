@@ -95,7 +95,7 @@ __global__ void moe_gemm_gguf_kernel(
     const int wrapId = threadIdx.y;
     const int nWraps = blockDim.y;
     const int row = blockIdx.x * nWraps + wrapId; // This is the 'n' dimension (output row)
-    const int m_idx = blockIdx.y; // This is the 'm' dimension (token index)
+    const int m_idx = blockIdx.y + blockIdx.z * gridDim.y;
     
     // This block computes the dot product for `output[token_id][n_row]`
     
@@ -204,7 +204,8 @@ extern "C" void moe_gemm_gguf(
     }
 
     const int nWraps = 4;
-    dim3 grid_dim(ceil_div(size_n, nWraps), min(size_m, max_grid_y), ceil_div(size_m, max_grid_y));
+    const int slices = ceil_div(size_m, max_grid_y);
+    dim3 grid_dim(ceil_div(size_n, nWraps), ceil_div(size_m, slices), slices);
     dim3 block_dim(WARP_SIZE, nWraps, 1);
 
     //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5,

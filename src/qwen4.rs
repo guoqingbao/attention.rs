@@ -1473,3 +1473,51 @@ pub fn ple_conv_update_slots(
 ) -> Result<Tensor> {
     candle_core::bail!("qwen4 PLE conv requires cuda feature")
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn sparse_gqa_skips_masked_groups_and_includes_tail() -> candle_core::Result<()> {
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::new_cuda(0)?;
+    let table = Tensor::new(&[[0u32, 1]], &dev)?;
+    let lens = Tensor::new(&[23u32], &dev)?;
+    let pos = Tensor::new(&[22u32], &dev)?;
+    let cu = Tensor::new(&[0u32, 1], &dev)?;
+    let groups = Tensor::new(
+        &[[2u32, 1, 3, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX]],
+        &dev,
+    )?;
+    for dim in [128, 256] {
+        let q = Tensor::zeros((1, 8, dim), DType::F16, &dev)?;
+        let k = Tensor::zeros((2, 16, 1, dim), DType::F16, &dev)?;
+        let v = Tensor::arange(0u32, 32, &dev)?
+            .to_dtype(DType::F16)?
+            .reshape((2, 16, 1, 1))?
+            .broadcast_as(k.shape())?
+            .contiguous()?;
+        for prefill in [true, false] {
+            let out = qsa_sparse_attention(
+                &q,
+                &k,
+                &v,
+                &groups,
+                &pos,
+                &table,
+                &lens,
+                prefill.then_some(&cu),
+                None,
+                None,
+                None,
+                None,
+                1,
+                4,
+                1.,
+                prefill,
+            )?;
+            // Uniform scores over tokens 0..15 and the uncompressed tail 20..22.
+            let error = (out.to_dtype(DType::F32)? - 183. / 19.)?;
+            assert!(error.abs()?.max_all()?.to_scalar::<f32>()? < 0.005);
+        }
+    }
+    Ok(())
+}

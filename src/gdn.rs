@@ -3215,3 +3215,48 @@ pub fn l2_norm_range(
 ) -> Result<Option<Tensor>> {
     Ok(None)
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn varlen_gqa_preserves_state_across_partial_tiles() -> candle_core::Result<()> {
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::new_cuda(0)?;
+    // With one-hot Q/K and beta=1/2, this recurrence halves the distance
+    // to one at every step. The two sequences share no state.
+    let mut data = vec![0f32; 14 * 128];
+    for row in data.chunks_mut(128) {
+        row[0] = 1.;
+    }
+    let q = Tensor::from_vec(data, (14, 1, 128), &dev)?;
+    let v = Tensor::ones((14, 2, 13), DType::F32, &dev)?;
+    let g = Tensor::zeros((14, 2), DType::F32, &dev)?;
+    let beta = Tensor::full(0.5f32, (14, 2), &dev)?;
+    let mut state = Tensor::zeros((2, 2, 128, 13), DType::F32, &dev)?;
+    let snapshots = Tensor::zeros((14, 2, 128, 13), DType::F32, &dev)?;
+    let slots = Tensor::new(&[1i64, 0], &dev)?;
+    let cu = Tensor::new(&[0u32, 11, 14], &dev)?;
+    let out = gated_delta_rule_recurrence_varlen_gqa(
+        &q,
+        &q,
+        &v,
+        &g,
+        &beta,
+        &mut state,
+        &slots,
+        &cu,
+        1.,
+        Some(&snapshots),
+    )?;
+    let expected = |step| 1f32 - 0.5f32.powi(step);
+    for (i, row) in out.flatten_all()?.to_vec1::<f32>()?.chunks(26).enumerate() {
+        let step = if i < 11 { i + 1 } else { i - 10 };
+        assert!(row.iter().all(|&v| v == expected(step as i32)));
+    }
+    for (slot, last, steps) in [(1, 10, 11), (0, 13, 3)] {
+        let final_state = state.get(slot)?;
+        assert_eq!(final_state.max_all()?.to_scalar::<f32>()?, expected(steps));
+        let diff = (final_state - snapshots.get(last)?)?;
+        assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    }
+    Ok(())
+}

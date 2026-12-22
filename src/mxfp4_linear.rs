@@ -28,7 +28,7 @@ fn is_hardware_mxfp4_available(dev: &candle_core::Device) -> bool {
 }
 
 /// Pad dimension up to the nearest multiple of `align`.
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", feature = "cutlass"))]
 fn pad_to(val: usize, align: usize) -> usize {
     (val + align - 1) / align * align
 }
