@@ -4740,6 +4740,35 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_qsa_prepare_packed(
+        packed: *const c_void,
+        q_weight: *const c_void,
+        k_weight: *const c_void,
+        cos: *const c_void,
+        sin: *const c_void,
+        positions: *const i64,
+        cu_seqlens_q: *const i32,
+        slots: *const i64,
+        accum: *mut f32,
+        queries: *mut c_void,
+        groups: *mut c_void,
+        rows: c_int,
+        sequences: c_int,
+        max_slots: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        ratio: c_int,
+        rotary_dim: c_int,
+        max_pos: c_int,
+        eps: f32,
+        interleaved: c_int,
+        input_dtype: c_int,
+        norm_dtype: c_int,
+        rope_dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn qwen4_qsa_update_decode_pending(
         raw_keys: *const c_void,
         positions: *const i64,
