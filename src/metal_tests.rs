@@ -303,3 +303,256 @@ fn dense_expert_tiles_cross_route_and_weight_boundaries() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mixed_norm_matches_candle_activation_casts() -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    let mut state = 42u32;
+    let mut random = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state as i32) as f32 / 1.7e9
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        for dim in [
+            32, 64, 128, 192, 256, 1024, 1536, 2048, 2560, 3584, 4096, 5120, 8192,
+        ] {
+            let values =
+                Tensor::from_vec((0..257 * dim).map(|_| random()).collect(), (257, dim), &dev)?
+                    .to_dtype(dtype)?;
+            let x = values.narrow(0, 1, 128)?;
+            let r = values.narrow(0, 129, 128)?;
+            let w = Tensor::from_vec((0..dim).map(|_| random()).collect(), dim, &dev)?;
+            for residual in [Some(&r), None] {
+                let sum = if let Some(r) = residual {
+                    (&x + r)?
+                } else {
+                    x.clone()
+                };
+                let expected = candle_nn::ops::rms_norm(&sum.to_dtype(DType::F32)?, &w, 1e-6)?
+                    .to_dtype(dtype)?;
+                let (out, actual_sum) = crate::norm::rms_norm_mixed_metal(&x, residual, &w, 1e-6)?;
+                let bits = |t: &Tensor| -> Result<Vec<u32>> {
+                    Ok(t.to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect())
+                };
+                if let Some(actual_sum) = actual_sum {
+                    assert!(bits(&actual_sum)? == bits(&sum)?);
+                }
+                let wrong = bits(&out)?
+                    .into_iter()
+                    .zip(bits(&expected)?)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    wrong,
+                    0,
+                    "{dtype:?}, {dim}, residual={}",
+                    residual.is_some()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vocab_topk_preserves_ties_offsets_and_multistage_merges() -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    for (vocab, k) in [(3, 3), (257, 1), (8193, 32), (248320, 20), (262145, 64)] {
+        let values: Vec<f32> = (0..vocab * 3)
+            .map(|i| {
+                if i < vocab {
+                    1000.
+                } else if i == 2 * vocab - 1 {
+                    30.
+                } else if i < vocab * 2 {
+                    (i % 23) as f32
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect();
+        let logits = Tensor::from_slice(&values, (3, vocab), &dev)?.narrow(0, 1, 2)?;
+        let (scores, ids) = crate::topk::vocab_topk(&logits, k)?;
+        let ids = ids.to_vec2::<u32>()?;
+        let scores = scores.to_vec2::<f32>()?;
+        for (i, row) in values[vocab..].chunks_exact(vocab).enumerate() {
+            let mut expected: Vec<_> = (0..vocab).collect();
+            expected.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+            for rank in 0..k {
+                assert_eq!(ids[i][rank] as usize, expected[rank]);
+                assert_eq!(scores[i][rank], row[expected[rank]]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gdn_column_updates_match_scalar_reference() -> Result<()> {
+    use crate::gdn::{gated_delta_rule_decode_slots_gqa, gated_delta_rule_recurrence_varlen_gqa};
+    let dev = Device::new_metal(0)?;
+    let mut seed = 42u32;
+    let mut random = |len| -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32) as f32 / 2.1e10
+            })
+            .collect()
+    };
+    // Width 37 ends with five active lanes. Every lane must continue
+    // providing Q/K values, including the last lane of the SIMD group.
+    for dim in [64, 128] {
+        let (tokens, heads, width) = (5, 2, 37);
+        let queries = random(tokens * dim);
+        let keys = random(tokens * dim);
+        let values = random(tokens * heads * width);
+        let mut reference = random(heads * dim * width);
+        let init = || Tensor::from_slice(&reference, (1, heads, dim, width), &dev);
+        let mut prefill = init()?;
+        let mut decode = init()?;
+        let q = Tensor::from_slice(&queries, (tokens, 1, dim), &dev)?;
+        let k = Tensor::from_slice(&keys, (tokens, 1, dim), &dev)?;
+        let v = Tensor::from_slice(&values, (tokens, heads, width), &dev)?;
+        // A zero log gate removes transcendental rounding from the oracle.
+        let g = Tensor::zeros((tokens, heads), DType::F32, &dev)?;
+        let beta = Tensor::full(0.5f32, (tokens, heads), &dev)?;
+        let slot = Tensor::new(&[0i64], &dev)?;
+        let cu = Tensor::new(&[0u32, tokens as u32], &dev)?;
+        let snap = Tensor::zeros((tokens, heads, dim, width), DType::F32, &dev)?;
+        let out = gated_delta_rule_recurrence_varlen_gqa(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &mut prefill,
+            &slot,
+            &cu,
+            0.125,
+            Some(&snap),
+        )?;
+        let flat = |t: &Tensor| t.flatten_all()?.to_vec1::<f32>();
+        for t in 0..tokens {
+            let step = gated_delta_rule_decode_slots_gqa(
+                &q.narrow(0, t, 1)?,
+                &k.narrow(0, t, 1)?,
+                &v.narrow(0, t, 1)?,
+                &g.narrow(0, t, 1)?,
+                &beta.narrow(0, t, 1)?,
+                &mut decode,
+                &slot,
+                0.125,
+            )?;
+            let mut expected = vec![0f32; heads * width];
+            for h in 0..heads {
+                for col in 0..width {
+                    let at = |j: usize| (h * dim + j) * width + col;
+                    let mut kv = 0f32;
+                    for j in 0..dim {
+                        let key = keys[t * dim + j];
+                        let s = reference[at(j)];
+                        kv = if dim == 64 {
+                            kv + s * key
+                        } else {
+                            s.mul_add(key, kv)
+                        };
+                    }
+                    let delta = (values[(t * heads + h) * width + col] - kv) * 0.5;
+                    let mut y = 0f32;
+                    for j in 0..dim {
+                        let s = &mut reference[at(j)];
+                        *s = keys[t * dim + j].mul_add(delta, *s);
+                        y = s.mul_add(queries[t * dim + j] * 0.125, y);
+                    }
+                    expected[h * width + col] = y;
+                }
+            }
+            assert_eq!(flat(&step)?, expected);
+            assert_eq!(flat(&out.get(t)?)?, expected);
+            assert!(flat(&snap.get(t)?)? == reference);
+            assert!(flat(&decode)? == reference);
+        }
+        assert!(flat(&prefill)? == reference);
+    }
+    Ok(())
+}
+
+#[test]
+fn gdn_packed_normalization_and_inactive_slots() -> Result<()> {
+    use crate::gdn::*;
+    let dev = Device::new_metal(0)?;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        for d in [64, 96, 128] {
+            let stride = 4 * d;
+            let x = Tensor::from_vec(
+                (0..stride * 3).map(|i| (i % 17) as f32 - 8.).collect(),
+                (3, stride),
+                &dev,
+            )?
+            .to_dtype(dtype)?;
+            let norm = l2_norm_range(&x, d, 1, stride, d, 1e-6)?.unwrap();
+            let compact = x.narrow(1, d, d)?.contiguous()?.reshape((3, 1, d))?;
+            let standard = l2_norm_last_dim(&compact, 1e-6)?;
+            let flat = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            assert_eq!(flat(&norm)?, flat(&standard)?);
+            if d == 96 {
+                continue;
+            }
+            let g = Tensor::zeros((3, 2), dtype, &dev)?;
+            let beta = Tensor::full(0.5f32, (3, 2), &dev)?.to_dtype(dtype)?;
+            let slots = Tensor::new(&[1i64, -1, 0], &dev)?;
+            let state = || Tensor::zeros((3, 2, d, d), DType::F32, &dev);
+            let mut a = state()?;
+            let mut b = state()?;
+            let packed = gated_delta_rule_decode_slots_gqa_strided_v(
+                &norm,
+                &norm,
+                &x,
+                2 * d,
+                stride,
+                &g,
+                &beta,
+                &mut a,
+                &slots,
+                0.125,
+            )?
+            .unwrap();
+            let v = x
+                .narrow(1, 2 * d, 2 * d)?
+                .contiguous()?
+                .reshape((3, 2, d))?;
+            let expected = gated_delta_rule_decode_slots_gqa(
+                &norm, &norm, &v, &g, &beta, &mut b, &slots, 0.125,
+            )?;
+            // Packed decode and one-token prefill must also agree when
+            // the caller supplies half-precision gates and a skipped slot.
+            let mut prefill_state = state()?;
+            let cu = Tensor::new(&[0u32, 1, 2, 3], &dev)?;
+            let prefill = gated_delta_rule_recurrence_varlen_gqa(
+                &norm,
+                &norm,
+                &v,
+                &g,
+                &beta,
+                &mut prefill_state,
+                &slots,
+                &cu,
+                0.125,
+                None,
+            )?;
+            assert_eq!(flat(&prefill)?, flat(&expected)?);
+            assert!(flat(&prefill_state)? == flat(&b)?);
+            assert_eq!(flat(&packed)?, flat(&expected)?);
+            assert!(flat(&a)? == flat(&b)?);
+            assert!(flat(&packed.get(1)?)?.iter().all(|&v| v == 0.));
+            assert!(flat(&a.get(2)?)?.iter().all(|&v| v == 0.));
+        }
+    }
+    Ok(())
+}

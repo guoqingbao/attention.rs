@@ -788,3 +788,41 @@ mod metal_tests {
         Ok(())
     }
 }
+
+/// Select the highest-scoring tokens per vocabulary row on Metal.
+/// Scores are unmodified. Equal scores are ordered by ascending token ID.
+#[cfg(feature = "metal")]
+pub fn vocab_topk(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor)> {
+    let (rows, vocab) = logits.dims2()?;
+    if logits.dtype() != DType::F32
+        || rows == 0
+        || k == 0
+        || k > vocab.min(64)
+        || logits.elem_count() > u32::MAX as usize
+    {
+        candle::bail!("vocab_topk expects nonempty F32 logits and 1 <= k <= min(vocab, 64)");
+    }
+    let input = get_metal_slice(&logits.contiguous()?)?;
+    let dev = input.storage.device();
+    let scores = Tensor::zeros((rows, k), DType::F32, logits.device())?;
+    let ids = Tensor::zeros((rows, k), DType::U32, logits.device())?;
+    let tiles = vocab.div_ceil(256);
+    // A candidate holds one float score and one u32 index.
+    let scratch = |n| dev.new_buffer(2 * rows * n * k, DType::U32, "vocab_topk");
+    let a = scratch(tiles)?;
+    let b = scratch(tiles.div_ceil(32))?;
+    let encoder = dev.command_encoder()?;
+    metal_kernels::call_vocab_topk(
+        dev.device(),
+        encoder.as_ref(),
+        (input.storage.buffer(), input.offset_in_bytes),
+        [&a, &b],
+        get_metal_slice(&scores)?.storage.buffer(),
+        get_metal_slice(&ids)?.storage.buffer(),
+        rows as u32,
+        vocab as u32,
+        k as u32,
+    )
+    .map_err(candle::Error::wrap)?;
+    Ok((scores, ids))
+}

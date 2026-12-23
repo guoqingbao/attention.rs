@@ -13,7 +13,7 @@ inline float norm_to_float<float>(float value) {
     return value;
 }
 
-template <typename T>
+template <typename T, bool ADD, bool CANDLE>
 kernel void add_rms_norm_kernel(
     const device T* x [[buffer(0)]],
     const device T* residual [[buffer(1)]],
@@ -32,20 +32,35 @@ kernel void add_rms_norm_kernel(
         return;
     }
     const uint threads = threads3.x;
-    threadgroup float partial[256];
+    threadgroup float partial[CANDLE ? 1024 : 256];
     const uint base = row * static_cast<uint>(dim);
     float sumsq = 0.0f;
     for (uint i = tid; i < static_cast<uint>(dim); i += threads) {
-        const T sum = T(norm_to_float(x[base + i]) + norm_to_float(residual[base + i]));
-        sum_output[base + i] = sum;
+        T sum = x[base + i];
+        if (ADD) {
+            sum = T(norm_to_float(sum) + norm_to_float(residual[base + i]));
+            sum_output[base + i] = sum;
+        }
         const float value = norm_to_float(sum);
         sumsq += value * value;
     }
     partial[tid] = sumsq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Merge the same pairs as the descending 128, 64, ... 1 tree.
-    // One SIMD group finishes the reduction without eight group barriers.
-    if (tid < 32) {
+    // Candle uses up to 1024 threads. Preserve its descending-stride
+    // reduction tree, including the last five levels within a SIMD group.
+    if (CANDLE) {
+        for (uint stride = threads / 2; stride >= 32; stride >>= 1) {
+            if (tid < stride) partial[tid] += partial[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid < 32) {
+            float total = partial[tid];
+            for (uint stride = 16; stride > 0; stride >>= 1) {
+                total += simd_shuffle_xor(total, stride);
+            }
+            if (tid == 0) partial[0] = total;
+        }
+    } else if (tid < 32) {
         float sums[8];
         for (uint i = 0; i < 8; ++i) sums[i] = partial[32 * i + tid];
         for (uint stride = 4; stride > 0; stride >>= 1) {
@@ -58,15 +73,16 @@ kernel void add_rms_norm_kernel(
         if (tid == 0) partial[0] = total;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float scale = rsqrt(partial[0] / static_cast<float>(dim) + eps);
+    const float variance = partial[0] / static_cast<float>(dim) + eps;
+    const float scale = CANDLE ? 1.0f / sqrt(variance) : rsqrt(variance);
     for (uint i = tid; i < static_cast<uint>(dim); i += threads) {
-        output[base + i] = T(norm_to_float(sum_output[base + i]) * scale * weight[i]);
+        output[base + i] = T(norm_to_float(ADD ? sum_output[base + i] : x[base + i]) * scale * weight[i]);
     }
 }
 
-#define INSTANTIATE_ADD_RMS_NORM(type, name) \
-    template [[host_name("attention_add_rms_norm_" #name)]] [[kernel]] \
-    void add_rms_norm_kernel<type>( \
+#define INSTANTIATE_NORM(type, name, prefix, add, candle) \
+    template [[host_name(prefix #name)]] [[kernel]] \
+    void add_rms_norm_kernel<type, add, candle>( \
         const device type* x [[buffer(0)]], \
         const device type* residual [[buffer(1)]], \
         const device float* weight [[buffer(2)]], \
@@ -79,8 +95,13 @@ kernel void add_rms_norm_kernel(
         uint3 threads3 [[threads_per_threadgroup]], \
         uint3 row3 [[threadgroup_position_in_grid]]);
 
-INSTANTIATE_ADD_RMS_NORM(float, float)
-INSTANTIATE_ADD_RMS_NORM(half, half)
+#define INSTANTIATE_MIXED_NORM(type, name) \
+    INSTANTIATE_NORM(type, name, "attention_add_rms_norm_", true, false) \
+    INSTANTIATE_NORM(type, name, "candle_add_rms_norm_", true, true) \
+    INSTANTIATE_NORM(type, name, "candle_rms_norm_", false, true)
+
+INSTANTIATE_NORM(float, float, "attention_add_rms_norm_", true, false)
+INSTANTIATE_MIXED_NORM(half, half)
 #if defined(__HAVE_BFLOAT__)
-INSTANTIATE_ADD_RMS_NORM(bfloat, bfloat16_t)
+INSTANTIATE_MIXED_NORM(bfloat, bfloat16_t)
 #endif

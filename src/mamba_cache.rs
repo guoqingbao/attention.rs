@@ -194,11 +194,10 @@ impl candle_core::InplaceOp2 for ScatterRowsUpdate {
         }
 
         let dev = dst.device();
-        let command_buffer = dev.command_buffer()?;
-        command_buffer.set_label("mamba-scatter-rows-update");
+        let encoder = dev.command_encoder()?;
         metal_kernels::call_gdn_mamba_scatter_rows(
             dev.device(),
-            &*command_buffer,
+            encoder.as_ref(),
             metal_kernels::Kernels::default(),
             dst.dtype(),
             src.buffer(),
