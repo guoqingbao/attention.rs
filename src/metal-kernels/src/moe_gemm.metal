@@ -6,7 +6,8 @@ using namespace metal;
 // MoE GEMM kernel for Metal
 //
 // Computes: output[m, n] = input[token_id, :] @ weight[expert_id, n, :]^T
-// where token_id = sorted_token_ids[m] / topk, expert_id = expert_ids[m]
+// Each sorted route scatters back to its original token * topk + slot.
+// Gate/up reads token_id / topk. Weighted down reads the full route index.
 //
 // Optionally applies topk_weights for weighted accumulation in the down
 // projection pass.
@@ -44,11 +45,11 @@ template <typename T>
     int token_id = sorted_token_ids[m_out];
     int expert_id = expert_ids[m_out];
 
-    int input_token = token_id / topk;
+    int input_token = has_topk_weights ? token_id : token_id / topk;
 
     if (expert_id < 0 || expert_id >= num_experts) {
         if (lane_id == 0) {
-            output[m_out * size_n + n_out] = T(0);
+            output[long(token_id) * size_n + n_out] = T(0);
         }
         return;
     }
@@ -82,16 +83,16 @@ template <typename T>
     if (lane_id == 0) {
         if (has_topk_weights != 0) {
             float tw = topk_weights[token_id];
-            output[m_out * size_n + n_out] = T(sum_f * tw);
+            output[long(token_id) * size_n + n_out] = T(sum_f * tw);
         } else {
-            output[m_out * size_n + n_out] = T(sum_f);
+            output[long(token_id) * size_n + n_out] = T(sum_f);
         }
     }
 }
 
 // GEMM kernel using simdgroup_matrix for larger M.
 // Uses tiled approach: BLOCK_M x BLOCK_N output tile per threadgroup.
-// Grid: (ceil(N/BLOCK_N), ceil(size_m/BLOCK_M), 1), threads_per_group: 32
+// Grid: (ceil(N/BLOCK_N), ceil(size_m/BLOCK_M) + num_experts - 1, 1)
 template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 [[kernel]] void moe_gemm_kernel(
     device const T       *input           [[ buffer(0) ]],
@@ -109,100 +110,75 @@ template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
     uint3 gid            [[ threadgroup_position_in_grid ]],
     uint  lane_id        [[ thread_index_in_simdgroup ]]
 ) {
-    threadgroup half s_a[BLOCK_M][BLOCK_K];
-    threadgroup half s_b[BLOCK_K][BLOCK_N];
+    // Every run of one expert inside a route tile has a unique key.
+    // Keys are monotone, so one lower_bound replaces the Cartesian product
+    // of all experts and all route tiles. Empty experts leave harmless gaps.
+    const int tile = int(gid.y);
+    int lo = 0, hi = size_m;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        const int expert = expert_ids[mid];
+        if (expert >= 0 && expert + mid / BLOCK_M < tile) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == size_m) return;
+    const int target_expert = expert_ids[lo];
+    if (target_expert < 0 || target_expert >= num_experts ||
+        target_expert + lo / BLOCK_M != tile) return;
 
+    const int tid = int(lane_id);
+    const int row = lo + tid;
+    const bool valid = row < size_m && row / BLOCK_M == lo / BLOCK_M &&
+                       expert_ids[row] == target_expert;
+    const int token_id = valid ? sorted_token_ids[row] : -1;
+    const int input_row = valid ? (has_topk_weights ? token_id : token_id / topk) : -1;
+    const int global_col_base = gid.x * BLOCK_N;
+    const int col = global_col_base + tid;
+
+    threadgroup T s_a[BLOCK_M][BLOCK_K];
+    threadgroup T s_b[BLOCK_N][BLOCK_K];
     simdgroup_matrix<float, 8, 8> acc[BLOCK_M/8][BLOCK_N/8];
-
-    #pragma unroll
     for (int i = 0; i < BLOCK_M/8; ++i) {
-        #pragma unroll
         for (int j = 0; j < BLOCK_N/8; ++j) {
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
-    const int target_expert = int(gid.z);
-    // expert_ids is sorted. Find this expert's half-open route range so every
-    // matrix tile has one B matrix and remains valid across expert boundaries.
-    int lo = 0, hi = size_m;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (expert_ids[mid] < target_expert) lo = mid + 1; else hi = mid;
-    }
-    const int expert_begin = lo;
-    hi = size_m;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (expert_ids[mid] <= target_expert) lo = mid + 1; else hi = mid;
-    }
-    const int expert_end = lo;
-    int global_col_base = gid.x * BLOCK_N;
-    int global_row_base = expert_begin + int(gid.y) * BLOCK_M;
-    if (global_row_base >= expert_end) return;
-
-    int tid = lane_id;
-
-    // Precompute token and expert mappings for this tile's rows
-    int token_ids_local[BLOCK_M];
-    int expert_ids_local[BLOCK_M];
-    for (int i = 0; i < BLOCK_M; ++i) {
-        int m = global_row_base + i;
-        if (m < expert_end) {
-            token_ids_local[i] = sorted_token_ids[m] / topk;
-            expert_ids_local[i] = expert_ids[m];
-        } else {
-            token_ids_local[i] = 0;
-            expert_ids_local[i] = -1;
-        }
-    }
-
     for (int k = 0; k < size_k; k += BLOCK_K) {
-        // Load A tile: input rows selected by sorted_token_ids
+        // Lanes read adjacent K values. Share one route lookup per lane.
+        const int gc = k + tid;
         for (int i = 0; i < BLOCK_M; ++i) {
-            int gc = k + tid;
-            half val = 0.0h;
-            if (expert_ids_local[i] >= 0 && gc < size_k) {
-                val = static_cast<half>(float(input[token_ids_local[i] * size_k + gc]));
-            }
-            s_a[i][tid] = val;
+            const int r = simd_shuffle(input_row, i);
+            s_a[i][tid] = r >= 0 && gc < size_k ? input[long(r) * size_k + gc] : T(0);
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        int n_local = tid;
-        int gn = global_col_base + n_local;
-        if (target_expert < num_experts && gn < size_n) {
-            device const T* w_row = weights + ((long)target_expert * size_n + gn) * size_k + k;
-            #pragma unroll
-            for (int j = 0; j < BLOCK_K; ++j) {
-                s_b[j][n_local] = (k + j < size_k) ? static_cast<half>(float(w_row[j])) : 0.0h;
-            }
-        } else {
-            #pragma unroll
-            for (int j = 0; j < BLOCK_K; ++j) {
-                s_b[j][n_local] = 0.0h;
+        const long base = (long(target_expert) * size_n + global_col_base) * size_k;
+        const bool full = global_col_base + BLOCK_N <= size_n && k + BLOCK_K <= size_k;
+        if (!full) {
+            for (int i = 0; i < BLOCK_N; ++i) {
+                s_b[i][tid] = global_col_base + i < size_n && gc < size_k
+                    ? weights[base + long(i) * size_k + gc] : T(0);
             }
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Compute via simdgroup MMA
-        for (int k_step = 0; k_step < BLOCK_K; k_step += 8) {
-            simdgroup_matrix<half, 8, 8> fragA;
-            simdgroup_matrix<half, 8, 8> fragB;
-
-            #pragma unroll
-            for (int row_tile = 0; row_tile < BLOCK_M/8; ++row_tile) {
-                #pragma unroll
-                for (int col_tile = 0; col_tile < BLOCK_N/8; ++col_tile) {
-                    simdgroup_load(fragA, &s_a[row_tile * 8][k_step], BLOCK_K, ulong2(0,0), false);
-                    simdgroup_load(fragB, &s_b[k_step][col_tile * 8], BLOCK_N, ulong2(0,0), false);
-                    simdgroup_multiply_accumulate(acc[row_tile][col_tile], fragA, fragB, acc[row_tile][col_tile]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int step = 0; step < BLOCK_K; step += 8) {
+            simdgroup_matrix<T, 8, 8> b[BLOCK_N/8];
+            for (int j = 0; j < BLOCK_N/8; ++j) {
+                if (full) {
+                    simdgroup_load(b[j], weights + base + long(j * 8) * size_k + k + step,
+                                   size_k, ulong2(0,0), true);
+                } else {
+                    simdgroup_load(b[j], &s_b[j * 8][step], BLOCK_K, ulong2(0,0), true);
+                }
+            }
+            for (int i = 0; i < BLOCK_M/8; ++i) {
+                simdgroup_matrix<T, 8, 8> a;
+                simdgroup_load(a, &s_a[i * 8][step], BLOCK_K);
+                for (int j = 0; j < BLOCK_N/8; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a, b[j], acc[i][j]);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Store results
@@ -218,24 +194,13 @@ template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    int local_r = tid;
-    int global_r = global_row_base + local_r;
-
-    if (local_r < BLOCK_M && global_r < expert_end) {
-        int token_id = sorted_token_ids[global_r];
-        int eid = expert_ids[global_r];
-        if (eid >= 0 && eid < num_experts) {
-            float tw = 1.0f;
-            if (has_topk_weights != 0) {
-                tw = topk_weights[token_id];
-            }
-            for (int local_c = 0; local_c < BLOCK_N; ++local_c) {
-                int global_c = global_col_base + local_c;
-                if (global_c < size_n) {
-                    float val = s_out[local_r][local_c] * tw;
-                    output[global_r * size_n + global_c] = T(val);
-                }
-            }
+    // Scatter routes in their original order, with coalesced output stores.
+    const float tw = valid && has_topk_weights ? topk_weights[token_id] : 1.0f;
+    for (int i = 0; i < BLOCK_M; ++i) {
+        const int dst = simd_shuffle(token_id, i);
+        const float weight = simd_shuffle(tw, i);
+        if (dst >= 0 && col < size_n) {
+            output[long(dst) * size_n + col] = T(s_out[i][tid] * weight);
         }
     }
 }
@@ -274,6 +239,26 @@ void moe_gemm_kernel<half, 32, 32, 32>(
 #if defined(__HAVE_BFLOAT__)
 template [[host_name("moe_gemm_bfloat16_32_32_32")]] [[kernel]]
 void moe_gemm_kernel<bfloat16_t, 32, 32, 32>(
+    device const bfloat16_t*, device const bfloat16_t*,
+    device const int*, device const int*, device const float*,
+    device bfloat16_t*,
+    constant int&, constant int&, constant int&,
+    constant int&, constant int&, constant int&,
+    uint3, uint);
+#endif
+// Instantiations: GEMM 8x32x32
+template [[host_name("moe_gemm_half_8_32_32")]] [[kernel]]
+void moe_gemm_kernel<half, 8, 32, 32>(
+    device const half*, device const half*,
+    device const int*, device const int*, device const float*,
+    device half*,
+    constant int&, constant int&, constant int&,
+    constant int&, constant int&, constant int&,
+    uint3, uint);
+
+#if defined(__HAVE_BFLOAT__)
+template [[host_name("moe_gemm_bfloat16_8_32_32")]] [[kernel]]
+void moe_gemm_kernel<bfloat16_t, 8, 32, 32>(
     device const bfloat16_t*, device const bfloat16_t*,
     device const int*, device const int*, device const float*,
     device bfloat16_t*,

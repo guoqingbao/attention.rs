@@ -1,10 +1,8 @@
 // MoE GEMM/GEMV kernel for GGUF quantized weights on Metal.
 //
-// Supports Q8_0, Q2_K, Q4_K, Q5_K, Q6_K weight formats.
-//
-// Two kernel variants:
-//   1. GEMV: One simdgroup per output element — optimal for decode (small M)
-//   2. GEMM: Tiled with threadgroup dequantization — optimal for prefill (larger M)
+// The Rust dispatcher uses GEMV for both decode and prefill. The legacy
+// tiled kernel below assumes a single expert for a full tile, which sorted
+// routes do not guarantee.
 //
 // Weight layout: [num_experts, N, K/qk * block_size_bytes] (packed GGUF)
 // Input layout:  [num_input_tokens, K] (half or bfloat16)
@@ -21,14 +19,24 @@ using namespace metal;
 
 #define MOE_WARP_SIZE 32
 
+// Each table entry stores the first four values in the low nibbles
+// and the next four in the high nibbles of the same bytes.
+inline int iq1_value(int grid_index, int j) {
+    const uint shift = 8 * (j % 4) + 4 * (j / 4);
+    return int((iq1s_grid_gpu[grid_index] >> shift) & 15);
+}
+
+// A pipeline is reused across all layers with the same weight encoding.
+constant int gguf_format [[function_constant(0)]];
+
 // ============================================================
-// GEMV Kernel — one simdgroup per (m, n) output element
+// GEMV kernel for packed Q and IQ weights
 //
 // Each simdgroup streams over the K dimension, dequantizing
 // weight blocks on-the-fly and computing the dot product with
 // the corresponding input row.
 //
-// Grid:  (ceil(N/4), size_m, 1)
+// Grid:  (ceil(N/columns), size_m, 1), columns = 16 for formats 6..9, else 4
 // Block: (32, 4, 1) — 4 warps per threadgroup
 // ============================================================
 
@@ -46,25 +54,28 @@ template <typename T>
     constant     int          &size_n           [[ buffer(9) ]],
     constant     int          &size_k           [[ buffer(10) ]],
     constant     int          &has_topk_weights [[ buffer(11) ]],
-    constant     int          &gguf_type        [[ buffer(12) ]],   // 0=Q8_0, 1=Q4K, 2=Q2K, 3=Q3K, 4=Q5K, 5=Q6K
     constant     int          &block_size_bytes [[ buffer(13) ]],
     constant     int          &qk               [[ buffer(14) ]],   // 32 for Q8_0, 256 for K-quants
     uint3 gid             [[ threadgroup_position_in_grid ]],
     uint  simd_lane_id    [[ thread_index_in_simdgroup ]],
     uint  simd_group_id   [[ simdgroup_index_in_threadgroup ]]
 ) {
-    const int n_out = int(gid.x) * 4 + int(simd_group_id);
+    // The codebook formats below have eight independent 32-value groups.
+    // Four columns per SIMD group keep all 32 lanes busy.
+    const bool packed_iq = gguf_format >= 6 && gguf_format <= 9;
+    const int column_group = int(gid.x) * 4 + int(simd_group_id);
+    const int first_col = packed_iq ? 4 * column_group : column_group;
     const int m_out = int(gid.y);
-
-    if (n_out >= size_n || m_out >= size_m) return;
+    if (first_col >= size_n || m_out >= size_m) return;
+    const int n_out = first_col + (packed_iq ? int(simd_lane_id / 8) : 0);
 
     const int token_id = sorted_token_ids[m_out];
     const int expert_id = expert_ids[m_out];
     const int input_token = has_topk_weights ? token_id : (token_id / topk);
 
     if (expert_id < 0 || expert_id >= num_experts) {
-        if (simd_lane_id == 0) {
-            output[token_id * size_n + n_out] = 0.0f;
+        if ((packed_iq ? simd_lane_id % 8 : simd_lane_id) == 0 && n_out < size_n) {
+            output[long(token_id) * size_n + n_out] = 0.0f;
         }
         return;
     }
@@ -73,10 +84,10 @@ template <typename T>
     device const T *x_ptr = input + long(input_token) * long(size_k);
 
     // Weight pointer for this expert's row n_out
-    const long blocks_per_row = long(size_k) / long(qk);
+    const int blocks_per_row = size_k / qk;
     const long expert_stride = long(size_n) * blocks_per_row * long(block_size_bytes);
     device const uint8_t *w_expert = weights + long(expert_id) * expert_stride;
-    device const uint8_t *w_row = w_expert + long(n_out) * blocks_per_row * long(block_size_bytes);
+    device const uint8_t *w_row = w_expert + long(min(n_out, size_n - 1)) * blocks_per_row * long(block_size_bytes);
 
     float sum_f = 0.0f;
 
@@ -87,199 +98,77 @@ template <typename T>
 
         // Dequantize and dot-product within this block
         // Each lane handles elements at stride MOE_WARP_SIZE
-        switch (gguf_type) {
-            case 0: { // Q8_0 — 32 elements per block
-                device const block_q8_0 *blk = reinterpret_cast<device const block_q8_0 *>(block_ptr);
-                float d_val = float(blk->d);
-                for (int i = int(simd_lane_id); i < QK8_0; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        sum_f += float(x_ptr[k]) * d_val * float(blk->qs[i]);
-                    }
+        // Only complete quantization blocks are stored. Each lane owns
+        // one value per group of 32, in increasing K order.
+        const int lane = int(simd_lane_id);
+        switch (gguf_format) {
+            case 0: { // Q8_0
+                device const auto& blk = *reinterpret_cast<device const block_q8_0*>(block_ptr);
+                sum_f += float(x_ptr[k_base + lane]) * float(blk.d) * float(blk.qs[lane]);
+                break;
+            }
+            case 1: // Q4_K
+            case 4: { // Q5_K adds a high bit for each group.
+                device const half* dm = reinterpret_cast<device const half*>(block_ptr);
+                device const uint8_t* scales = block_ptr + 4;
+                device const uint8_t* qs = scales + K_SCALE_SIZE + (gguf_format == 4 ? 32 : 0);
+                const uint high = gguf_format == 4 ? scales[K_SCALE_SIZE + lane] : 0;
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    uint8_t sc, mn;
+                    get_scale_min_k4(g, scales, sc, mn);
+                    const uint lo = (qs[32 * (g / 2) + lane] >> (4 * (g % 2))) & 15;
+                    const uint q = lo | (((high >> g) & 1) << 4);
+                    const float w = float(dm[0]) * float(sc) * float(q) - float(dm[1]) * float(mn);
+                    sum_f += float(x_ptr[k_base + 32 * g + lane]) * w;
                 }
                 break;
             }
-            case 1: { // Q4_K — 256 elements per block
-                device const block_q4_K *blk = reinterpret_cast<device const block_q4_K *>(block_ptr);
-                float dall = float(blk->dm[0]);
-                float dmin = float(blk->dm[1]);
-
-                for (int i = int(simd_lane_id); i < QK_K; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        // Q4_K: 4 groups of 64, each with low/high nibble halves
-                        // qs[128] stores pairs: qs[32*il + j] has low nibble for
-                        // element 64*il+j and high nibble for element 64*il+j+32
-                        int il = i / 64;          // 64-element group (0..3)
-                        int pos = i % 64;         // position within group
-
-                        // Scale: 2 scales per 64-element group
-                        int scale_idx = 2 * il + (pos >= 32 ? 1 : 0);
-                        uint8_t sc_v, m_v;
-                        if (scale_idx < 4) {
-                            sc_v = blk->scales[scale_idx] & 63;
-                            m_v = blk->scales[scale_idx + 4] & 63;
-                        } else {
-                            sc_v = (blk->scales[scale_idx + 4] & 0xF) | ((blk->scales[scale_idx - 4] >> 6) << 4);
-                            m_v = (blk->scales[scale_idx + 4] >> 4) | ((blk->scales[scale_idx] >> 6) << 4);
-                        }
-
-                        int nibble;
-                        if (pos < 32) {
-                            nibble = int(blk->qs[32 * il + pos]) & 0xF;
-                        } else {
-                            nibble = int(blk->qs[32 * il + (pos - 32)]) >> 4;
-                        }
-
-                        float w_val = dall * float(sc_v) * float(nibble) - dmin * float(m_v);
-                        sum_f += float(x_ptr[k]) * w_val;
-                    }
+            case 2: { // Q2_K
+                device const auto& blk = *reinterpret_cast<device const block_q2_K*>(block_ptr);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint sc = blk.scales[2 * g + lane / 16];
+                    const uint q = (blk.qs[32 * (g / 4) + lane] >> (2 * (g % 4))) & 3;
+                    const float w = float(blk.dm[0]) * float(sc & 15) * float(q)
+                                  - float(blk.dm[1]) * float(sc >> 4);
+                    sum_f += float(x_ptr[k_base + 32 * g + lane]) * w;
                 }
                 break;
             }
-            case 2: { // Q2_K — 256 elements per block
-                device const block_q2_K *blk = reinterpret_cast<device const block_q2_K *>(block_ptr);
-                float dall = float(blk->dm[0]);
-                float dmin = float(blk->dm[1]);
-
-                for (int i = int(simd_lane_id); i < QK_K; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        // Q2_K: qs[64] with interleaved packing
-                        // qs[32*n + l] contains 4 2-bit values for elements
-                        // at positions 128*n + l + {0, 32, 64, 96}
-                        int n2 = i / 128;
-                        int wh = i % 128;
-                        int qs_byte = 32 * n2 + (wh % 32);
-                        int qs_shift = (wh / 32) * 2;
-                        uint8_t q = (blk->qs[qs_byte] >> qs_shift) & 3;
-
-                        int group = i / 16;
-                        uint8_t sc = blk->scales[group];
-                        float w_val = dall * float(sc & 0xF) * float(q) - dmin * float(sc >> 4);
-                        sum_f += float(x_ptr[k]) * w_val;
-                    }
+            // Q3_K and Q6_K fuse the final integer quant with the scaled
+            // activation. Changing this contraction changes F32 output bits.
+            case 3: { // Q3_K
+                device const auto& blk = *reinterpret_cast<device const block_q3_K*>(block_ptr);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int i = 2 * g + lane / 16;
+                    const int lo = (blk.scales[i % 8] >> (4 * (i / 8))) & 15;
+                    const int hi = (blk.scales[8 + i % 4] >> (2 * (i / 4))) & 3;
+                    const int sc = (lo | (hi << 4)) - 32;
+                    const int q = (blk.qs[32 * (g / 4) + lane] >> (2 * (g % 4))) & 3;
+                    const int value = q - ((blk.hmask[lane] & (1 << g)) ? 0 : 4);
+                    const float d = float(blk.d);
+                    const float val = float(value);
+                    const float x = float(x_ptr[k_base + 32 * g + lane]);
+                    const float coeff = float(sc);
+                    sum_f = fma(d * coeff * x, val, sum_f);
                 }
                 break;
             }
-            case 3: { // Q3_K — 256 elements per block
-                device const block_q3_K *blk = reinterpret_cast<device const block_q3_K *>(block_ptr);
-                float d_all = float(blk->d);
-
-                for (int i = int(simd_lane_id); i < QK_K; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        // Q3_K packing: 256 values in 2 halves of 128.
-                        // Each half has 4 sub-blocks of 32.
-                        // qs[64] stores 2-bit quants in interleaved order:
-                        //   byte qs[32*n + l] contains 4 quants at shifts 0,2,4,6
-                        //   for elements at positions 128*n + {0,32,64,96} + l
-                        int n = i / 128;          // half (0 or 1)
-                        int j = (i % 128) / 32;   // sub-block within half (0-3)
-                        int l = i % 32;            // element within sub-block
-
-                        // Scale: 16 scales for 16 groups of 16 elements
-                        int is = i / 16;
-
-                        int sc_val;
-                        if (is < 4) {
-                            sc_val = int((blk->scales[is] & 0xF) | (((blk->scales[is + 8] >> 0) & 3) << 4)) - 32;
-                        } else if (is < 8) {
-                            sc_val = int((blk->scales[is] & 0xF) | (((blk->scales[is + 4] >> 2) & 3) << 4)) - 32;
-                        } else if (is < 12) {
-                            sc_val = int((blk->scales[is - 8] >> 4) | (((blk->scales[is] >> 4) & 3) << 4)) - 32;
-                        } else {
-                            sc_val = int((blk->scales[is - 8] >> 4) | (((blk->scales[is - 4] >> 6) & 3) << 4)) - 32;
-                        }
-
-                        // 2-bit quant: interleaved packing
-                        int qs_byte_idx = 32 * n + l;
-                        int qs_shift = 2 * j;
-                        int ql_val = (int(blk->qs[qs_byte_idx]) >> qs_shift) & 3;
-
-                        // High bit from hmask[32]: byte = i%32, bit = i/32
-                        int high_bit = (int(blk->hmask[i % 32]) >> (i / 32)) & 1;
-                        int qval = ql_val - (high_bit ? 0 : 4);
-
-                        float w_val = d_all * float(sc_val) * float(qval);
-                        sum_f += float(x_ptr[k]) * w_val;
-                    }
-                }
-                break;
-            }
-            case 4: { // Q5_K — 256 elements per block
-                device const block_q5_K *blk = reinterpret_cast<device const block_q5_K *>(block_ptr);
-                float dall = float(blk->dm[0]);
-                float dmin = float(blk->dm[1]);
-
-                for (int i = int(simd_lane_id); i < QK_K; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        // Q5_K: same 64-element group packing as Q4_K plus high bits
-                        int il = i / 64;
-                        int pos = i % 64;
-                        int scale_idx = 2 * il + (pos >= 32 ? 1 : 0);
-
-                        uint8_t sc_v, m_v;
-                        if (scale_idx < 4) {
-                            sc_v = blk->scales[scale_idx] & 63;
-                            m_v = blk->scales[scale_idx + 4] & 63;
-                        } else {
-                            sc_v = (blk->scales[scale_idx + 4] & 0xF) | ((blk->scales[scale_idx - 4] >> 6) << 4);
-                            m_v = (blk->scales[scale_idx + 4] >> 4) | ((blk->scales[scale_idx] >> 6) << 4);
-                        }
-
-                        int low_nibble;
-                        if (pos < 32) {
-                            low_nibble = int(blk->qs[32 * il + pos]) & 0xF;
-                        } else {
-                            low_nibble = int(blk->qs[32 * il + (pos - 32)]) >> 4;
-                        }
-
-                        // qh[32]: byte i%32, bit at position i/32
-                        // But from CUDA: qh accessed at 2*ir, hm=1<<(2*il)
-                        // For element i: qh_byte = i%32, hm_bit = 2*il + (pos>=32?1:0)
-                        int hm_bit = 2 * il + (pos >= 32 ? 1 : 0);
-                        int high_bit = (int(blk->qh[i % 32]) >> hm_bit) & 1;
-
-                        int val = low_nibble + (high_bit << 4);
-                        float w_val = dall * float(sc_v) * float(val) - dmin * float(m_v);
-                        sum_f += float(x_ptr[k]) * w_val;
-                    }
-                }
-                break;
-            }
-            case 5: { // Q6_K — 256 elements per block
-                device const block_q6_K *blk = reinterpret_cast<device const block_q6_K *>(block_ptr);
-                float d = float(blk->d);
-
-                for (int i = int(simd_lane_id); i < QK_K; i += MOE_WARP_SIZE) {
-                    int k = k_base + i;
-                    if (k < size_k) {
-                        int group = i / 16;
-                        int8_t sc = blk->scales[group];
-
-                        int half_idx = i / 128;
-                        int within_half = i % 128;
-
-                        int ql_val, qh_val;
-                        if (within_half < 64) {
-                            int ql_idx = half_idx * 64 + within_half;
-                            int qh_idx = half_idx * 32 + (within_half % 32);
-                            ql_val = int(blk->ql[ql_idx]) & 0xF;
-                            qh_val = (int(blk->qh[qh_idx]) >> ((within_half / 32) * 2)) & 3;
-                        } else {
-                            int ql_idx = half_idx * 64 + (within_half - 64);
-                            int qh_idx = half_idx * 32 + (within_half % 32);
-                            ql_val = int(blk->ql[ql_idx]) >> 4;
-                            int qh_shift = ((within_half - 64) / 32) * 2 + 4;
-                            qh_val = (int(blk->qh[qh_idx]) >> qh_shift) & 3;
-                        }
-
-                        int val = ql_val | (qh_val << 4);
-                        float w_val = d * float(sc) * float(int8_t(val) - 32);
-                        sum_f += float(x_ptr[k]) * w_val;
-                    }
+            case 5: { // Q6_K
+                device const auto& blk = *reinterpret_cast<device const block_q6_K*>(block_ptr);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int sc = blk.scales[2 * g + lane / 16];
+                    const int packed = blk.ql[64 * (g / 4) + 32 * (g % 2) + lane];
+                    const int lo = (packed >> (4 * ((g / 2) % 2))) & 15;
+                    const int hi = (blk.qh[32 * (g / 4) + lane] >> (2 * (g % 4))) & 3;
+                    const float d = float(blk.d);
+                    const float val = float((lo | (hi << 4)) - 32);
+                    const float x = float(x_ptr[k_base + 32 * g + lane]);
+                    const float coeff = float(sc);
+                    sum_f = fma(d * coeff * x, val, sum_f);
                 }
                 break;
             }
@@ -287,7 +176,8 @@ template <typename T>
                 device const block_iq2_xxs *blk = reinterpret_cast<device const block_iq2_xxs *>(block_ptr);
                 float d_val = float(blk->d);
 
-                for (int ib = int(simd_lane_id); ib < 8; ib += MOE_WARP_SIZE) {
+                {
+                    const int ib = int(simd_lane_id % 8);
                     device const uint16_t *q2 = blk->qs + 4 * ib;
                     const uint32_t aux32 = uint32_t(q2[2]) | (uint32_t(q2[3]) << 16);
                     float db = d_val * (0.5f + float(aux32 >> 28)) * 0.25f;
@@ -313,7 +203,8 @@ template <typename T>
                 device const block_iq2_xs *blk = reinterpret_cast<device const block_iq2_xs *>(block_ptr);
                 float d_val = float(blk->d);
 
-                for (int ib = int(simd_lane_id); ib < 8; ib += MOE_WARP_SIZE) {
+                {
+                    const int ib = int(simd_lane_id % 8);
                     device const uint16_t *q2 = blk->qs + 4 * ib;
                     for (int il = 0; il < 4; il++) {
                         uint64_t grid_val = iq2xs_grid[q2[il] & 511];
@@ -336,7 +227,8 @@ template <typename T>
                 device const block_iq3_xxs *blk = reinterpret_cast<device const block_iq3_xxs *>(block_ptr);
                 float d_val = float(blk->d);
 
-                for (int ib = int(simd_lane_id); ib < 8; ib += MOE_WARP_SIZE) {
+                {
+                    const int ib = int(simd_lane_id % 8);
                     device const uint8_t *q3 = blk->qs + 8 * ib;
                     device const uint8_t *gas_bytes = blk->qs + QK_K / 4 + 4 * ib;
                     const uint32_t aux32 = uint32_t(gas_bytes[0]) | (uint32_t(gas_bytes[1]) << 8)
@@ -372,7 +264,8 @@ template <typename T>
                 device const block_iq4_xs *blk = reinterpret_cast<device const block_iq4_xs *>(block_ptr);
                 float d_val = float(blk->d);
 
-                for (int ib = int(simd_lane_id); ib < 8; ib += MOE_WARP_SIZE) {
+                {
+                    const int ib = int(simd_lane_id % 8);
                     int sl = (blk->scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf;
                     int sh = (blk->scales_h >> (2 * ib)) & 3;
                     float db = d_val * float((sl | (sh << 4)) - 32);
@@ -398,102 +291,98 @@ template <typename T>
             }
             case 10: { // IQ1_S — 256 elements per block
                 for (int i = int(simd_lane_id); i < qk; i += MOE_WARP_SIZE) {
-                int k = k_base + i;
-                if (k >= size_k) continue;
-                device const block_iq1_s *blk = reinterpret_cast<device const block_iq1_s *>(block_ptr);
-                int ib32 = i / 32;
-                int il = i % 32;
-                int j = il % 8;
-                int group = il / 8;
-                uint16_t h = blk->qh[ib32];
-                device const uint8_t *qs = blk->qs + 4 * ib32;
-                int grid_shift = group == 0 ? 8 : (group == 1 ? 5 : (group == 2 ? 2 : -1));
-                int grid_index = group == 3 ? int(qs[group]) | ((int(h) >> 1) & 0x700)
-                                            : int(qs[group]) | ((int(h) << grid_shift) & 0x700);
-                uint8_t grid_byte = uint8_t((iq1s_grid_gpu[grid_index] >> (8 * (j / 2))) & 0xff);
-                int q = (j & 1) ? (int(grid_byte) >> 4) : (int(grid_byte) & 0xf);
-                float dl = float(blk->d) * float(2 * ((h >> 12) & 7) + 1);
-                float ml = dl * ((h & 0x8000) ? -1.125f : -0.875f);
-                sum_f += float(x_ptr[k]) * (dl * float(q) + ml);
+                    int k = k_base + i;
+                    if (k >= size_k) continue;
+                    device const block_iq1_s *blk = reinterpret_cast<device const block_iq1_s *>(block_ptr);
+                    int ib32 = i / 32;
+                    int il = i % 32;
+                    int j = il % 8;
+                    int group = il / 8;
+                    uint16_t h = blk->qh[ib32];
+                    device const uint8_t *qs = blk->qs + 4 * ib32;
+                    int grid_index = int(qs[group]) | (((h >> (3 * group)) & 7) << 8);
+                    int q = iq1_value(grid_index, j);
+                    float dl = float(blk->d) * float(2 * ((h >> 12) & 7) + 1);
+                    float ml = dl * ((h & 0x8000) ? -1.125f : -0.875f);
+                    sum_f += float(x_ptr[k]) * (dl * float(q) + ml);
                 }
                 break;
             }
             case 11: { // IQ4_NL — 32 elements per block
                 for (int i = int(simd_lane_id); i < qk; i += MOE_WARP_SIZE) {
-                int k = k_base + i;
-                if (k >= size_k) continue;
-                device const block_iq4_nl *blk = reinterpret_cast<device const block_iq4_nl *>(block_ptr);
-                int q = (i & 1) ? (int(blk->qs[i / 2]) >> 4) : (int(blk->qs[i / 2]) & 0xf);
-                sum_f += float(x_ptr[k]) * float(blk->d) * float(kvalues_iq4nl[q]);
+                    int k = k_base + i;
+                    if (k >= size_k) continue;
+                    device const block_iq4_nl *blk = reinterpret_cast<device const block_iq4_nl *>(block_ptr);
+                    // Low nibbles encode columns 0..15, high nibbles 16..31.
+                    int q = (int(blk->qs[i % 16]) >> (4 * (i / 16))) & 0xf;
+                    sum_f += float(x_ptr[k]) * float(blk->d) * float(kvalues_iq4nl[q]);
                 }
                 break;
             }
             case 12: { // IQ3_S — 256 elements per block
                 for (int i = int(simd_lane_id); i < qk; i += MOE_WARP_SIZE) {
-                int k = k_base + i;
-                if (k >= size_k) continue;
-                device const block_iq3_s *blk = reinterpret_cast<device const block_iq3_s *>(block_ptr);
-                int ib32 = i / 32;
-                int il = i % 32;
-                int l = il / 8;
-                int j = il % 8;
-                device const uint8_t *qs = blk->qs + 8 * ib32;
-                uint8_t qh = blk->qh[ib32];
-                int qidx = int(qs[2 * l + (j >= 4)]) | ((qh & kmask_iq2xs[2 * l + (j >= 4)]) ? 256 : 0);
-                uint32_t grid = iq3s_grid[qidx];
-                uint8_t gv = uint8_t((grid >> (8 * (j % 4))) & 0xff);
-                int sign = blk->signs[4 * ib32 + l] & kmask_iq2xs[j] ? -1 : 1;
-                float d = float(blk->d) * float(1 + 2 * ((blk->scales[ib32 / 2] >> (4 * (ib32 % 2))) & 0xf));
-                sum_f += float(x_ptr[k]) * d * float(gv) * float(sign);
+                    int k = k_base + i;
+                    if (k >= size_k) continue;
+                    device const block_iq3_s *blk = reinterpret_cast<device const block_iq3_s *>(block_ptr);
+                    int ib32 = i / 32;
+                    int il = i % 32;
+                    int l = il / 8;
+                    int j = il % 8;
+                    device const uint8_t *qs = blk->qs + 8 * ib32;
+                    uint8_t qh = blk->qh[ib32];
+                    int qidx = int(qs[2 * l + (j >= 4)]) | ((qh & kmask_iq2xs[2 * l + (j >= 4)]) ? 256 : 0);
+                    uint32_t grid = iq3s_grid[qidx];
+                    uint8_t gv = uint8_t((grid >> (8 * (j % 4))) & 0xff);
+                    int sign = blk->signs[4 * ib32 + l] & kmask_iq2xs[j] ? -1 : 1;
+                    float d = float(blk->d) * float(1 + 2 * ((blk->scales[ib32 / 2] >> (4 * (ib32 % 2))) & 0xf));
+                    sum_f += float(x_ptr[k]) * d * float(gv) * float(sign);
                 }
                 break;
             }
             case 13: { // IQ2_S — 256 elements per block
                 for (int i = int(simd_lane_id); i < qk; i += MOE_WARP_SIZE) {
-                int k = k_base + i;
-                if (k >= size_k) continue;
-                device const block_iq2_s *blk = reinterpret_cast<device const block_iq2_s *>(block_ptr);
-                int ib32 = i / 32;
-                int il = i % 32;
-                int l = il / 8;
-                int j = il % 8;
-                device const uint8_t *qs = blk->qs + 4 * ib32;
-                uint8_t qh = blk->qh[ib32];
-                int group = il >= 16 ? 1 : 0;
-                int qidx = group == 0
-                    ? int(qs[l]) | ((int(qh) << (8 - 2 * l)) & 0x300)
-                    : int(qs[l + 2]) | ((int(qh) << (4 - 2 * l)) & 0x300);
-                uint64_t grid = iq2s_grid[qidx];
-                uint8_t gv = uint8_t((grid >> (8 * j)) & 0xff);
-                uint8_t signs = blk->qs[QK_K / 8 + 4 * ib32 + (group == 0 ? l : l + 2)];
-                float d = float(blk->d) * (0.5f + float(group == 0 ? (blk->scales[ib32] & 0xf) : (blk->scales[ib32] >> 4))) * 0.25f;
-                int sign = signs & kmask_iq2xs[j] ? -1 : 1;
-                sum_f += float(x_ptr[k]) * d * float(gv) * float(sign);
+                    int k = k_base + i;
+                    if (k >= size_k) continue;
+                    device const block_iq2_s *blk = reinterpret_cast<device const block_iq2_s *>(block_ptr);
+                    int ib32 = i / 32;
+                    int il = i % 32;
+                    int l = il / 8;
+                    int j = il % 8;
+                    device const uint8_t *qs = blk->qs + 4 * ib32;
+                    uint8_t qh = blk->qh[ib32];
+                    int group = il >= 16 ? 1 : 0;
+                    // l already indexes all four eight-element subgroups.
+                    int qidx = int(qs[l]) | ((int(qh) << (8 - 2 * l)) & 0x300);
+                    uint64_t grid = iq2s_grid[qidx];
+                    uint8_t gv = uint8_t((grid >> (8 * j)) & 0xff);
+                    uint8_t signs = blk->qs[QK_K / 8 + 4 * ib32 + l];
+                    float d = float(blk->d) * (0.5f + float(group == 0 ? (blk->scales[ib32] & 0xf) : (blk->scales[ib32] >> 4))) * 0.25f;
+                    int sign = signs & kmask_iq2xs[j] ? -1 : 1;
+                    sum_f += float(x_ptr[k]) * d * float(gv) * float(sign);
                 }
                 break;
             }
             case 14: { // IQ1_M — 256 elements per block
                 for (int i = int(simd_lane_id); i < qk; i += MOE_WARP_SIZE) {
-                int k = k_base + i;
-                if (k >= size_k) continue;
-                device const block_iq1_m *blk = reinterpret_cast<device const block_iq1_m *>(block_ptr);
-                int ib32 = i / 32;
-                int il = i % 32;
-                int j = il % 8;
-                int group = il / 8;
-                device const uint8_t *qs = blk->qs + 4 * ib32;
-                uint8_t qh = blk->qh[2 * ib32 + group / 2];
-                int grid_index = int(qs[group]) | ((int(qh) << (group % 2 == 0 ? 8 : 4)) & 0x700);
-                uint8_t grid_byte = uint8_t((iq1s_grid_gpu[grid_index] >> (8 * (j / 2))) & 0xff);
-                int q = (j & 1) ? (int(grid_byte) >> 4) : (int(grid_byte) & 0xf);
-                device const uint16_t *sc = reinterpret_cast<device const uint16_t *>(blk->scales);
-                uint16_t scale_bits = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
-                float scale = float(as_type<half>(scale_bits));
-                int scale_shift = 6 * (ib32 % 2) + (il >= 16 ? 3 : 0);
-                float dl = scale * float(2 * ((sc[ib32 / 2] >> scale_shift) & 7) + 1);
-                bool negative = (group & 1) ? (qh & 0x80) : (qh & 0x08);
-                float ml = dl * (negative ? -1.125f : -0.875f);
-                sum_f += float(x_ptr[k]) * (dl * float(q) + ml);
+                    int k = k_base + i;
+                    if (k >= size_k) continue;
+                    device const block_iq1_m *blk = reinterpret_cast<device const block_iq1_m *>(block_ptr);
+                    int ib32 = i / 32;
+                    int il = i % 32;
+                    int j = il % 8;
+                    int group = il / 8;
+                    device const uint8_t *qs = blk->qs + 4 * ib32;
+                    uint8_t qh = blk->qh[2 * ib32 + group / 2];
+                    int grid_index = int(qs[group]) | ((int(qh) << (group % 2 == 0 ? 8 : 4)) & 0x700);
+                    int q = iq1_value(grid_index, j);
+                    device const uint16_t *sc = reinterpret_cast<device const uint16_t *>(blk->scales);
+                    uint16_t scale_bits = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+                    float scale = float(as_type<half>(scale_bits));
+                    int scale_shift = 6 * (ib32 % 2) + (il >= 16 ? 3 : 0);
+                    float dl = scale * float(2 * ((sc[ib32 / 2] >> scale_shift) & 7) + 1);
+                    bool negative = (group & 1) ? (qh & 0x80) : (qh & 0x08);
+                    float ml = dl * (negative ? -1.125f : -0.875f);
+                    sum_f += float(x_ptr[k]) * (dl * float(q) + ml);
                 }
                 break;
             }
@@ -502,18 +391,23 @@ template <typename T>
         }
     }
 
-    // Warp reduction
-    sum_f = simd_sum(sum_f);
-
-    if (simd_lane_id == 0) {
-        float tw = 1.0f;
-        if (has_topk_weights != 0) {
-            tw = topk_weights[token_id];
+    if (packed_iq) {
+        // Keep the original eight-lane reduction order for each column.
+        const float tw = has_topk_weights ? topk_weights[token_id] : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = simd_shuffle(sum_f, 8 * j + int(simd_lane_id % 8));
+            const float sum = simd_sum(simd_lane_id < 8 ? x : 0.0f);
+            if (simd_lane_id == 0 && first_col + j < size_n) {
+                output[long(token_id) * size_n + first_col + j] = sum * tw;
+            }
         }
-        // Row = original flat index (token*topk + slot), not the sorted slot,
-        // so the caller's reshape((tokens, topk, n)).sum(1) and the weighted
-        // down-projection's input lookup (input row = token_id) line up.
-        output[token_id * size_n + n_out] = sum_f * tw;
+    } else {
+        sum_f = simd_sum(sum_f);
+        if (simd_lane_id == 0) {
+            const float tw = has_topk_weights ? topk_weights[token_id] : 1.0f;
+            output[long(token_id) * size_n + n_out] = sum_f * tw;
+        }
     }
 }
 
@@ -793,8 +687,7 @@ template <typename T>
                                     uint16_t h = blk->qh[ib32];
                                     device const uint8_t *qs = blk->qs + 4 * ib32;
                                     int grid_index = group == 3 ? int(qs[group]) | ((int(h) >> 1) & 0x700) : int(qs[group]) | ((int(h) << (group == 0 ? 8 : (group == 1 ? 5 : 2))) & 0x700);
-                                    uint8_t grid_byte = uint8_t((iq1s_grid_gpu[grid_index] >> (8 * (j / 2))) & 0xff);
-                                    int q = (j & 1) ? (int(grid_byte) >> 4) : (int(grid_byte) & 0xf);
+                                    int q = iq1_value(grid_index, j);
                                     float dl = float(blk->d) * float(2 * ((h >> 12) & 7) + 1);
                                     float ml = dl * ((h & 0x8000) ? -1.125f : -0.875f);
                                     dq_val = dl * float(q) + ml;
@@ -802,7 +695,7 @@ template <typename T>
                                 }
                                 case 11: { // IQ4_NL
                                     device const block_iq4_nl *blk = reinterpret_cast<device const block_iq4_nl *>(w_block);
-                                    int q = (elem_in_block & 1) ? (int(blk->qs[elem_in_block / 2]) >> 4) : (int(blk->qs[elem_in_block / 2]) & 0xf);
+                                    int q = (int(blk->qs[elem_in_block % 16]) >> (4 * (elem_in_block / 16))) & 0xf;
                                     dq_val = float(blk->d) * float(kvalues_iq4nl[q]);
                                     break;
                                 }
@@ -830,9 +723,9 @@ template <typename T>
                                     device const uint8_t *qs = blk->qs + 4 * ib32;
                                     uint8_t qh = blk->qh[ib32];
                                     int group = il >= 16 ? 1 : 0;
-                                    int qidx = group == 0 ? int(qs[l]) | ((int(qh) << (8 - 2 * l)) & 0x300) : int(qs[l + 2]) | ((int(qh) << (4 - 2 * l)) & 0x300);
+                                    int qidx = int(qs[l]) | ((int(qh) << (8 - 2 * l)) & 0x300);
                                     uint8_t gv = uint8_t((iq2s_grid[qidx] >> (8 * j)) & 0xff);
-                                    uint8_t signs = blk->qs[QK_K / 8 + 4 * ib32 + (group == 0 ? l : l + 2)];
+                                    uint8_t signs = blk->qs[QK_K / 8 + 4 * ib32 + l];
                                     float d = float(blk->d) * (0.5f + float(group == 0 ? (blk->scales[ib32] & 0xf) : (blk->scales[ib32] >> 4))) * 0.25f;
                                     dq_val = d * float(gv) * float(signs & kmask_iq2xs[j] ? -1 : 1);
                                     break;
@@ -846,8 +739,7 @@ template <typename T>
                                     device const uint8_t *qs = blk->qs + 4 * ib32;
                                     uint8_t qh = blk->qh[2 * ib32 + group / 2];
                                     int grid_index = int(qs[group]) | ((int(qh) << (group % 2 == 0 ? 8 : 4)) & 0x700);
-                                    uint8_t grid_byte = uint8_t((iq1s_grid_gpu[grid_index] >> (8 * (j / 2))) & 0xff);
-                                    int q = (j & 1) ? (int(grid_byte) >> 4) : (int(grid_byte) & 0xf);
+                                    int q = iq1_value(grid_index, j);
                                     device const uint16_t *sc = reinterpret_cast<device const uint16_t *>(blk->scales);
                                     uint16_t scale_bits = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
                                     float scale = float(as_type<half>(scale_bits));
@@ -943,7 +835,7 @@ void moe_gguf_gemv_kernel<half>(
     device float*,
     constant int&, constant int&, constant int&,
     constant int&, constant int&, constant int&,
-    constant int&, constant int&, constant int&,
+    constant int&, constant int&,
     uint3, uint, uint);
 
 #if defined(__HAVE_BFLOAT__)
@@ -954,7 +846,7 @@ void moe_gguf_gemv_kernel<bfloat16_t>(
     device float*,
     constant int&, constant int&, constant int&,
     constant int&, constant int&, constant int&,
-    constant int&, constant int&, constant int&,
+    constant int&, constant int&,
     uint3, uint, uint);
 #endif
 

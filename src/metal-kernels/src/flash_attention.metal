@@ -241,6 +241,46 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     }
 }
 
+// The 128-wide kernels assign one float4 to each lane. Issue four independent
+// paged reads per iteration, preserving the token order of the online softmax.
+// The caller handles masking, softcapping, FP8, and incomplete tiles separately.
+inline float2 flash_weights(float score, thread float& m, thread float& l) {
+    const float next = max(m, score);
+    const float alpha = exp(m - next);
+    const float p = exp(score - next);
+    l = l * alpha + p;
+    m = next;
+    return float2(alpha, p);
+}
+
+template <typename cache_t, int BLOCK_SIZE, int QUERIES>
+inline void flash_dense_tiles_128(
+    device const cache_t* k_cache, device const cache_t* v_cache,
+    device const uint32_t* blocks, int kv_head, int num_kv_heads, int dim_base,
+    thread int& pos, int end, float scale,
+    thread const float4* q, thread float* m, thread float* l, thread float4* o) {
+    constexpr int TILE = 4;
+    for (; pos + TILE <= end; pos += TILE) {
+        #pragma unroll
+        for (int t = 0; t < TILE; ++t) {
+            const int idx = pos + t;
+            const uint token = blocks[idx / BLOCK_SIZE] * BLOCK_SIZE + idx % BLOCK_SIZE;
+            const uint base = (token * num_kv_heads + kv_head) * 128 + dim_base;
+            device const cache_t* k = k_cache + base;
+            device const cache_t* v = v_cache + base;
+            const float4 key = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3]));
+            const float4 value = float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+            #pragma unroll
+            for (int j = 0; j < QUERIES; ++j) {
+                const float score = simd_sum(dot(q[j], key)) * scale;
+                const float2 w = flash_weights(score, m[j], l[j]);
+                // Match the scalar loop's FMA rounding on the weighted value.
+                o[j] = fma(value, w.y, o[j] * w.x);
+            }
+        }
+    }
+}
+
 // Vectorized prefill variant. Each SIMD group owns one query/head and spreads
 // its head dimensions over lanes. This keeps the same paged-cache semantics as
 // the reference kernel without placing a full HEAD_DIM accumulator in one
@@ -332,7 +372,13 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     float m_prev = -INFINITY;
     float l_prev = 0.0f;
 
-    for (int kv_idx = kv_begin; kv_idx < kv_end; ++kv_idx) {
+    int pos = kv_begin;
+    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f) {
+        flash_dense_tiles_128<cache_t, BLOCK_SIZE, 1>(
+            k_cache, v_cache, seq_block_table, kv_head_idx, num_kv_heads, dim_base,
+            pos, kv_end, scale, q_reg, &m_prev, &l_prev, o_acc);
+    }
+    for (int kv_idx = pos; kv_idx < kv_end; ++kv_idx) {
         const int block_idx = kv_idx / BLOCK_SIZE;
         const int block_offset = kv_idx % BLOCK_SIZE;
         const uint32_t physical_block = seq_block_table[block_idx];
@@ -479,7 +525,21 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     const float vscale = is_fp8 ? v_scales[kv_head_idx] : 1.0f;
     float m0 = -INFINITY, m1 = -INFINITY;
     float l0 = 0.0f, l1 = 0.0f;
-    for (int kv_idx = kv_begin; kv_idx < kv_end; ++kv_idx) {
+
+    int pos = kv_begin;
+    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f && begin0 == begin1 && q1_valid) {
+        const float4 queries[2] = {q0_reg[0], q1_reg[0]};
+        float4 outputs[2] = {o0_acc[0], o1_acc[0]};
+        float maxima[2] = {m0, m1};
+        float sums[2] = {l0, l1};
+        flash_dense_tiles_128<cache_t, BLOCK_SIZE, 2>(
+            k_cache, v_cache, block_tables, kv_head_idx, num_kv_heads, dim_base,
+            pos, end0, scale, queries, maxima, sums, outputs);
+        m0 = maxima[0]; m1 = maxima[1];
+        l0 = sums[0]; l1 = sums[1];
+        o0_acc[0] = outputs[0]; o1_acc[0] = outputs[1];
+    }
+    for (int kv_idx = pos; kv_idx < kv_end; ++kv_idx) {
         const uint32_t physical_block = block_tables[kv_idx / BLOCK_SIZE];
         const int cache_offset = (physical_block * BLOCK_SIZE + kv_idx % BLOCK_SIZE)
             * (num_kv_heads * HEAD_DIM) + kv_head_idx * HEAD_DIM;
@@ -562,14 +622,25 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
 }
 
 // ============================================================================
-// Flash Attention Decode Kernel (Optimized)
+// Flash Attention Decode Kernel
 // ============================================================================
-// Strategy: Each thread handles ALL head dimensions for its assigned KV tokens.
-// Then use a 2-phase reduction: first within simdgroups (warp-level, no barriers),
-// then across simdgroups (one barrier). Each thread outputs its assigned dims.
-// NUM_THREADS must be >= HEAD_DIM for the output write phase.
 
-template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE, int NUM_THREADS>
+template <typename cache_t, bool is_fp8>
+inline float4 flash_load_value(device const cache_t* v, float scale) {
+    if (is_fp8) {
+        return float4(softmax_fp8_to_float(v[0]), softmax_fp8_to_float(v[1]),
+                      softmax_fp8_to_float(v[2]), softmax_fp8_to_float(v[3])) * scale;
+    }
+    return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+}
+
+// A thread visits at most four tokens below the 1024-token split-K threshold.
+// Save their softmax factors and replay them four dimensions at a time. This
+// avoids a live 128/256-float accumulator per thread while keeping the same
+// dot products, online updates, and reduction tree. The unbounded variant
+// remains available for direct callers with longer contexts.
+template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE,
+          int NUM_THREADS, bool REPLAY>
 [[kernel]] void flash_attention_decode(
     device T* output [[buffer(0)]],
     device const T* q [[buffer(1)]],
@@ -605,10 +676,6 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     if (context_len == 0) return;
 
     constexpr int NUM_SIMD_GROUPS = NUM_THREADS / 32;
-    // Each thread handles DIMS_PER_THREAD dimensions of the output
-    constexpr int DIMS_PER_THREAD = HEAD_DIM / NUM_THREADS;
-    // For HEAD_DIM=128, NUM_THREADS=128: each thread handles 1 dim
-    // For HEAD_DIM=128, NUM_THREADS=256: we use thread_idx < HEAD_DIM for output
 
     // Load Q into shared memory (all threads cooperate)
     threadgroup float* q_shared = (threadgroup float*)smem;
@@ -629,10 +696,11 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     // Block table for this sequence
     device const uint32_t* seq_block_table = block_tables + seq_idx * max_blocks_per_seq;
 
-    // Each thread computes partial output for ALL dimensions
-    // but only for its assigned KV tokens
-    float o_acc[HEAD_DIM];
-    for (int d = 0; d < HEAD_DIM; d++) o_acc[d] = 0.0f;
+    constexpr int STEPS = 4;
+    float rescale[STEPS], prob[STEPS];
+    uint offsets[STEPS];
+    // Only the unbounded specialization needs the full accumulator.
+    float full[HEAD_DIM] = {};
     float m_local = -INFINITY;
     float l_local = 0.0f;
 
@@ -642,15 +710,17 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
         sw_start = max(0, total_kv - sliding_window);
     }
 
-    // Each thread processes KV tokens strided by NUM_THREADS
-    for (int kv_idx = sw_start + thread_idx; kv_idx < total_kv; kv_idx += NUM_THREADS) {
+    const int count = (total_kv - sw_start + NUM_THREADS - 1 - thread_idx) / NUM_THREADS;
+    for (int j = 0; j < (REPLAY ? STEPS : count); ++j) {
+        if (j >= count) break;
+        const int kv_idx = sw_start + thread_idx + j * NUM_THREADS;
         int block_idx = kv_idx / BLOCK_SIZE;
         int block_offset = kv_idx % BLOCK_SIZE;
         uint32_t physical_block = seq_block_table[block_idx];
 
-        device const cache_t* k_ptr = k_cache +
-            (physical_block * BLOCK_SIZE + block_offset) * (num_kv_heads * HEAD_DIM) +
-            kv_head_idx * HEAD_DIM;
+        const uint offset = (physical_block * BLOCK_SIZE + block_offset) * (num_kv_heads * HEAD_DIM)
+            + kv_head_idx * HEAD_DIM;
+        device const cache_t* k_ptr = k_cache + offset;
 
         // Q.K dot product
         float dot = 0.0f;
@@ -677,117 +747,88 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
         float scale_old = exp(m_local - m_new);
         float p = exp(dot - m_new);
 
-        for (int d = 0; d < HEAD_DIM; d++) {
-            o_acc[d] *= scale_old;
-        }
         l_local = l_local * scale_old + p;
         m_local = m_new;
 
-        // Accumulate V
-        device const cache_t* v_ptr = v_cache +
-            (physical_block * BLOCK_SIZE + block_offset) * (num_kv_heads * HEAD_DIM) +
-            kv_head_idx * HEAD_DIM;
-
-        for (int d = 0; d < HEAD_DIM; d += 4) {
-            float4 vv;
-            if (is_fp8) {
-                vv = float4(softmax_fp8_to_float(v_ptr[d]), softmax_fp8_to_float(v_ptr[d+1]),
-                           softmax_fp8_to_float(v_ptr[d+2]), softmax_fp8_to_float(v_ptr[d+3])) * vscale;
-            } else {
-                vv = float4(float(v_ptr[d]), float(v_ptr[d+1]),
-                           float(v_ptr[d+2]), float(v_ptr[d+3]));
+        if (REPLAY) {
+            rescale[j] = scale_old;
+            prob[j] = p;
+            offsets[j] = offset;
+        } else {
+            for (int d = 0; d < HEAD_DIM; ++d) {
+                full[d] *= scale_old;
             }
-            o_acc[d]   += p * vv.x;
-            o_acc[d+1] += p * vv.y;
-            o_acc[d+2] += p * vv.z;
-            o_acc[d+3] += p * vv.w;
+            for (int d = 0; d < HEAD_DIM; d += 4) {
+                const float4 vv = flash_load_value<cache_t, is_fp8>(v_cache + offset + d, vscale);
+                full[d]     += p * vv.x;
+                full[d + 1] += p * vv.y;
+                full[d + 2] += p * vv.z;
+                full[d + 3] += p * vv.w;
+            }
         }
     }
 
-    // Cross-thread reduction via shared memory
-    // Each thread writes its (m, l, o_acc) then we do a tree merge
-    // Layout: [NUM_THREADS] floats for m, [NUM_THREADS] for l,
-    // then [NUM_THREADS * HEAD_DIM] for output accumulators
-
-    // First, reduce m and l to find global values
+    // Only the maximum can use a different reduction order.
     threadgroup float* s_m = (threadgroup float*)(smem + HEAD_DIM * sizeof(float));
     threadgroup float* s_l = s_m + NUM_THREADS;
 
-    s_m[thread_idx] = m_local;
-    s_l[thread_idx] = l_local;
+    const float group_max = simd_max(m_local);
+    if (simd_lid == 0) s_m[simd_gid] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float global_max = simd_max(s_m[simd_lid % NUM_SIMD_GROUPS]);
+    const float my_rescale = exp(m_local - global_max);
+    s_l[thread_idx] = l_local * my_rescale;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Tree reduction for global max
-    for (int stride = NUM_THREADS / 2; stride > 0; stride >>= 1) {
-        if (thread_idx < (uint)stride) {
-            s_m[thread_idx] = max(s_m[thread_idx], s_m[thread_idx + stride]);
+    // Preserve the original descending-stride sum tree. Each lane merges
+    // equal lane indices first, then shuffles finish the last five levels.
+    if (simd_gid == 0) {
+        float sums[NUM_SIMD_GROUPS];
+        for (int i = 0; i < NUM_SIMD_GROUPS; ++i) {
+            sums[i] = s_l[i * 32 + simd_lid];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float global_max = s_m[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Each thread rescales its l and o to global_max
-    float my_rescale = exp(m_local - global_max);
-    l_local *= my_rescale;
-    for (int d = 0; d < HEAD_DIM; d++) {
-        o_acc[d] *= my_rescale;
-    }
-
-    // Sum l values
-    s_l[thread_idx] = l_local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int stride = NUM_THREADS / 2; stride > 0; stride >>= 1) {
-        if (thread_idx < (uint)stride) {
-            s_l[thread_idx] += s_l[thread_idx + stride];
+        for (int stride = NUM_SIMD_GROUPS / 2; stride > 0; stride >>= 1) {
+            for (int i = 0; i < stride; ++i) sums[i] += sums[i + stride];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = sums[0];
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            sum += simd_shuffle_xor(sum, stride);
+        }
+        if (simd_lid == 0) s_l[0] = sum;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float global_l = s_l[0];
     float inv_l = 1.0f / max(global_l, 1e-10f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Reduce output dimensions: process HEAD_DIM dims in chunks of NUM_THREADS
-    // Each chunk: all threads contribute their o_acc[d] to a parallel reduction
-    threadgroup float* s_reduce = (threadgroup float*)(smem + HEAD_DIM * sizeof(float));
-
+    // Reuse the max/sum workspace for the eight SIMD-group partials.
+    threadgroup float* s_reduce = s_m;
     device T* o_ptr = output + seq_idx * q_stride + head_idx * HEAD_DIM;
-
-    // For HEAD_DIM=128 and NUM_THREADS=256: 
-    // We do 1 pass where threads 0-127 each reduce their own dimension
-    // across all NUM_THREADS thread contributions.
-    // But we can't fit NUM_THREADS * HEAD_DIM in shared memory.
-    
-    // Alternative: each thread writes one dim at a time and we reduce
-    // This costs HEAD_DIM * log2(NUM_THREADS) barriers = 128 * 8 = 1024 barriers (bad!)
-    
-    // Better: use chunk approach. Process 4 dims per pass with NUM_THREADS/4 threads reducing.
-    // Actually the simplest fast approach for decode single-token:
-    // Use atomic adds to device memory (slow) or...
-    
-    // Best approach for Metal: interleave dim assignment.
-    // With 256 threads and 128 dims, use 2 threads per dim, reduce pairs.
-    // Or better: 256 threads, each handles all 128 dims, reduce in pairs via shared mem.
-    
-    // Let's use a 2-pass approach: first reduce within simdgroups (no barriers),
-    // then reduce across simdgroups (one barrier per dim-chunk).
-    
-    // Step 1: simd reduction (within each 32-thread group) for each dimension
-    // Each thread's o_acc[d] contributes; after simd_sum, lane 0 has partial sum for that simdgroup
-    for (int d = 0; d < HEAD_DIM; d++) {
-        o_acc[d] = simd_sum(o_acc[d]);
-    }
-    
-    // Step 2: simdgroup leaders write to shared memory
-    // s_reduce: [NUM_SIMD_GROUPS * HEAD_DIM]
-    if (simd_lid == 0) {
-        for (int d = 0; d < HEAD_DIM; d++) {
-            s_reduce[simd_gid * HEAD_DIM + d] = o_acc[d];
+    for (int d = 0; d < HEAD_DIM; d += 4) {
+        float4 acc = float4(0.0f);
+        if (REPLAY) {
+            #pragma unroll
+            for (int j = 0; j < STEPS; ++j) {
+                if (j < count) {
+                    const float4 vv = flash_load_value<cache_t, is_fp8>(
+                        v_cache + offsets[j] + d, vscale);
+                    acc *= rescale[j];
+                    acc += prob[j] * vv;
+                }
+            }
+        } else {
+            acc = float4(full[d], full[d + 1], full[d + 2], full[d + 3]);
+        }
+        const float4 partial = simd_sum(acc * my_rescale);
+        if (simd_lid == 0) {
+            for (int i = 0; i < 4; ++i) {
+                s_reduce[simd_gid * HEAD_DIM + d + i] = partial[i];
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     
-    // Step 3: first HEAD_DIM threads each sum across simdgroups for their dimension
+    // Sum the partials in SIMD-group order.
     if (thread_idx < (uint)HEAD_DIM) {
         int d = thread_idx;
         float sum = 0.0f;
@@ -1141,7 +1182,13 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     float m_local = -INFINITY;
     float l_local = 0.0f;
 
-    for (int kv_idx = split_start; kv_idx < split_end; ++kv_idx) {
+    int pos = split_start;
+    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f) {
+        flash_dense_tiles_128<cache_t, BLOCK_SIZE, 1>(
+            k_cache, v_cache, seq_block_table, kv_head_idx, num_kv_heads, dim_base,
+            pos, split_end, scale, q_reg, &m_local, &l_local, o_acc);
+    }
+    for (int kv_idx = pos; kv_idx < split_end; ++kv_idx) {
         const int block_idx = kv_idx / BLOCK_SIZE;
         const int block_offset = kv_idx % BLOCK_SIZE;
         const uint32_t physical_block = seq_block_table[block_idx];
@@ -1468,9 +1515,9 @@ template [[host_name("flash_prefill_vec_q2_" SUFFIX)]] \
     const constant int&, const constant int&, const constant int&, \
     const constant int&, threadgroup char*, uint3, uint, uint);
 
-#define INSTANTIATE_FLASH_DECODE(T, CACHE_T, IS_FP8, HD, BS, NT, SUFFIX) \
+#define INSTANTIATE_FLASH_DECODE_IMPL(T, CACHE_T, IS_FP8, HD, BS, NT, REPLAY, SUFFIX) \
 template [[host_name("flash_decode_" SUFFIX)]] \
-[[kernel]] void flash_attention_decode<T, CACHE_T, IS_FP8, HD, BS, NT>( \
+[[kernel]] void flash_attention_decode<T, CACHE_T, IS_FP8, HD, BS, NT, REPLAY>( \
     device T*, device const T*, device const CACHE_T*, device const CACHE_T*, \
     device const uint32_t*, device const uint32_t*, \
     const constant int&, const constant int&, const constant int&, \
@@ -1478,6 +1525,10 @@ template [[host_name("flash_decode_" SUFFIX)]] \
     const constant int&, const constant int&, const constant float&, \
     const constant int&, device const float*, device const float*, \
     threadgroup char*, uint3, uint3, uint, uint);
+
+#define INSTANTIATE_FLASH_DECODE(T, CACHE_T, IS_FP8, HD, BS, NT, SUFFIX) \
+    INSTANTIATE_FLASH_DECODE_IMPL(T, CACHE_T, IS_FP8, HD, BS, NT, false, SUFFIX) \
+    INSTANTIATE_FLASH_DECODE_IMPL(T, CACHE_T, IS_FP8, HD, BS, NT, true, "short_" SUFFIX)
 
 #define INSTANTIATE_FLASH_DECODE_SPLITK(T, CACHE_T, IS_FP8, HD, BS, NT, SUFFIX) \
 template [[host_name("flash_decode_splitk_" SUFFIX)]] \
