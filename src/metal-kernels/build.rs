@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::{env, str};
-const METAL_SOURCES: [&str; 22] = [
+const METAL_SOURCES: [&str; 23] = [
     "copy_blocks",
     "pagedattention",
     "reshape_and_cache",
@@ -14,6 +14,7 @@ const METAL_SOURCES: [&str; 22] = [
     "wna16_moe_gemm",
     "gdn",
     "dflash",
+    "vocab_topk",
     "moe_gemm",
     "moe_gguf",
     "mxfp4",
@@ -61,31 +62,10 @@ fn compile(platform: Platform) -> Result<(), String> {
     for metal_file in METAL_SOURCES {
         compile_air_cmd.arg(sources.join(format!("{metal_file}.metal")));
     }
-    // compile_air_cmd.arg(sources.join("metal_dtype.metal"));
-    compile_air_cmd
-        .spawn()
-        .expect("Failed to compile air")
-        .wait()
-        .expect("Failed to compile air");
-
-    let mut child = compile_air_cmd.spawn().expect("Failed to compile air");
-
-    match child.try_wait() {
-        Ok(Some(status)) => {
-            if !status.success() {
-                panic!("Compiling metal -> air failed. Exit with status: {status}")
-            }
-        }
-        Ok(None) => {
-            let status = child
-                .wait()
-                .expect("Compiling metal -> air failed while waiting for result");
-            if !status.success() {
-                panic!("Compiling metal -> air failed. Exit with status: {status}")
-            }
-        }
-        Err(e) => panic!("Compiling metal -> air failed: {e:?}"),
-    }
+    let status = compile_air_cmd
+        .status()
+        .expect("Failed to compile Metal sources");
+    assert!(status.success(), "Compiling metal -> air failed: {status}");
 
     // Compile air to metallib
     let lib_name = match platform {

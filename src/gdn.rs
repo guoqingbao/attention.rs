@@ -1,5 +1,5 @@
 // GDN (Gated Delta Net) operations module
-// Provides Rust interfaces for GDN CUDA kernels used in Qwen3.5's linear attention layers.
+// Provides Rust interfaces for GDN CUDA and Metal kernels used in Qwen3.5's linear attention layers.
 
 #[cfg(feature = "cuda")]
 use candle_core as candle;
@@ -222,11 +222,10 @@ pub fn causal_conv1d_fwd(
     let cu_m = get_metal_slice_with_dtype_size(&cu_u32, std::mem::size_of::<u32>())?;
 
     let dev = x_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-causal-conv1d-fwd");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_causal_conv1d_fwd(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         x_c.dtype(),
         x_m.storage.buffer(),
@@ -300,11 +299,10 @@ pub fn causal_conv1d_update(
     let out_m = get_metal_slice(&out)?;
 
     let dev = x_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-causal-conv1d-update");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_causal_conv1d_update(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         x_c.dtype(),
         x_m.storage.buffer(),
@@ -386,11 +384,10 @@ pub fn causal_conv1d_update_slots(
     let out_m = get_metal_slice(&out)?;
 
     let dev = x_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-causal-conv1d-update-slots");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_causal_conv1d_update_slots(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         x_c.dtype(),
         x_m.storage.buffer(),
@@ -458,8 +455,8 @@ pub fn fused_gdn_gating(
             dt_c.shape()
         );
     }
-    let g = Tensor::zeros(a_c.shape(), DType::F32, a_c.device())?;
-    let beta = Tensor::zeros(a_c.shape(), DType::F32, a_c.device())?;
+    let g = unsafe { Tensor::empty_(a_c.shape(), DType::F32, a_c.device())? };
+    let beta = unsafe { Tensor::empty_(a_c.shape(), DType::F32, a_c.device())? };
 
     let a_log_m = get_metal_slice(&a_log_c)?;
     let a_m = get_metal_slice(&a_c)?;
@@ -468,11 +465,10 @@ pub fn fused_gdn_gating(
     let g_m = get_metal_slice(&g)?;
     let beta_m = get_metal_slice(&beta)?;
     let dev = a_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-fused-gating");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_fused_gating(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         a_c.dtype(),
         a_log_m.storage.buffer(),
@@ -561,18 +557,17 @@ pub fn gated_rmsnorm_silu_mul(
         );
     }
 
-    let out = Tensor::zeros((rows, value_dim), x_c.dtype(), x_c.device())?;
+    let out = unsafe { Tensor::empty_((rows, value_dim), x_c.dtype(), x_c.device())? };
     let x_m = get_metal_slice(&x_c)?;
     let z_m = get_metal_slice(&z_c)?;
     let w_m = get_metal_slice(&norm_weight_c)?;
     let b_m = norm_bias_c.as_ref().map(get_metal_slice).transpose()?;
     let out_m = get_metal_slice(&out)?;
     let dev = x_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-gated-rmsnorm-silu-mul");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_rmsnorm_silu_mul(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         x_c.dtype(),
         norm_weight_c.dtype(),
@@ -664,15 +659,14 @@ pub fn l2_norm_last_dim(input: &Tensor, eps: f64) -> Result<Tensor> {
     }
     let dim = shape.dims()[shape.rank() - 1];
     let rows = shape.elem_count() / dim;
-    let output = Tensor::zeros(shape, input_c.dtype(), input_c.device())?;
+    let output = unsafe { Tensor::empty_(shape, input_c.dtype(), input_c.device())? };
     let in_m = get_metal_slice(&input_c)?;
     let out_m = get_metal_slice(&output)?;
     let dev = in_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-l2-norm-last-dim");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_l2_norm_last_dim(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         input_c.dtype(),
         in_m.storage.buffer(),
@@ -699,8 +693,8 @@ pub fn gated_delta_rule_recurrence(
     let q_c = ensure_contiguous(q)?;
     let k_c = ensure_contiguous(k)?;
     let v_c = ensure_contiguous(v)?;
-    let g_f32 = g.exp()?;
-    let beta_f32 = ensure_contiguous(beta)?;
+    let g_f32 = ensure_f32_contiguous(g)?.exp()?;
+    let beta_f32 = ensure_f32_contiguous(beta)?;
     if state.dtype() != DType::F32 || !state.is_contiguous() {
         candle_core::bail!(
             "metal gated_delta_rule_recurrence expects contiguous F32 state, got {:?}",
@@ -710,7 +704,7 @@ pub fn gated_delta_rule_recurrence(
 
     let (bh, seq_len, k_dim) = q_c.dims3()?;
     let v_dim = v_c.dim(2)?;
-    let out = Tensor::zeros((bh, seq_len, v_dim), q_c.dtype(), q_c.device())?;
+    let out = unsafe { Tensor::empty_((bh, seq_len, v_dim), q_c.dtype(), q_c.device())? };
     let q_m = get_metal_slice(&q_c)?;
     let k_m = get_metal_slice(&k_c)?;
     let v_m = get_metal_slice(&v_c)?;
@@ -719,11 +713,10 @@ pub fn gated_delta_rule_recurrence(
     let state_m = get_metal_slice(state)?;
     let out_m = get_metal_slice(&out)?;
     let dev = q_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-recurrence");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_recurrence(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -762,8 +755,8 @@ pub fn gated_delta_rule_decode_slots(
     let q_c = ensure_contiguous(q)?;
     let k_c = ensure_contiguous(k)?;
     let v_c = ensure_contiguous(v)?;
-    let g_c = g.exp()?;
-    let beta_c = ensure_contiguous(beta)?;
+    let g_c = ensure_f32_contiguous(g)?.exp()?;
+    let beta_c = ensure_f32_contiguous(beta)?;
     let slots_c = if slots.dtype() == DType::I64 {
         ensure_contiguous(slots)?
     } else {
@@ -788,11 +781,10 @@ pub fn gated_delta_rule_decode_slots(
     let slots_m = get_metal_slice_with_dtype_size(&slots_c, std::mem::size_of::<i64>())?;
     let out_m = get_metal_slice(&out)?;
     let dev = q_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-decode-slots");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_decode_slots(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -834,16 +826,8 @@ pub fn gated_delta_rule_decode_slots_gqa(
     let q_c = ensure_contiguous(q)?;
     let k_c = ensure_contiguous(k)?;
     let v_c = ensure_contiguous(v)?;
-    let g_c = if g.dtype() == DType::F32 {
-        ensure_contiguous(g)?
-    } else {
-        g.to_dtype(DType::F32)?.contiguous()?
-    };
-    let beta_c = if beta.dtype() == DType::F32 {
-        ensure_contiguous(beta)?
-    } else {
-        beta.to_dtype(DType::F32)?.contiguous()?
-    };
+    let g_c = ensure_f32_contiguous(g)?;
+    let beta_c = ensure_f32_contiguous(beta)?;
     let slots_c = if slots.dtype() == DType::I64 {
         ensure_contiguous(slots)?
     } else {
@@ -853,7 +837,7 @@ pub fn gated_delta_rule_decode_slots_gqa(
     let (batch, num_k_heads, k_dim) = q_c.dims3()?;
     let num_v_heads = v_c.dim(1)?;
     let v_dim = v_c.dim(2)?;
-    if num_v_heads % num_k_heads != 0 {
+    if num_k_heads == 0 || num_v_heads % num_k_heads != 0 {
         candle_core::bail!(
             "metal gated_delta_rule_decode_slots_gqa: num_v_heads {} not divisible by num_k_heads {}",
             num_v_heads,
@@ -877,11 +861,10 @@ pub fn gated_delta_rule_decode_slots_gqa(
     let slots_m = get_metal_slice_with_dtype_size(&slots_c, std::mem::size_of::<i64>())?;
     let out_m = get_metal_slice(&out)?;
     let dev = q_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-decode-slots-gqa");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_decode_slots_gqa(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -926,8 +909,8 @@ pub fn gated_delta_rule_recurrence_varlen(
     let q_c = ensure_contiguous(q)?;
     let k_c = ensure_contiguous(k)?;
     let v_c = ensure_contiguous(v)?;
-    let g_c = g.exp()?;
-    let beta_c = ensure_contiguous(beta)?;
+    let g_c = ensure_f32_contiguous(g)?.exp()?;
+    let beta_c = ensure_f32_contiguous(beta)?;
     let slots_c = if slots.dtype() == DType::I64 {
         ensure_contiguous(slots)?
     } else {
@@ -971,11 +954,10 @@ pub fn gated_delta_rule_recurrence_varlen(
     let snap_m = snap_c.as_ref().map(get_metal_slice).transpose()?;
     let cu_m = get_metal_slice_with_dtype_size(&cu_u32, std::mem::size_of::<u32>())?;
     let dev = q_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-recurrence-varlen");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_recurrence_varlen(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -1026,8 +1008,8 @@ pub fn gated_delta_rule_recurrence_varlen_gqa(
     let q_c = ensure_contiguous(q)?;
     let k_c = ensure_contiguous(k)?;
     let v_c = ensure_contiguous(v)?;
-    let g_c = ensure_contiguous(g)?;
-    let beta_c = ensure_contiguous(beta)?;
+    let g_c = ensure_f32_contiguous(g)?;
+    let beta_c = ensure_f32_contiguous(beta)?;
     let slots_c = if slots.dtype() == DType::I64 {
         ensure_contiguous(slots)?
     } else {
@@ -1059,7 +1041,7 @@ pub fn gated_delta_rule_recurrence_varlen_gqa(
     let v_dim = v_c.dim(2)?;
     let batch = slots_c.dim(0)?;
 
-    if num_v_heads % num_k_heads != 0 {
+    if num_k_heads == 0 || num_v_heads % num_k_heads != 0 {
         candle_core::bail!(
             "metal gated_delta_rule_recurrence_varlen_gqa: num_v_heads {} not divisible by num_k_heads {}",
             num_v_heads,
@@ -1084,11 +1066,10 @@ pub fn gated_delta_rule_recurrence_varlen_gqa(
     let snap_m = snap_c.as_ref().map(get_metal_slice).transpose()?;
     let cu_m = get_metal_slice_with_dtype_size(&cu_u32, std::mem::size_of::<u32>())?;
     let dev = q_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("gdn-recurrence-varlen-gqa");
+    let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_recurrence_varlen_gqa(
         dev.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -3007,7 +2988,6 @@ pub fn gated_delta_rule_decode_slots_gqa_strided_v(
         return Ok(None);
     }
 
-    let slots_c = ensure_contiguous(&slots_c)?;
     let output = Tensor::zeros((batch, num_v_heads, v_dim), q.dtype(), q.device())?;
     let q_m = get_metal_slice(&q_c)?;
     let k_m = get_metal_slice(&k_c)?;
@@ -3017,11 +2997,10 @@ pub fn gated_delta_rule_decode_slots_gqa_strided_v(
     let state_m = get_metal_slice(state)?;
     let slots_m = get_metal_slice_with_dtype_size(&slots_c, std::mem::size_of::<i64>())?;
     let out_m = get_metal_slice(&output)?;
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("gdn-decode-slots-gqa-strided-v");
+    let encoder = device.command_encoder()?;
     metal_kernels::call_gdn_gated_delta_rule_decode_slots_gqa_strided_v(
         device.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         q_c.dtype(),
         q_m.storage.buffer(),
@@ -3181,11 +3160,10 @@ pub fn l2_norm_range(
         candle_core::Device::Metal(device) => device,
         _ => return Ok(None),
     };
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("gdn-l2-norm-range");
+    let encoder = device.command_encoder()?;
     metal_kernels::call_gdn_l2_norm_range(
         device.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         metal_kernels::Kernels::default(),
         input_c.dtype(),
         input_m.storage.buffer(),
@@ -3216,11 +3194,14 @@ pub fn l2_norm_range(
     Ok(None)
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn varlen_gqa_preserves_state_across_partial_tiles() -> candle_core::Result<()> {
     use candle_core::{DType, Device, Tensor};
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
     // With one-hot Q/K and beta=1/2, this recurrence halves the distance
     // to one at every step. The two sequences share no state.
     let mut data = vec![0f32; 14 * 128];

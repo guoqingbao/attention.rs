@@ -4,7 +4,7 @@
 using namespace metal;
 
 static constant uint GDN_THREADS = 256;
-static constant uint GDN_REC_THREADS = 64;
+static constant uint GDN_REC_THREADS = 32;
 
 template <typename T>
 inline float gdn_to_float(T x) {
@@ -239,6 +239,47 @@ kernel void fused_gdn_gating_kernel(
     beta[gid] = gdn_sigmoid(b_val);
 }
 
+// Reproduce the descending-stride reduction for 64/128-wide heads.
+// Each SIMD lane first handles indices spaced by 32, then the last
+// five reduction levels communicate only within the SIMD group.
+template <typename T>
+inline float gdn_head_sumsq(const device T* row, uint lane, uint dim) {
+    const float a = gdn_to_float(row[lane]);
+    const float b = gdn_to_float(row[lane + 32]);
+    float lo = fma(a, a, 0.0f);
+    float hi = fma(b, b, 0.0f);
+    if (dim == 128) {
+        const float c = gdn_to_float(row[lane + 64]);
+        const float d = gdn_to_float(row[lane + 96]);
+        lo += fma(c, c, 0.0f);
+        hi += fma(d, d, 0.0f);
+    }
+    float sum = lo + hi;
+    for (uint stride = 16; stride > 0; stride >>= 1) {
+        sum += simd_shuffle_xor(sum, stride);
+    }
+    return simd_broadcast(sum, 0);
+}
+
+template <typename T>
+inline float gdn_sumsq(const device T* row, uint tid, uint dim, uint threads,
+                       threadgroup float* partial) {
+    if (threads == 32) return gdn_head_sumsq(row, tid, dim);
+
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += threads) {
+        const float v = gdn_to_float(row[i]);
+        sum += v * v;
+    }
+    partial[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) partial[tid] += partial[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return partial[0];
+}
+
 template <typename T>
 kernel void l2_norm_last_dim_kernel(
     const device T* input [[buffer(0)]],
@@ -257,24 +298,10 @@ kernel void l2_norm_last_dim_kernel(
         return;
     }
 
-    threadgroup float partial[GDN_THREADS];
-    float sumsq = 0.0f;
     const uint base = row * dim;
-    for (uint i = tid; i < static_cast<uint>(dim); i += threads_per_threadgroup) {
-        const float v = gdn_to_float(input[base + i]);
-        sumsq += v * v;
-    }
-    partial[tid] = sumsq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = threads_per_threadgroup / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const float inv_norm = rsqrt(max(partial[0], 0.0f) + eps);
+    threadgroup float partial[GDN_THREADS];
+    const float total = gdn_sumsq(input + base, tid, dim, threads_per_threadgroup, partial);
+    const float inv_norm = rsqrt(max(total, 0.0f) + eps);
     for (uint i = tid; i < static_cast<uint>(dim); i += threads_per_threadgroup) {
         output[base + i] = gdn_from_float<T>(gdn_to_float(input[base + i]) * inv_norm);
     }
@@ -306,20 +333,8 @@ kernel void l2_norm_range_kernel(
     const uint output_base = row * static_cast<uint>(dim);
 
     threadgroup float partial[GDN_THREADS];
-    float sumsq = 0.0f;
-    for (uint i = tid; i < static_cast<uint>(dim); i += threads) {
-        const float value = gdn_to_float(input[input_base + i]);
-        sumsq += value * value;
-    }
-    partial[tid] = sumsq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = threads / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float scale = rsqrt(max(partial[0], 0.0f) + eps);
+    const float total = gdn_sumsq(input + input_base, tid, dim, threads, partial);
+    const float scale = rsqrt(max(total, 0.0f) + eps);
     for (uint i = tid; i < static_cast<uint>(dim); i += threads) {
         output[output_base + i] = gdn_from_float<T>(
             gdn_to_float(input[input_base + i]) * scale);
@@ -353,25 +368,10 @@ kernel void gated_rmsnorm_silu_mul_kernel(
         return;
     }
 
-    threadgroup float partial[GDN_THREADS];
     const uint group_offset = row * value_dim + group * group_size;
-
-    float sumsq = 0.0f;
-    for (uint i = tid; i < static_cast<uint>(group_size); i += threads_per_threadgroup) {
-        const float v = gdn_to_float(x[group_offset + i]);
-        sumsq += v * v;
-    }
-    partial[tid] = sumsq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = threads_per_threadgroup / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const float inv_rms = rsqrt(partial[0] / static_cast<float>(group_size) + eps);
+    threadgroup float partial[GDN_THREADS];
+    const float total = gdn_sumsq(x + group_offset, tid, group_size, threads_per_threadgroup, partial);
+    const float inv_rms = rsqrt(total / static_cast<float>(group_size) + eps);
     for (uint i = tid; i < static_cast<uint>(group_size); i += threads_per_threadgroup) {
         const uint wb_idx = per_group_weights ? i : group * group_size + i;
         float value = gdn_to_float(x[group_offset + i]) * inv_rms * gdn_to_float(gamma[wb_idx]);
@@ -379,6 +379,70 @@ kernel void gated_rmsnorm_silu_mul_kernel(
             value += gdn_to_float(bias[wb_idx]);
         }
         out[group_offset + i] = gdn_from_float<T>(value * gdn_silu(gdn_to_float(z[group_offset + i])));
+    }
+}
+
+// One SIMD group owns 32 adjacent columns of the [K,V] state. All
+// lanes participate in broadcasts, even for a partial final tile. Keeping
+// each column local preserves the original increasing-key FP32 dot order
+// and removes cross-group synchronization between recurrent steps.
+template <typename T, uint BK, bool LOG_DECAY, bool DECODE = false>
+inline void gdn_columns(
+    const device T* q, const device T* k, const device T* v,
+    const device float* g, const device float* beta, device float* state,
+    device T* out, device float* snapshots, uint count, uint qk_stride,
+    uint v_stride, uint head_stride, uint width, float q_scale,
+    uint col, uint lane
+) {
+    const bool valid = col < width;
+    float s[BK];
+    #pragma unroll
+    for (uint j = 0; j < BK; ++j) {
+        s[j] = valid ? state[j * width + col] : 0.0f;
+    }
+    for (uint t = 0; t < count; ++t) {
+        float keys[BK / 32], queries[BK / 32];
+        #pragma unroll
+        for (uint i = 0; i < BK / 32; ++i) {
+            const uint idx = t * qk_stride + i * 32 + lane;
+            keys[i] = gdn_to_float(k[idx]);
+            queries[i] = gdn_to_float(q[idx]) * q_scale;
+        }
+        const float gate = g[t * head_stride];
+        const float decay = LOG_DECAY ? exp(gate) : gate;
+        const float value = valid ? gdn_to_float(v[t * v_stride + col]) : 0.0f;
+        float kv = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < BK; ++j) {
+            s[j] *= decay;
+            const float key = simd_broadcast(keys[j / 32], j % 32);
+            // 64-wide decode and GQA prefill rounded the product
+            // before accumulation. Other variants used a fused dot.
+            if (BK == 64 && (LOG_DECAY || DECODE)) {
+                kv += fma(s[j], key, 0.0f);
+            } else {
+                kv = fma(s[j], key, kv);
+            }
+        }
+        const float delta = (value - kv) * beta[t * head_stride];
+        float y = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < BK; ++j) {
+            s[j] += simd_broadcast(keys[j / 32], j % 32) * delta;
+            y = fma(s[j], simd_broadcast(queries[j / 32], j % 32), y);
+        }
+        if (valid) {
+            out[t * v_stride + col] = gdn_from_float<T>(y);
+            if (snapshots != nullptr) {
+                device float* snapshot = snapshots + t * head_stride * BK * width;
+                #pragma unroll
+                for (uint j = 0; j < BK; ++j) snapshot[j * width + col] = s[j];
+            }
+        }
+    }
+    if (valid) {
+        #pragma unroll
+        for (uint j = 0; j < BK; ++j) state[j * width + col] = s[j];
     }
 }
 
@@ -400,66 +464,15 @@ kernel void gated_delta_rule_recurrence_kernel(
     const uint tid = tid3.x;
     const uint v_idx = tgid.x * GDN_REC_THREADS + tid;
     const uint bh_idx = tgid.y;
-    if (bh_idx >= static_cast<uint>(bh) || v_idx >= static_cast<uint>(v_dim)) {
+    if (bh_idx >= static_cast<uint>(bh)) {
         return;
     }
 
-    const device T* q_bh = q + bh_idx * seq_len * BK;
-    const device T* k_bh = k + bh_idx * seq_len * BK;
-    const device T* v_bh = v + bh_idx * seq_len * v_dim;
-    const device float* g_bh = g + bh_idx * seq_len;
-    const device float* beta_bh = beta + bh_idx * seq_len;
-    // State layout: [K, V] — each thread loads v_idx element from each key row
-    device float* state_base = state + bh_idx * BK * v_dim;
-    device T* out_bh = out + bh_idx * seq_len * v_dim;
-
-    threadgroup float k_shared[BK];
-    threadgroup float q_shared[BK];
-    threadgroup float scalars[2];
-
-    float s[BK];
-    for (uint j = 0; j < BK; ++j) {
-        s[j] = state_base[j * v_dim + v_idx];
-    }
-
-    for (int t = 0; t < seq_len; ++t) {
-        for (uint j = tid; j < BK; j += GDN_REC_THREADS) {
-            k_shared[j] = gdn_to_float(k_bh[t * BK + j]);
-        }
-        if (tid == 0) {
-            scalars[0] = g_bh[t];
-            scalars[1] = beta_bh[t];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float decay = scalars[0];
-        const float beta_t = scalars[1];
-        const float v_t = gdn_to_float(v_bh[t * v_dim + v_idx]);
-
-        float kv_mem = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            s[j] *= decay;
-            kv_mem += s[j] * k_shared[j];
-        }
-        const float delta = (v_t - kv_mem) * beta_t;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < BK; j += GDN_REC_THREADS) {
-            q_shared[j] = gdn_to_float(q_bh[t * BK + j]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float y_t = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            s[j] += k_shared[j] * delta;
-            y_t += s[j] * q_shared[j];
-        }
-        out_bh[t * v_dim + v_idx] = gdn_from_float<T>(y_t);
-    }
-
-    for (uint j = 0; j < BK; ++j) {
-        state_base[j * v_dim + v_idx] = s[j];
-    }
+    const uint offset = bh_idx * seq_len;
+    gdn_columns<T, BK, false>(
+        q + offset * BK, k + offset * BK, v + offset * v_dim,
+        g + offset, beta + offset, state + bh_idx * BK * v_dim,
+        out + offset * v_dim, nullptr, seq_len, BK, v_dim, 1, v_dim, 1.0f, v_idx, tid);
 }
 
 template <typename T, uint BK>
@@ -482,7 +495,7 @@ kernel void gated_delta_rule_decode_slots_kernel(
     const uint tid = tid3.x;
     const uint v_idx = tgid.x * GDN_REC_THREADS + tid;
     const uint bh = tgid.y;
-    if (bh >= static_cast<uint>(batch * heads) || v_idx >= static_cast<uint>(v_dim)) {
+    if (bh >= static_cast<uint>(batch * heads)) {
         return;
     }
 
@@ -493,56 +506,10 @@ kernel void gated_delta_rule_decode_slots_kernel(
         return;
     }
 
-    threadgroup float k_shared[BK];
-    threadgroup float q_shared[BK];
-    threadgroup float scalars[2];
-
-    const device T* q_bh = q + bh * k_dim;
-    const device T* k_bh = k + bh * k_dim;
-    const device T* v_bh = v + bh * v_dim;
-    if (tid == 0) {
-        // g is pre-computed decay = exp(g) by caller
-        scalars[0] = gdn_to_float(g[bh]);
-        scalars[1] = gdn_to_float(beta[bh]);
-    }
-    for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-        k_shared[j] = gdn_to_float(k_bh[j]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // State layout: [K, V] — for each key row j, access element at v_idx
-    device float* state_head = state + ((static_cast<uint>(slot) * heads + h) * k_dim * v_dim);
-    float s[BK];
-    for (uint j = 0; j < BK; ++j) {
-        s[j] = j < static_cast<uint>(k_dim) ? state_head[j * v_dim + v_idx] : 0.0f;
-    }
-
-    const float decay = scalars[0];
-    const float beta_t = scalars[1];
-    float kv_mem = 0.0f;
-    for (uint j = 0; j < BK; ++j) {
-        if (j < static_cast<uint>(k_dim)) {
-            s[j] *= decay;
-            kv_mem += s[j] * k_shared[j];
-        }
-    }
-    const float delta = (gdn_to_float(v_bh[v_idx]) - kv_mem) * beta_t;
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-        q_shared[j] = gdn_to_float(q_bh[j]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float y = 0.0f;
-    for (uint j = 0; j < BK; ++j) {
-        if (j < static_cast<uint>(k_dim)) {
-            s[j] += k_shared[j] * delta;
-            y += s[j] * q_shared[j];
-            state_head[j * v_dim + v_idx] = s[j];
-        }
-    }
-    out[bh * v_dim + v_idx] = gdn_from_float<T>(y);
+    gdn_columns<T, BK, false, true>(
+        q + bh * BK, k + bh * BK, v + bh * v_dim, g + bh, beta + bh,
+        state + (static_cast<uint>(slot) * heads + h) * BK * v_dim,
+        out + bh * v_dim, nullptr, 1, 0, 0, 0, v_dim, 1.0f, v_idx, tid);
 }
 
 // GQA decode specialization. Keeping q/k in their compact num_k_heads layout
@@ -572,7 +539,7 @@ kernel void gated_delta_rule_decode_slots_gqa_kernel(
     const uint tid = tid3.x;
     const uint v_idx = tgid.x * GDN_REC_THREADS + tid;
     const uint bh = tgid.y;
-    if (bh >= static_cast<uint>(batch * num_v_heads) || v_idx >= static_cast<uint>(v_dim)) {
+    if (bh >= static_cast<uint>(batch * num_v_heads)) {
         return;
     }
 
@@ -585,49 +552,12 @@ kernel void gated_delta_rule_decode_slots_gqa_kernel(
         return;
     }
 
-    threadgroup float k_shared[BK];
-    threadgroup float q_shared[BK];
-    threadgroup float scalars[2];
-
-    const uint qk_base = (b * num_k_heads + k_head_idx) * k_dim;
-    for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-        k_shared[j] = gdn_to_float(k[qk_base + j]);
-        q_shared[j] = gdn_to_float(q[qk_base + j]) * q_scale;
-    }
-    if (tid == 0) {
-        scalars[0] = exp(g[bh]);
-        scalars[1] = beta[bh];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device float* state_head = state +
-        ((static_cast<uint>(slot) * num_v_heads + v_head_idx) * k_dim * v_dim);
-    float s[BK];
-    for (uint j = 0; j < BK; ++j) {
-        s[j] = j < static_cast<uint>(k_dim) ? state_head[j * v_dim + v_idx] : 0.0f;
-    }
-
-    const float decay = scalars[0];
-    float kv_mem = 0.0f;
-    for (uint j = 0; j < BK; ++j) {
-        if (j < static_cast<uint>(k_dim)) {
-            s[j] *= decay;
-            kv_mem += s[j] * k_shared[j];
-        }
-    }
-
-    const uint v_base = b * static_cast<uint>(v_row_stride)
-        + static_cast<uint>(v_offset) + v_head_idx * static_cast<uint>(v_dim);
-    const float delta = (gdn_to_float(v[v_base + v_idx]) - kv_mem) * scalars[1];
-    float y = 0.0f;
-    for (uint j = 0; j < BK; ++j) {
-        if (j < static_cast<uint>(k_dim)) {
-            s[j] += k_shared[j] * delta;
-            y += s[j] * q_shared[j];
-            state_head[j * v_dim + v_idx] = s[j];
-        }
-    }
-    out[bh * v_dim + v_idx] = gdn_from_float<T>(y);
+    const uint qk_base = (b * num_k_heads + k_head_idx) * BK;
+    const uint v_base = b * v_row_stride + v_offset + v_head_idx * v_dim;
+    gdn_columns<T, BK, true, true>(
+        q + qk_base, k + qk_base, v + v_base, g + bh, beta + bh,
+        state + (static_cast<uint>(slot) * num_v_heads + v_head_idx) * BK * v_dim,
+        out + bh * v_dim, nullptr, 1, 0, 0, 0, v_dim, q_scale, v_idx, tid);
 }
 
 template <typename T, uint BK>
@@ -652,7 +582,7 @@ kernel void gated_delta_rule_recurrence_varlen_kernel(
     const uint tid = tid3.x;
     const uint v_idx = tgid.x * GDN_REC_THREADS + tid;
     const uint seq_head = tgid.y;
-    if (seq_head >= static_cast<uint>(batch * num_heads) || v_idx >= static_cast<uint>(v_dim)) {
+    if (seq_head >= static_cast<uint>(batch * num_heads)) {
         return;
     }
 
@@ -670,70 +600,13 @@ kernel void gated_delta_rule_recurrence_varlen_kernel(
         return;
     }
 
-    const uint token_stride_k = num_heads * k_dim;
-    const uint token_stride_v = num_heads * v_dim;
-    const uint token_stride_g = num_heads;
-
-    threadgroup float k_shared[BK];
-    threadgroup float q_shared[BK];
-    threadgroup float scalars[2];
-
-    // State layout: [K, V] — for each key row j, access element at v_idx
-    device float* state_head = state + ((static_cast<uint>(slot) * num_heads + head_idx) * k_dim * v_dim);
-    float s[BK];
-    for (uint j = 0; j < BK; ++j) {
-        s[j] = state_head[j * v_dim + v_idx];
-    }
-
-    for (uint t = 0; t < seq_len; ++t) {
-        const uint token_idx = start + t;
-        const uint qk_base = token_idx * token_stride_k + head_idx * k_dim;
-        const uint v_base = token_idx * token_stride_v + head_idx * v_dim;
-        const uint g_base = token_idx * token_stride_g + head_idx;
-
-        for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-            k_shared[j] = gdn_to_float(k[qk_base + j]);
-        }
-        if (tid == 0) {
-            scalars[0] = gdn_to_float(g[g_base]);
-            scalars[1] = gdn_to_float(beta[g_base]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float decay = scalars[0];
-        const float beta_t = scalars[1];
-        float kv_mem = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            s[j] *= decay;
-            kv_mem += s[j] * k_shared[j];
-        }
-        const float delta = (gdn_to_float(v[v_base + v_idx]) - kv_mem) * beta_t;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-            q_shared[j] = gdn_to_float(q[qk_base + j]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float y = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            s[j] += k_shared[j] * delta;
-            y += s[j] * q_shared[j];
-        }
-        out[v_base + v_idx] = gdn_from_float<T>(y);
-
-        if (state_snapshots != nullptr) {
-            device float* snapshot_head = state_snapshots +
-                ((start + t) * num_heads + head_idx) * k_dim * v_dim;
-            for (uint j = 0; j < BK; ++j) {
-                snapshot_head[j * v_dim + v_idx] = s[j];
-            }
-        }
-    }
-
-    for (uint j = 0; j < BK; ++j) {
-        state_head[j * v_dim + v_idx] = s[j];
-    }
+    const uint qk_base = (start * num_heads + head_idx) * BK;
+    const uint head = start * num_heads + head_idx;
+    gdn_columns<T, BK, false>(
+        q + qk_base, k + qk_base, v + head * v_dim, g + head, beta + head,
+        state + (static_cast<uint>(slot) * num_heads + head_idx) * BK * v_dim,
+        out + head * v_dim, state_snapshots ? state_snapshots + head * BK * v_dim : nullptr,
+        seq_len, num_heads * BK, num_heads * v_dim, num_heads, v_dim, 1.0f, v_idx, tid);
 }
 
 // GQA variant of varlen recurrence: q/k indexed by num_k_heads, v/g/beta/state/out by num_v_heads
@@ -761,7 +634,7 @@ kernel void gated_delta_rule_recurrence_varlen_gqa_kernel(
     const uint tid = tid3.x;
     const uint v_idx = tgid.x * GDN_REC_THREADS + tid;
     const uint seq_head = tgid.y;
-    if (seq_head >= static_cast<uint>(batch * num_v_heads) || v_idx >= static_cast<uint>(v_dim)) {
+    if (seq_head >= static_cast<uint>(batch * num_v_heads)) {
         return;
     }
 
@@ -781,77 +654,13 @@ kernel void gated_delta_rule_recurrence_varlen_gqa_kernel(
         return;
     }
 
-    const uint token_stride_qk = num_k_heads * k_dim;
-    const uint token_stride_v = num_v_heads * v_dim;
-    const uint token_stride_g = num_v_heads;
-
-    threadgroup float k_shared[BK];
-    threadgroup float q_shared[BK];
-    threadgroup float scalars[2];
-
-    device float* state_head = state + ((static_cast<uint>(slot) * num_v_heads + v_head_idx) * k_dim * v_dim);
-    float s[BK];
-    for (uint j = 0; j < BK; ++j) {
-        s[j] = (j < static_cast<uint>(k_dim)) ? state_head[j * v_dim + v_idx] : 0.0f;
-    }
-
-    for (uint t = 0; t < seq_len; ++t) {
-        const uint token_idx = start + t;
-        const uint qk_base = token_idx * token_stride_qk + k_head_idx * k_dim;
-        const uint v_base = token_idx * token_stride_v + v_head_idx * v_dim;
-        const uint g_base = token_idx * token_stride_g + v_head_idx;
-
-        for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-            k_shared[j] = gdn_to_float(k[qk_base + j]);
-        }
-        if (tid == 0) {
-            scalars[0] = exp(gdn_to_float(g[g_base]));
-            scalars[1] = gdn_to_float(beta[g_base]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float decay = scalars[0];
-        const float beta_t = scalars[1];
-        float kv_mem = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            if (j < static_cast<uint>(k_dim)) {
-                s[j] *= decay;
-                kv_mem += s[j] * k_shared[j];
-            }
-        }
-        const float delta = (gdn_to_float(v[v_base + v_idx]) - kv_mem) * beta_t;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < static_cast<uint>(k_dim); j += GDN_REC_THREADS) {
-            q_shared[j] = gdn_to_float(q[qk_base + j]) * q_scale;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float y = 0.0f;
-        for (uint j = 0; j < BK; ++j) {
-            if (j < static_cast<uint>(k_dim)) {
-                s[j] += k_shared[j] * delta;
-                y += s[j] * q_shared[j];
-            }
-        }
-        out[v_base + v_idx] = gdn_from_float<T>(y);
-
-        if (state_snapshots != nullptr) {
-            device float* snapshot_head = state_snapshots +
-                ((start + t) * num_v_heads + v_head_idx) * k_dim * v_dim;
-            for (uint j = 0; j < BK; ++j) {
-                if (j < static_cast<uint>(k_dim)) {
-                    snapshot_head[j * v_dim + v_idx] = s[j];
-                }
-            }
-        }
-    }
-
-    for (uint j = 0; j < BK; ++j) {
-        if (j < static_cast<uint>(k_dim)) {
-            state_head[j * v_dim + v_idx] = s[j];
-        }
-    }
+    const uint qk_base = (start * num_k_heads + k_head_idx) * BK;
+    const uint head = start * num_v_heads + v_head_idx;
+    gdn_columns<T, BK, true>(
+        q + qk_base, k + qk_base, v + head * v_dim, g + head, beta + head,
+        state + (static_cast<uint>(slot) * num_v_heads + v_head_idx) * BK * v_dim,
+        out + head * v_dim, state_snapshots ? state_snapshots + head * BK * v_dim : nullptr,
+        seq_len, num_k_heads * BK, num_v_heads * v_dim, num_v_heads, v_dim, q_scale, v_idx, tid);
 }
 
 template <typename T>

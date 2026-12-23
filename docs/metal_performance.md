@@ -96,3 +96,70 @@ instead of 113, a partial FP8 scale block yielding 99 instead of 115 and
 BF16 activations overflowing to infinity instead of returning 4194304.
 See `src/metal_tests.rs` for the inputs and the independent CPU checks, and
 `src/metal_flash/tests.rs` for exact attention checks with reordered pages.
+
+## Gated DeltaNet on Metal
+
+The following timings compare the GDN implementation in `c57d2bc` with the
+SIMD implementation on the same M4. The probe measures warm calls through
+the Rust API, including allocations and dispatch. Each entry is the median
+of three alternating runs. Lower times are better.
+
+| F32 operation | Baseline µs | Optimized µs | Speedup |
+| --- | ---: | ---: | ---: |
+| GQA decode, batch 1 | 76.46 | 56.25 | 1.36× |
+| GQA decode, batch 8 | 626.02 | 490.39 | 1.28× |
+| GQA prefill, 128 tokens | 3598.47 | 1212.95 | 2.97× |
+| Equal-head prefill, 128 tokens | 798.95 | 769.64 | 1.04× |
+| L2 normalization, 128 tokens | 123.45 | 26.96 | 4.58× |
+| Gated RMSNorm with SiLU, 128 tokens | 145.61 | 28.86 | 5.05× |
+
+The recurrence uses 128-wide keys and values, 16 key heads and 32 value
+heads for GQA, or 16 of each for equal-head prefill. Normalization uses
+32 heads. BF16 and F16 GQA prefill measured 2.98× and 2.99× respectively.
+These timings exclude projections and other model layers.
+
+Each 32-lane SIMD group updates 32 adjacent columns of the state. Lanes
+broadcast queries and keys from registers. The FP32 dot products use the
+original key order and preserve the separate multiply rounding used in
+64-wide decode and GQA prefill. The old prefill loop could overwrite shared
+keys before both SIMD groups finished reading them. Two of 30 original
+captures varied on repeated inputs. All 30 optimized captures matched the
+expected output for their seed.
+
+To isolate the race, add `threadgroup_barrier(mem_flags::mem_threadgroup);`
+as the last statement inside the token loop of the old
+`gated_delta_rule_recurrence_kernel`, `gated_delta_rule_recurrence_varlen_kernel`
+and `gated_delta_rule_recurrence_varlen_gqa_kernel` in
+`src/metal-kernels/src/gdn.metal`. Rebuild the baseline and repeat the
+comparison. With only this change to the baseline, all five seeds matched
+byte for byte, including state snapshots.
+
+The probe saves activations, FP32 state, snapshots and normalization
+results as little-endian F32 values. Every finite BF16 and F16 value is
+exactly representable in this format. Run from the attention.rs root.
+
+```sh
+set -e
+tmp=$(mktemp -d)
+mkdir "$tmp/base"
+git archive c57d2bc | tar -x -C "$tmp/base"
+cp examples/metal_gdn_probe.rs "$tmp/base/examples/"
+cp Cargo.lock "$tmp/base/"
+cargo test --release --features metal
+cargo build --release --features metal --example metal_gdn_probe --target-dir target
+(cd "$tmp/base" && cargo build --locked --release --features metal \
+    --example metal_gdn_probe --target-dir target)
+old="$tmp/base/target/release/examples/metal_gdn_probe"
+new="$PWD/target/release/examples/metal_gdn_probe"
+for run in 1 2 3
+do
+    "$old" --bench > "$tmp/old-$run.log"
+    "$new" --bench > "$tmp/new-$run.log"
+done
+for seed in 42 13 994 8397 12345
+do
+    "$old" "$tmp/old-$seed.bin" "$seed"
+    "$new" "$tmp/new-$seed.bin" "$seed"
+    cmp "$tmp/old-$seed.bin" "$tmp/new-$seed.bin" || echo "Difference for seed $seed"
+done
+```

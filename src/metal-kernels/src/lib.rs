@@ -62,6 +62,56 @@ pub fn call_attention_add_rms_norm(
     dim: i32,
     eps: f32,
 ) -> Result<(), MetalKernelError> {
+    call_rms_norm_impl(
+        device,
+        ep,
+        kernels,
+        ty,
+        x,
+        x_offset,
+        residual,
+        residual_offset,
+        weight,
+        weight_offset,
+        output,
+        output_offset,
+        sum,
+        sum_offset,
+        rows,
+        dim,
+        eps,
+        RmsNormMode::Residual,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum RmsNormMode {
+    Residual,
+    Candle,
+    CandleResidual,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_rms_norm_impl(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    x: &Buffer,
+    x_offset: usize,
+    residual: &Buffer,
+    residual_offset: usize,
+    weight: &Buffer,
+    weight_offset: usize,
+    output: &Buffer,
+    output_offset: usize,
+    sum: &Buffer,
+    sum_offset: usize,
+    rows: i32,
+    dim: i32,
+    eps: f32,
+    mode: RmsNormMode,
+) -> Result<(), MetalKernelError> {
     let ty_name = match ty {
         DType::F32 => "float",
         DType::F16 => "half",
@@ -73,7 +123,20 @@ pub fn call_attention_add_rms_norm(
             })
         }
     };
-    let pipeline = kernels.load_pipeline(device, format!("attention_add_rms_norm_{ty_name}"))?;
+    let name = match mode {
+        RmsNormMode::Residual => "attention_add_rms_norm",
+        RmsNormMode::CandleResidual => "candle_add_rms_norm",
+        RmsNormMode::Candle => "candle_rms_norm",
+    };
+    let pipeline = kernels.load_pipeline(device, format!("{name}_{ty_name}"))?;
+    let width = if !matches!(mode, RmsNormMode::Residual) {
+        (dim as u64)
+            .min(pipeline.max_total_threads_per_threadgroup())
+            .next_power_of_two()
+            .max(32)
+    } else {
+        256
+    };
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -97,7 +160,7 @@ pub fn call_attention_add_rms_norm(
             depth: 1,
         },
         MTLSize {
-            width: 256,
+            width,
             height: 1,
             depth: 1,
         },
@@ -3882,6 +3945,14 @@ pub fn call_gdn_fused_gating(
     Ok(())
 }
 
+fn gdn_norm_threads(dim: i32) -> u64 {
+    if matches!(dim, 64 | 128) {
+        32
+    } else {
+        256
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_gdn_l2_norm_last_dim(
     device: &Device,
@@ -3913,7 +3984,7 @@ pub fn call_gdn_l2_norm_last_dim(
     );
 
     let thread_group_size = MTLSize {
-        width: 256,
+        width: gdn_norm_threads(dim),
         height: 1,
         depth: 1,
     };
@@ -3968,7 +4039,7 @@ pub fn call_gdn_l2_norm_range(
             depth: 1,
         },
         MTLSize {
-            width: 256,
+            width: gdn_norm_threads(dim),
             height: 1,
             depth: 1,
         },
@@ -4033,7 +4104,7 @@ pub fn call_gdn_gated_rmsnorm_silu_mul(
 
     let num_groups = (value_dim / group_size) as u64;
     let thread_group_size = MTLSize {
-        width: 256,
+        width: gdn_norm_threads(group_size),
         height: 1,
         depth: 1,
     };
@@ -4044,6 +4115,15 @@ pub fn call_gdn_gated_rmsnorm_silu_mul(
     };
     encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     Ok(())
+}
+
+fn dispatch_gdn_columns(encoder: &ComputeCommandEncoderRef, v_dim: i32, rows: i32) {
+    // Match GDN_REC_THREADS. One SIMD group broadcasts Q/K for one tile.
+    const LANES: u64 = 32;
+    encoder.dispatch_thread_groups(
+        MTLSize::new((v_dim as u64).div_ceil(LANES), rows as u64, 1),
+        MTLSize::new(LANES, 1, 1),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4092,17 +4172,7 @@ pub fn call_gdn_gated_delta_rule_recurrence(
         )
     );
 
-    let thread_group_size = MTLSize {
-        width: 64,
-        height: 1,
-        depth: 1,
-    };
-    let thread_groups_count = MTLSize {
-        width: ((v_dim as u64) + 63) / 64,
-        height: bh as u64,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    dispatch_gdn_columns(encoder, v_dim, bh);
     Ok(())
 }
 
@@ -4156,17 +4226,7 @@ pub fn call_gdn_gated_delta_rule_decode_slots(
         )
     );
 
-    let thread_group_size = MTLSize {
-        width: 64,
-        height: 1,
-        depth: 1,
-    };
-    let thread_groups_count = MTLSize {
-        width: ((v_dim as u64) + 63) / 64,
-        height: (batch * heads) as u64,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    dispatch_gdn_columns(encoder, v_dim, batch * heads);
     Ok(())
 }
 
@@ -4289,17 +4349,7 @@ pub(crate) fn call_gdn_gated_delta_rule_decode_slots_gqa_strided(
         )
     );
 
-    let thread_group_size = MTLSize {
-        width: 64,
-        height: 1,
-        depth: 1,
-    };
-    let thread_groups_count = MTLSize {
-        width: ((v_dim as u64) + 63) / 64,
-        height: (batch * num_v_heads) as u64,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    dispatch_gdn_columns(encoder, v_dim, batch * num_v_heads);
     Ok(())
 }
 
@@ -4420,17 +4470,7 @@ pub fn call_gdn_gated_delta_rule_recurrence_varlen(
     utils::set_param(encoder, 12, k_dim);
     utils::set_param(encoder, 13, v_dim);
 
-    let thread_group_size = MTLSize {
-        width: 64,
-        height: 1,
-        depth: 1,
-    };
-    let thread_groups_count = MTLSize {
-        width: ((v_dim as u64) + 63) / 64,
-        height: (batch * num_heads) as u64,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    dispatch_gdn_columns(encoder, v_dim, batch * num_heads);
     Ok(())
 }
 
@@ -4492,17 +4532,7 @@ pub fn call_gdn_gated_delta_rule_recurrence_varlen_gqa(
     utils::set_param(encoder, 14, v_dim);
     utils::set_param(encoder, 15, q_scale);
 
-    let thread_group_size = MTLSize {
-        width: 64,
-        height: 1,
-        depth: 1,
-    };
-    let thread_groups_count = MTLSize {
-        width: ((v_dim as u64) + 63) / 64,
-        height: (batch * num_v_heads) as u64,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    dispatch_gdn_columns(encoder, v_dim, batch * num_v_heads);
     Ok(())
 }
 
@@ -4797,5 +4827,41 @@ pub fn call_dflash_grouped_conv(
         depth: 1,
     };
     encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_vocab_topk(
+    device: &Device,
+    encoder: &ComputeCommandEncoderRef,
+    logits: (&Buffer, usize),
+    scratch: [&Buffer; 2],
+    scores: &Buffer,
+    ids: &Buffer,
+    rows: u32,
+    vocab: u32,
+    k: u32,
+) -> Result<(), MetalKernelError> {
+    let kernels = Kernels::default();
+    let tiles = kernels.load_pipeline(device, "vocab_topk_tiles".to_owned())?;
+    let merge = kernels.load_pipeline(device, "vocab_topk_merge".to_owned())?;
+    let grid = |groups: u32| MTLSize::new(groups as u64, rows as u64, 1);
+    let mut lists = vocab.div_ceil(256);
+    encoder.set_compute_pipeline_state(&tiles);
+    set_params!(encoder, (logits, scratch[0], vocab, k));
+    encoder.dispatch_thread_groups(grid(lists.div_ceil(4)), MTLSize::new(128, 1, 1));
+
+    let mut src = 0;
+    encoder.set_compute_pipeline_state(&merge);
+    loop {
+        let dst = 1 - src;
+        set_params!(encoder, (scratch[src], scratch[dst], scores, ids, lists, k));
+        lists = lists.div_ceil(32);
+        encoder.dispatch_thread_groups(grid(lists), MTLSize::new(32, 1, 1));
+        if lists == 1 {
+            break;
+        }
+        src = dst;
+    }
     Ok(())
 }
