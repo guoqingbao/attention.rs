@@ -1501,9 +1501,6 @@ pub fn moe_gemm_fp8(
 
         let output = Tensor::zeros((size_m, size_n), dtype, dev)?;
 
-        let command_buffer = metal_dev.command_buffer()?;
-        let command_buffer_ref = command_buffer.as_ref();
-
         {
             let (input_s, input_l) = input.storage_and_layout();
             let input_ms = match &*input_s {
@@ -1559,9 +1556,10 @@ pub fn moe_gemm_fp8(
                 .as_ref()
                 .map(|(buf, off)| (buf as &metal::Buffer, *off));
 
+            let encoder = metal_dev.command_encoder()?;
             crate::metal_kernels::call_fp8_moe_gemm(
                 metal_dev.device(),
-                command_buffer_ref,
+                encoder.as_ref(),
                 crate::metal_kernels::Kernels::default(),
                 dtype,
                 input_ms.buffer(),
@@ -3031,9 +3029,6 @@ pub fn moe_gemm(
     let output = Tensor::zeros((size_m, size_n), dtype, dev)?;
 
     let metal_dev = dev.as_metal_device()?;
-    let command_buffer = metal_dev.command_buffer()?;
-    let command_buffer = command_buffer.as_ref();
-
     {
         let (input_s, input_l) = input.storage_and_layout();
         let input_s = match &*input_s {
@@ -3083,9 +3078,10 @@ pub fn moe_gemm(
             .as_ref()
             .map(|(buf, off)| (buf as &metal::Buffer, *off));
 
+        let encoder = metal_dev.command_encoder()?;
         metal_kernels::call_moe_gemm(
             metal_dev.device(),
-            command_buffer,
+            encoder.as_ref(),
             metal_kernels::Kernels::default(),
             dtype,
             input_s.buffer(),
@@ -3413,9 +3409,6 @@ pub fn moe_gemm_gguf(
     let output = Tensor::zeros((size_m, size_n), DType::F32, dev)?;
 
     let metal_dev = dev.as_metal_device()?;
-    let command_buffer = metal_dev.command_buffer()?;
-    let command_buffer = command_buffer.as_ref();
-
     {
         let (input_s, input_l) = input_cast.storage_and_layout();
         let input_s = match &*input_s {
@@ -3461,9 +3454,10 @@ pub fn moe_gemm_gguf(
             .as_ref()
             .map(|(buf, off)| (buf as &metal::Buffer, *off));
 
+        let encoder = metal_dev.command_encoder()?;
         metal_kernels::call_moe_gguf_gemm(
             metal_dev.device(),
-            command_buffer,
+            encoder.as_ref(),
             metal_kernels::Kernels::default(),
             compute_dtype,
             input_s.buffer(),

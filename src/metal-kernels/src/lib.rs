@@ -338,29 +338,11 @@ pub fn call_reshape_and_cache(
     Ok(())
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Hash)]
 pub enum Value {
     Bool(bool),
+    Int(i32),
 }
-
-impl std::hash::Hash for Value {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Value::Bool(v) => v.hash(state),
-        }
-    }
-}
-
-impl Value {
-    fn data_type(&self) -> MTLDataType {
-        match self {
-            Value::Bool(_) => MTLDataType::Bool,
-        }
-    }
-}
-
-/// Not true, good enough for our purposes.
-impl Eq for Value {}
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct ConstantValues(Vec<(usize, Value)>);
@@ -373,12 +355,18 @@ impl ConstantValues {
     fn function_constant_values(&self) -> FunctionConstantValues {
         let f = FunctionConstantValues::new();
         for (index, value) in &self.0 {
-            let ty = value.data_type();
             match value {
+                Value::Int(v) => {
+                    f.set_constant_value_at_index(
+                        v as *const i32 as *const c_void,
+                        MTLDataType::Int,
+                        *index as u64,
+                    );
+                }
                 Value::Bool(v) => {
                     f.set_constant_value_at_index(
                         v as *const bool as *const c_void,
-                        ty,
+                        MTLDataType::Bool,
                         *index as u64,
                     );
                 }
@@ -1240,6 +1228,51 @@ pub fn call_fp8_matmul(
     block_size_y: i32,
     block_size_x: i32,
 ) -> Result<(), MetalKernelError> {
+    call_fp8_matmul_with_scale_type(
+        device,
+        ep,
+        kernels,
+        ty,
+        input,
+        input_offset,
+        weight,
+        weight_offset,
+        weight_scale,
+        weight_scale_offset,
+        output,
+        output_offset,
+        m,
+        n,
+        k,
+        scale_row_stride,
+        block_size_y,
+        block_size_x,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_fp8_matmul_with_scale_type(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    input: &Buffer,
+    input_offset: usize,
+    weight: &Buffer,
+    weight_offset: usize,
+    weight_scale: &Buffer,
+    weight_scale_offset: usize,
+    output: &Buffer,
+    output_offset: usize,
+    m: i32,
+    n: i32,
+    k: i32,
+    scale_row_stride: i32,
+    block_size_y: i32,
+    block_size_x: i32,
+    e8m0_scales: bool,
+) -> Result<(), MetalKernelError> {
     let is_gemv = m <= 8;
     let name = match ty {
         DType::F16 => {
@@ -1267,7 +1300,9 @@ pub fn call_fp8_matmul(
             })
         }
     };
-    let pipeline = kernels.load_pipeline(device, name.to_string())?;
+    let constants = ConstantValues::new(vec![(1, Value::Bool(e8m0_scales))]);
+    let pipeline =
+        kernels.load_pipeline_with_constants(device, name.to_string(), Some(constants))?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -1401,10 +1436,12 @@ pub fn call_moe_gemm(
         };
         encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     } else {
-        const BLOCK_M: u64 = 32;
+        let block_m = if size_m <= 8 * num_experts { 8 } else { 32 };
         const BLOCK_N: u64 = 32;
 
         let name = match ty {
+            DType::F16 if block_m == 8 => "moe_gemm_half_8_32_32",
+            DType::BF16 if block_m == 8 => "moe_gemm_bfloat16_8_32_32",
             DType::F16 => "moe_gemm_half_32_32_32",
             DType::BF16 => "moe_gemm_bfloat16_32_32_32",
             other => {
@@ -1447,8 +1484,9 @@ pub fn call_moe_gemm(
         };
         let thread_groups_count = MTLSize {
             width: (size_n as u64 + BLOCK_N - 1) / BLOCK_N,
-            height: (size_m as u64 + BLOCK_M - 1) / BLOCK_M,
-            depth: num_experts as u64,
+            // A new tile starts at each row-tile or expert boundary.
+            height: (size_m as u64).div_ceil(block_m) + num_experts as u64 - 1,
+            depth: 1,
         };
         encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     }
@@ -1481,129 +1519,67 @@ pub fn call_moe_gguf_gemm(
     size_m: i32,
     size_n: i32,
     size_k: i32,
-    is_prefill: bool,
+    _is_prefill: bool,
     gguf_type: i32,
     block_size_bytes: i32,
     qk: i32,
 ) -> Result<(), MetalKernelError> {
-    // Always take the per-row GEMV path. The tiled GEMM below dequantises one
-    // "reference expert" per 32-row tile and applies it to every row in the
-    // tile, which is only right when all 32 sorted rows share an expert; with
-    // 256 experts and a few hundred rows that is essentially never true, and
-    // prefill produced garbage. GEMV handles one (row, expert) pair per
-    // simdgroup and matches a CPU reference to ~1e-3. Slower for very long
-    // prompts, but correct.
-    let _ = is_prefill;
-    let use_gemv = true;
-    let has_topk_weights: i32 = if topk_weights.is_some() { 1 } else { 0 };
-    let dummy_offset: usize = 0;
-
-    if use_gemv {
-        let name = match ty {
-            DType::F16 => "moe_gguf_gemv_half",
-            DType::BF16 => "moe_gguf_gemv_bfloat16",
-            other => {
-                return Err(MetalKernelError::DTypeMismatch {
-                    expected: vec![DType::F16, DType::BF16],
-                    got: other,
-                })
-            }
-        };
-        let pipeline = kernels.load_pipeline(device, name.to_string())?;
-        let encoder = ep.encoder();
-        let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-        encoder.set_compute_pipeline_state(&pipeline);
-
-        encoder.set_buffer(0, Some(input), input_offset as NSUInteger);
-        encoder.set_buffer(1, Some(weights), weights_offset as NSUInteger);
-        encoder.set_buffer(
-            2,
-            Some(sorted_token_ids),
-            sorted_token_ids_offset as NSUInteger,
-        );
-        encoder.set_buffer(3, Some(expert_ids), expert_ids_offset as NSUInteger);
-        if let Some((tw_buf, tw_off)) = topk_weights {
-            encoder.set_buffer(4, Some(tw_buf), tw_off as NSUInteger);
-        } else {
-            encoder.set_buffer(4, Some(output), dummy_offset as NSUInteger);
+    // Sorted adjacent routes can still belong to different experts. Keep
+    // each dot product within one SIMD group and specialize per format.
+    let has_topk_weights = i32::from(topk_weights.is_some());
+    let dummy_offset = 0;
+    let name = match ty {
+        DType::F16 => "moe_gguf_gemv_half",
+        DType::BF16 => "moe_gguf_gemv_bfloat16",
+        other => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F16, DType::BF16],
+                got: other,
+            })
         }
-        encoder.set_buffer(5, Some(output), output_offset as NSUInteger);
-        utils::set_param(encoder, 6, num_experts);
-        utils::set_param(encoder, 7, topk);
-        utils::set_param(encoder, 8, size_m);
-        utils::set_param(encoder, 9, size_n);
-        utils::set_param(encoder, 10, size_k);
-        utils::set_param(encoder, 11, has_topk_weights);
-        utils::set_param(encoder, 12, gguf_type);
-        utils::set_param(encoder, 13, block_size_bytes);
-        utils::set_param(encoder, 14, qk);
+    };
+    let constants = ConstantValues::new(vec![(0, Value::Int(gguf_type))]);
+    let pipeline =
+        kernels.load_pipeline_with_constants(device, name.to_string(), Some(constants))?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
 
-        let thread_group_size = MTLSize {
-            width: 32,
-            height: 4,
-            depth: 1,
-        };
-        let thread_groups_count = MTLSize {
-            width: ((size_n as u64) + 3) / 4,
-            height: size_m as u64,
-            depth: 1,
-        };
-        encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    encoder.set_buffer(0, Some(input), input_offset as NSUInteger);
+    encoder.set_buffer(1, Some(weights), weights_offset as NSUInteger);
+    encoder.set_buffer(
+        2,
+        Some(sorted_token_ids),
+        sorted_token_ids_offset as NSUInteger,
+    );
+    encoder.set_buffer(3, Some(expert_ids), expert_ids_offset as NSUInteger);
+    if let Some((tw_buf, tw_off)) = topk_weights {
+        encoder.set_buffer(4, Some(tw_buf), tw_off as NSUInteger);
     } else {
-        const BLOCK_M: u64 = 32;
-        const BLOCK_N: u64 = 32;
-
-        let name = match ty {
-            DType::F16 => "moe_gguf_gemm_half",
-            DType::BF16 => "moe_gguf_gemm_bfloat16",
-            other => {
-                return Err(MetalKernelError::DTypeMismatch {
-                    expected: vec![DType::F16, DType::BF16],
-                    got: other,
-                })
-            }
-        };
-        let pipeline = kernels.load_pipeline(device, name.to_string())?;
-        let encoder = ep.encoder();
-        let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-        encoder.set_compute_pipeline_state(&pipeline);
-
-        encoder.set_buffer(0, Some(input), input_offset as NSUInteger);
-        encoder.set_buffer(1, Some(weights), weights_offset as NSUInteger);
-        encoder.set_buffer(
-            2,
-            Some(sorted_token_ids),
-            sorted_token_ids_offset as NSUInteger,
-        );
-        encoder.set_buffer(3, Some(expert_ids), expert_ids_offset as NSUInteger);
-        if let Some((tw_buf, tw_off)) = topk_weights {
-            encoder.set_buffer(4, Some(tw_buf), tw_off as NSUInteger);
-        } else {
-            encoder.set_buffer(4, Some(output), dummy_offset as NSUInteger);
-        }
-        encoder.set_buffer(5, Some(output), output_offset as NSUInteger);
-        utils::set_param(encoder, 6, num_experts);
-        utils::set_param(encoder, 7, topk);
-        utils::set_param(encoder, 8, size_m);
-        utils::set_param(encoder, 9, size_n);
-        utils::set_param(encoder, 10, size_k);
-        utils::set_param(encoder, 11, has_topk_weights);
-        utils::set_param(encoder, 12, gguf_type);
-        utils::set_param(encoder, 13, block_size_bytes);
-        utils::set_param(encoder, 14, qk);
-
-        let thread_group_size = MTLSize {
-            width: 32,
-            height: 1,
-            depth: 1,
-        };
-        let thread_groups_count = MTLSize {
-            width: (size_n as u64 + BLOCK_N - 1) / BLOCK_N,
-            height: (size_m as u64 + BLOCK_M - 1) / BLOCK_M,
-            depth: 1,
-        };
-        encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+        encoder.set_buffer(4, Some(output), dummy_offset as NSUInteger);
     }
+    encoder.set_buffer(5, Some(output), output_offset as NSUInteger);
+    utils::set_param(encoder, 6, num_experts);
+    utils::set_param(encoder, 7, topk);
+    utils::set_param(encoder, 8, size_m);
+    utils::set_param(encoder, 9, size_n);
+    utils::set_param(encoder, 10, size_k);
+    utils::set_param(encoder, 11, has_topk_weights);
+    utils::set_param(encoder, 13, block_size_bytes);
+    utils::set_param(encoder, 14, qk);
+
+    let thread_group_size = MTLSize {
+        width: 32,
+        height: 4,
+        depth: 1,
+    };
+    let columns = if (6..=9).contains(&gguf_type) { 16 } else { 4 };
+    let thread_groups_count = MTLSize {
+        width: (size_n as u64).div_ceil(columns),
+        height: size_m as u64,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     Ok(())
 }
 
@@ -1785,12 +1761,12 @@ pub fn call_fp8_moe_gemm(
         };
         encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     } else {
-        const BLOCK_M: u64 = 32;
+        const BLOCK_M: u64 = 1;
         const BLOCK_N: u64 = 32;
 
         let name = match ty {
-            DType::F16 => "fp8_moe_gemm_half_32_32",
-            DType::BF16 => "fp8_moe_gemm_bfloat16_32_32",
+            DType::F16 => "fp8_moe_gemm_half_1_32",
+            DType::BF16 => "fp8_moe_gemm_bfloat16_1_32",
             other => {
                 return Err(MetalKernelError::DTypeMismatch {
                     expected: vec![DType::F16, DType::BF16],
@@ -2383,7 +2359,7 @@ pub fn flash_attention_decode(
     scale: f32,
     softcapping: f32,
     block_size: i32,
-    _max_context_len: i32,
+    max_context_len: i32,
     num_seqs: i32,
     head_size: i32,
     max_num_blocks_per_seq: i32,
@@ -2400,8 +2376,15 @@ pub fn flash_attention_decode(
     };
 
     let fp8_suffix = if quantized_cache { "_fp8" } else { "" };
+    // The short kernel stores four online softmax updates per thread.
+    // Keep the unbounded kernel for direct callers above that limit.
+    let short = if (1..=4 * NUM_THREADS as i32).contains(&max_context_len) {
+        "short_"
+    } else {
+        ""
+    };
     let name = format!(
-        "flash_decode_{}{}_hd{}_bs{}",
+        "flash_decode_{short}{}{}_hd{}_bs{}",
         type_prefix, fp8_suffix, head_size, block_size
     );
 
@@ -2526,7 +2509,12 @@ pub fn flash_attention_decode_splitk(
 ) -> Result<(), MetalKernelError> {
     let vectorized = matches!(head_size, 128 | 256);
     let q_heads_per_kv = num_q_heads / num_kv_heads;
-    let vectorized_gqa = vectorized && q_heads_per_kv >= 4 && q_heads_per_kv % 4 == 0;
+    // The dense 128-wide SIMD loop can overlap four reads without the
+    // two threadgroup barriers per tile required by the shared GQA path.
+    let dense_tiles =
+        head_size == 128 && k_scale.is_none() && v_scale.is_none() && softcapping == 0.0;
+    let vectorized_gqa =
+        vectorized && !dense_tiles && q_heads_per_kv >= 4 && q_heads_per_kv % 4 == 0;
     let num_threads = if vectorized_gqa {
         128
     } else if vectorized {

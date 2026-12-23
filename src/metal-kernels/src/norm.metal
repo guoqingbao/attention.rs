@@ -43,12 +43,21 @@ kernel void add_rms_norm_kernel(
     }
     partial[tid] = sumsq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = threads / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
+    // Merge the same pairs as the descending 128, 64, ... 1 tree.
+    // One SIMD group finishes the reduction without eight group barriers.
+    if (tid < 32) {
+        float sums[8];
+        for (uint i = 0; i < 8; ++i) sums[i] = partial[32 * i + tid];
+        for (uint stride = 4; stride > 0; stride >>= 1) {
+            for (uint i = 0; i < stride; ++i) sums[i] += sums[i + stride];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = sums[0];
+        for (uint stride = 16; stride > 0; stride >>= 1) {
+            total += simd_shuffle_xor(total, stride);
+        }
+        if (tid == 0) partial[0] = total;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float scale = rsqrt(partial[0] / static_cast<float>(dim) + eps);
     for (uint i = tid; i < static_cast<uint>(dim); i += threads) {
         output[base + i] = T(norm_to_float(sum_output[base + i]) * scale * weight[i]);

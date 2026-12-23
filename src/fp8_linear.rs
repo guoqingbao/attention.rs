@@ -343,7 +343,10 @@ pub fn fp8_matmul_fallback(
         "fp8_matmul expects f32 or F8E8M0 scales, got {:?}",
         weight_scale.dtype()
     );
-    let scale_row_stride = (k_w + block_size[1] - 1) / block_size[1];
+    if block_size.len() != 2 || block_size.contains(&0) {
+        candle_core::bail!("fp8_matmul requires two nonzero block dimensions")
+    }
+    let scale_row_stride = k_w.div_ceil(block_size[1]);
 
     #[cfg(feature = "cuda")]
     let output = unsafe { Tensor::empty_((m, n), dtype, dev)? };
@@ -464,6 +467,9 @@ pub fn fp8_matmul_fallback(
         (Device::Cuda(_), _) => candle_core::bail!("fp8_matmul requires f16 or bf16 input"),
         #[cfg(feature = "metal")]
         (Device::Metal(dev), _) => {
+            if weight_scale.elem_count() < n.div_ceil(block_size[0]) * scale_row_stride {
+                candle_core::bail!("fp8_matmul: insufficient scale data for Metal weight blocks")
+            }
             let (input_storage, input_layout) = input.storage_and_layout();
             let input_slice = match &*input_storage {
                 candle_core::Storage::Metal(c) => c,
@@ -492,11 +498,11 @@ pub fn fp8_matmul_fallback(
             };
             let output_offset = output_layout.start_offset() * output.dtype().size_in_bytes();
 
-            let command_buffer = dev.command_buffer()?;
+            let encoder = dev.command_encoder()?;
 
-            metal_kernels::call_fp8_matmul(
+            metal_kernels::call_fp8_matmul_with_scale_type(
                 dev.device(),
-                &command_buffer,
+                encoder.as_ref(),
                 metal_kernels::Kernels::default(),
                 dtype,
                 input_slice.buffer(),
@@ -513,6 +519,7 @@ pub fn fp8_matmul_fallback(
                 scale_row_stride as i32,
                 block_size[0] as i32,
                 block_size[1] as i32,
+                scale_is_e8m0,
             )
             .map_err(candle_core::Error::wrap)?;
         }

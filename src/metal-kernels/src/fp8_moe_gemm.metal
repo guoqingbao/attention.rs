@@ -6,7 +6,8 @@ using namespace metal;
 // FP8 MoE GEMM kernel for Metal.
 //
 // Computes: output[m, n] = input[token_id, :] @ weight[expert_id, n, :]^T * scale
-// where token_id = sorted_token_ids[m] / topk, expert_id = expert_ids[m]
+// Each sorted route scatters back to its original token * topk + slot.
+// Gate/up reads token_id / topk. Weighted down reads the full route index.
 //
 // Weight format: U8 (FP8 E4M3), [num_experts, N, K]
 // Scale format:  F32 block scales, [num_experts, ceil(N/block_size_n), ceil(K/block_size_k)]
@@ -56,11 +57,11 @@ template <typename T>
     int token_id = sorted_token_ids[m_out];
     int expert_id = expert_ids[m_out];
 
-    int input_token = token_id / topk;
+    int input_token = has_topk_weights ? token_id : token_id / topk;
 
     if (expert_id < 0 || expert_id >= num_experts) {
         if (lane_id == 0) {
-            output[m_out * size_n + n_out] = T(0);
+            output[long(token_id) * size_n + n_out] = T(0);
         }
         return;
     }
@@ -71,7 +72,7 @@ template <typename T>
     float sum_f = 0.0f;
 
     for (int k = lane_id * 16; k < size_k; k += WARP_SIZE * 16) {
-        if (k + 15 < size_k) {
+        if (k + 15 < size_k && size_k % 16 == 0 && block_size_k % 16 == 0) {
             float s = get_moe_scale(weight_scales, expert_id, n_out, k,
                                     num_experts, size_n, size_k,
                                     block_size_n, block_size_k);
@@ -102,12 +103,11 @@ template <typename T>
                 sum_f += dot(float4(wh_3), float4(xh_3));
             }
         } else {
-            float s = get_moe_scale(weight_scales, expert_id, n_out, k,
-                                    num_experts, size_n, size_k,
-                                    block_size_n, block_size_k);
             for (int i = 0; i < 16 && k + i < size_k; ++i) {
                 uint8_t w = w_ptr[k + i];
-                float wf = softmax_fp8_to_float(w) * s;
+                float wf = softmax_fp8_to_float(w) * get_moe_scale(
+                        weight_scales, expert_id, n_out, k + i, num_experts,
+                        size_n, size_k, block_size_n, block_size_k);
                 float xf;
                 if constexpr (is_same_v<T, bfloat16_t>) xf = float(x_ptr[k + i]);
                 else xf = float((half)x_ptr[k + i]);
@@ -120,19 +120,19 @@ template <typename T>
 
     if (lane_id == 0) {
         if (has_topk_weights != 0) {
-            float tw = topk_weights[m_out];
+            float tw = topk_weights[token_id];
             sum_f *= tw;
         }
         if constexpr (is_same_v<T, bfloat16_t>) {
-            output[m_out * size_n + n_out] = static_cast<bfloat16_t>(sum_f);
+            output[long(token_id) * size_n + n_out] = static_cast<bfloat16_t>(sum_f);
         } else {
-            output[m_out * size_n + n_out] = static_cast<T>(sum_f);
+            output[long(token_id) * size_n + n_out] = static_cast<T>(sum_f);
         }
     }
 }
 
 // GEMM kernel: tiled, one simdgroup per (m_block, n) pair.
-// Grid: ((N+31)/32, (size_m+31)/32, 1), threads_per_group: 32
+// Grid: ((N+31)/32, size_m, 1). Independent routes run concurrently.
 template <typename T, int BLOCK_M, int BLOCK_N>
 [[kernel]] void fp8_moe_gemm_kernel(
     device const T       *input           [[ buffer(0) ]],
@@ -164,10 +164,10 @@ template <typename T, int BLOCK_M, int BLOCK_N>
 
         int token_id = sorted_token_ids[m_out];
         int expert_id = expert_ids[m_out];
-        int input_token = token_id / topk;
+        int input_token = has_topk_weights ? token_id : token_id / topk;
 
         if (expert_id < 0 || expert_id >= num_experts) {
-            output[m_out * size_n + n_out] = T(0);
+            output[long(token_id) * size_n + n_out] = T(0);
             continue;
         }
 
@@ -181,7 +181,7 @@ template <typename T, int BLOCK_M, int BLOCK_N>
                                     num_experts, size_n, size_k,
                                     block_size_n, block_size_k);
 
-            if (k + 15 < size_k) {
+            if (k + 15 < size_k && size_k % 16 == 0 && block_size_k % 16 == 0) {
                 uint4 w_u4 = *(device const uint4*)(w_ptr + k);
                 half4 wh_0 = scaled_vec_conversion<half4, uint32_t>(w_u4.x, s);
                 half4 wh_1 = scaled_vec_conversion<half4, uint32_t>(w_u4.y, s);
@@ -210,7 +210,9 @@ template <typename T, int BLOCK_M, int BLOCK_N>
             } else {
                 for (int i = 0; i < 16 && k + i < size_k; ++i) {
                     uint8_t w = w_ptr[k + i];
-                    float wf = softmax_fp8_to_float(w) * s;
+                    float wf = softmax_fp8_to_float(w) * get_moe_scale(
+                        weight_scales, expert_id, n_out, k + i, num_experts,
+                        size_n, size_k, block_size_n, block_size_k);
                     float xf;
                     if constexpr (is_same_v<T, bfloat16_t>) xf = float(x_ptr[k + i]);
                     else xf = float((half)x_ptr[k + i]);
@@ -220,13 +222,13 @@ template <typename T, int BLOCK_M, int BLOCK_N>
         }
 
         if (has_topk_weights != 0) {
-            float tw = topk_weights[m_out];
+            float tw = topk_weights[token_id];
             sum_f *= tw;
         }
         if constexpr (is_same_v<T, bfloat16_t>) {
-            output[m_out * size_n + n_out] = static_cast<bfloat16_t>(sum_f);
+            output[long(token_id) * size_n + n_out] = static_cast<bfloat16_t>(sum_f);
         } else {
-            output[m_out * size_n + n_out] = static_cast<T>(sum_f);
+            output[long(token_id) * size_n + n_out] = static_cast<T>(sum_f);
         }
     }
 }
@@ -251,8 +253,8 @@ void fp8_moe_gemv_kernel<bfloat16_t>(
     uint3, uint);
 #endif
 
-template [[host_name("fp8_moe_gemm_half_32_32")]] [[kernel]]
-void fp8_moe_gemm_kernel<half, 32, 32>(
+template [[host_name("fp8_moe_gemm_half_1_32")]] [[kernel]]
+void fp8_moe_gemm_kernel<half, 1, 32>(
     device const half*, device const uint8_t*, device const float*,
     device const int*, device const int*, device const float*, device half*,
     constant int&, constant int&, constant int&, constant int&, constant int&,
@@ -260,8 +262,8 @@ void fp8_moe_gemm_kernel<half, 32, 32>(
     uint3, uint);
 
 #if defined(__HAVE_BFLOAT__)
-template [[host_name("fp8_moe_gemm_bfloat16_32_32")]] [[kernel]]
-void fp8_moe_gemm_kernel<bfloat16_t, 32, 32>(
+template [[host_name("fp8_moe_gemm_bfloat16_1_32")]] [[kernel]]
+void fp8_moe_gemm_kernel<bfloat16_t, 1, 32>(
     device const bfloat16_t*, device const uint8_t*, device const float*,
     device const int*, device const int*, device const float*, device bfloat16_t*,
     constant int&, constant int&, constant int&, constant int&, constant int&,

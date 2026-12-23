@@ -1190,3 +1190,6 @@ pub fn flash_tq3_prefill_metal(
 
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests;

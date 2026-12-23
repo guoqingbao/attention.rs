@@ -991,18 +991,16 @@ inline half2 scaled_vec_conversion<half2, uint16_t>(
   return ret;
 }
 
-// fp8x4 -> half2x2
+// E4M3FN and binary16 use the same implicit leading bit. Shift the
+// magnitude into a half with one fewer exponent bit and compensate for
+// the bias difference (15 - 7) in float. This also maps subnormals exactly.
 template <>
-inline half4 scaled_vec_conversion<half4, uint32_t>(
-    uint32_t a, float scale) {
-  half4 ret;
-  half2 ar = scaled_vec_conversion<half2, uint16_t>((uint16_t)(a & 0xFFFFu), scale);
-  half2 br = scaled_vec_conversion<half2, uint16_t>((uint16_t)((a >> 16u) & 0xFFFFu), scale);
-  ret.x = ar.x;
-  ret.y = ar.y;
-  ret.z = br.x;
-  ret.w = br.y;
-  return ret;
+inline half4 scaled_vec_conversion<half4, uint32_t>(uint32_t a, float scale) {
+    const ushort4 bytes = ushort4(as_type<uchar4>(a));
+    const ushort4 mag = bytes & 0x7fu;
+    const ushort4 bits = (mag << 7) | ((bytes & 0x80u) << 8);
+    const float4 decoded = float4(as_type<half4>(bits)) * 256.0f;
+    return select(half4(decoded * scale), half4(NAN), mag == 0x7fu);
 }
 
 // fp8x8 -> half2x4

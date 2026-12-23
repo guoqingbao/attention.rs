@@ -15,13 +15,21 @@ inline half fp8_to_half(uint8_t val, float scale) {
     return static_cast<half>(softmax_fp8_to_float(val) * scale);
 }
 
-// Helper to get scale with stride handling
-inline float get_scale(const device float* scale,
+// UE8M0 stores a single exponent byte per block. Decode on the GPU so
+// compressed scales never need a host round trip or an expanded buffer.
+constant bool fp8_e8m0_scales [[function_constant(1)]];
+inline float get_scale(const device uchar* scale,
                        int n, int k, int scale_stride,
                        int block_size_y, int block_size_x) {
   int sr = n / block_size_y;
   int sc = k / block_size_x;
-  return scale[sr * scale_stride + sc];
+  const int index = sr * scale_stride + sc;
+  if (fp8_e8m0_scales) {
+      const uint exponent = scale[index];
+      // Match Candle's finite saturation convention for 0xff.
+      return as_type<float>((exponent == 255 ? 253u : exponent) << 23);
+  }
+  return reinterpret_cast<device const float*>(scale)[index];
 }
 
 // -----------------------------------------------------------------------------
@@ -31,7 +39,7 @@ template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 [[kernel]] void fp8_matmul_kernel(
     device const T  *input        [[ buffer(0) ]],
     device const uint8_t *weight       [[ buffer(1) ]],
-    device const float *weight_scale [[ buffer(2) ]],
+    device const uchar *weight_scale [[ buffer(2) ]],
     device       T  *output       [[ buffer(3) ]],
     constant     int   &M            [[ buffer(4) ]],
     constant     int   &N            [[ buffer(5) ]],
@@ -45,7 +53,7 @@ template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
     // -------------------------------------------------------------------------
     // 1. Threadgroup Memory (Shared Memory)
     // -------------------------------------------------------------------------
-    threadgroup half s_a[BLOCK_M][BLOCK_K];
+    threadgroup T s_a[BLOCK_M][BLOCK_K];
     threadgroup half s_b[BLOCK_K][BLOCK_N];
 
     // Accumulators
@@ -72,68 +80,41 @@ template <typename T, int BLOCK_M, int BLOCK_N, int BLOCK_K>
     // -------------------------------------------------------------------------
     for (int k = 0; k < K; k += BLOCK_K) {
         
-        // --- Load A (T) -> Dequant/Cast -> Threadgroup (half) ---
+        // Preserve the activation range, including BF16 values outside FP16.
         for (int i = 0; i < BLOCK_M; ++i) {
-            int r = i; 
-            int c = tid; 
-            
-            int gr = global_row_base + r;
-            int gc = k + c;
-            
-            half val = 0.0h;
-            if (gr < M && gc < K) {
-                // Load T and convert to half
-                if constexpr (is_same_v<T, bfloat16_t>) {
-                     val = static_cast<half>(static_cast<float>(input[gr * K + gc]));
-                } else {
-                     val = static_cast<half>(input[gr * K + gc]);
-                }
-            }
-            s_a[r][c] = val;
+            const int gr = global_row_base + i;
+            const int gc = k + tid;
+            s_a[i][tid] = (gr < M && gc < K) ? input[long(gr) * K + gc] : T(0);
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        
-        // --- Load B (TRANSPOSED in Shared Mem) ---
-        // Optimization: Hoist scale loading.
-        float tile_scale = 1.0f;
-        if (global_col_base < N && k < K) {
-             tile_scale = get_scale(weight_scale, global_col_base, k, row_stride, block_size_y, block_size_x);
-        }
-        
-        // Vectorized Load Strategy (Row-wise from Global, Col-wise to Shared)
-        int n_local = tid; // Row of the tile we are loading (0..31)
-        int gn = global_col_base + n_local;
-        
-        if (gn < N) {
-             // We load 32 bytes from `weight[gn][k..k+31]`.
-             const device uint* w_row = (const device uint*)(weight + gn * K + k);
-             
-             #pragma unroll
-             for (int j = 0; j < 8; ++j) {
-                  uint val_u = w_row[j];
-                  half4 h4 = scaled_vec_conversion<half4, uint32_t>(val_u, tile_scale);
-                  
-                  int k_idx_base = j * 4;
-                  s_b[k_idx_base + 0][n_local] = h4.x;
-                  s_b[k_idx_base + 1][n_local] = h4.y;
-                  s_b[k_idx_base + 2][n_local] = h4.z;
-                  s_b[k_idx_base + 3][n_local] = h4.w;
-             }
+        // A tile may span scale blocks or the end of a weight row.
+        const int gn = global_col_base + tid;
+        if (gn < N && k + BLOCK_K <= K && K % 4 == 0 && block_size_x % BLOCK_K == 0) {
+            const float scale = get_scale(weight_scale, gn, k, row_stride, block_size_y, block_size_x);
+            device const uint* row = (device const uint*)(weight + long(gn) * K + k);
+            #pragma unroll
+            for (int j = 0; j < BLOCK_K / 4; ++j) {
+                const half4 values = scaled_vec_conversion<half4, uint>(row[j], scale);
+                for (int i = 0; i < 4; ++i) s_b[4 * j + i][tid] = values[i];
+            }
         } else {
-             #pragma unroll
-             for (int j = 0; j < 32; ++j) {
-                  s_b[j][n_local] = 0.0h;
-             }
+            for (int j = 0; j < BLOCK_K; ++j) {
+                const int kk = k + j;
+                half val = 0;
+                if (gn < N && kk < K) {
+                    const float scale = get_scale(weight_scale, gn, kk, row_stride, block_size_y, block_size_x);
+                    val = fp8_to_half(weight[long(gn) * K + kk], scale);
+                }
+                s_b[j][tid] = val;
+            }
         }
-        
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         // --- Compute (SIMD Matrix MMA) ---
         for (int k_step = 0; k_step < BLOCK_K; k_step += 8) {
             #pragma unroll
             for (int row_tile = 0; row_tile < BLOCK_M/8; ++row_tile) {
-                simdgroup_matrix<half, 8, 8> fragA;
+                simdgroup_matrix<T, 8, 8> fragA;
                 simdgroup_load(fragA, &s_a[row_tile * 8][k_step], BLOCK_K,
                                ulong2(0,0), false);
                 #pragma unroll
@@ -190,7 +171,7 @@ template <typename T>
 [[kernel]] void fp8_gemv_kernel(
     device const T  *input        [[ buffer(0) ]],
     device const uint8_t *weight       [[ buffer(1) ]],
-    device const float *weight_scale [[ buffer(2) ]],
+    device const uchar *weight_scale [[ buffer(2) ]],
     device       T  *output       [[ buffer(3) ]],
     constant     int   &M            [[ buffer(4) ]],
     constant     int   &N            [[ buffer(5) ]],
@@ -205,7 +186,7 @@ template <typename T>
 ) {
     constexpr int OUTPUTS_PER_TG = 8;
     constexpr int K_TILE = 1024;
-    threadgroup half x_tile[K_TILE];
+    threadgroup T x_tile[K_TILE];
     int n_out = int(gid.x) * OUTPUTS_PER_TG + int(simd_gid);
     int m_out = gid.y;
     if (m_out >= M) return;
@@ -217,14 +198,14 @@ template <typename T>
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int kk = kb + i + j;
-                x_tile[i + j] = kk < K ? half(float(x_ptr[kk])) : half(0.0h);
+                x_tile[i + j] = kk < K ? x_ptr[kk] : T(0);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (n_out < N) {
-            device const uint8_t* w_ptr = weight + n_out * K;
+            device const uint8_t* w_ptr = weight + long(n_out) * K;
             int k = kb + int(simd_lane_id) * 32;
-            if (k + 31 < K) {
+            if (k + 31 < K && K % 16 == 0 && block_size_x % 16 == 0) {
 #pragma unroll
                 for (int chunk = 0; chunk < 2; ++chunk) {
                     int kc = k + chunk * 16;
@@ -236,10 +217,10 @@ template <typename T>
                     half4 w2 = scaled_vec_conversion<half4, uint32_t>(p.z, s);
                     half4 w3 = scaled_vec_conversion<half4, uint32_t>(p.w, s);
                     int xi = int(simd_lane_id) * 32 + chunk * 16;
-                    sum_f += dot(float4(w0), float4(*(threadgroup half4*)(x_tile + xi)));
-                    sum_f += dot(float4(w1), float4(*(threadgroup half4*)(x_tile + xi + 4)));
-                    sum_f += dot(float4(w2), float4(*(threadgroup half4*)(x_tile + xi + 8)));
-                    sum_f += dot(float4(w3), float4(*(threadgroup half4*)(x_tile + xi + 12)));
+                    sum_f += dot(float4(w0), float4(*(threadgroup vec<T, 4>*)(x_tile + xi)));
+                    sum_f += dot(float4(w1), float4(*(threadgroup vec<T, 4>*)(x_tile + xi + 4)));
+                    sum_f += dot(float4(w2), float4(*(threadgroup vec<T, 4>*)(x_tile + xi + 8)));
+                    sum_f += dot(float4(w3), float4(*(threadgroup vec<T, 4>*)(x_tile + xi + 12)));
                 }
             } else {
                 for (int kk = k; kk < min(k + 32, K); ++kk) {
@@ -266,7 +247,7 @@ template <typename T>
 template [[host_name("fp8_matmul_half_32_32_32")]] [[kernel]] void fp8_matmul_kernel<half, 32, 32, 32>(
     device const half* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device half* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],
@@ -282,7 +263,7 @@ template [[host_name("fp8_matmul_half_32_32_32")]] [[kernel]] void fp8_matmul_ke
 template [[host_name("fp8_matmul_bfloat16_32_32_32")]] [[kernel]] void fp8_matmul_kernel<bfloat16_t, 32, 32, 32>(
     device const bfloat16_t* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device bfloat16_t* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],
@@ -299,7 +280,7 @@ template [[host_name("fp8_matmul_bfloat16_32_32_32")]] [[kernel]] void fp8_matmu
 template [[host_name("fp8_matmul_half_16_32_32")]] [[kernel]] void fp8_matmul_kernel<half, 16, 32, 32>(
     device const half* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device half* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],
@@ -315,7 +296,7 @@ template [[host_name("fp8_matmul_half_16_32_32")]] [[kernel]] void fp8_matmul_ke
 template [[host_name("fp8_matmul_bfloat16_16_32_32")]] [[kernel]] void fp8_matmul_kernel<bfloat16_t, 16, 32, 32>(
     device const bfloat16_t* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device bfloat16_t* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],
@@ -332,7 +313,7 @@ template [[host_name("fp8_matmul_bfloat16_16_32_32")]] [[kernel]] void fp8_matmu
 template [[host_name("fp8_gemv_half")]] [[kernel]] void fp8_gemv_kernel<half>(
     device const half* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device half* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],
@@ -349,7 +330,7 @@ template [[host_name("fp8_gemv_half")]] [[kernel]] void fp8_gemv_kernel<half>(
 template [[host_name("fp8_gemv_bfloat16")]] [[kernel]] void fp8_gemv_kernel<bfloat16_t>(
     device const bfloat16_t* input [[buffer(0)]],
     device const uint8_t* weight [[buffer(1)]],
-    device const float* weight_scale [[buffer(2)]],
+    device const uchar* weight_scale [[buffer(2)]],
     device bfloat16_t* output [[buffer(3)]],
     constant int& M [[buffer(4)]],
     constant int& N [[buffer(5)]],

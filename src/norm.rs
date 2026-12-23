@@ -223,11 +223,10 @@ fn add_rms_norm_metal(
     let (weight_storage, weight_offset) = metal_slice(weight)?;
     let (output_storage, output_offset) = metal_slice(&output)?;
     let (sum_storage, sum_offset) = metal_slice(&sum)?;
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("attention-add-rms-norm");
+    let encoder = device.command_encoder()?;
     crate::metal_kernels::call_attention_add_rms_norm(
         device.device(),
-        &*command_buffer,
+        encoder.as_ref(),
         crate::metal_kernels::Kernels::default(),
         x.dtype(),
         x_storage.buffer(),
