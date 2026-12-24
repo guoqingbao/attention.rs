@@ -454,12 +454,11 @@ pub fn flash_tq_store_k8v4_metal(
         _ => candle::bail!("Metal"),
     };
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq-store-k8v4");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq_store_k8v4(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         v_s.buffer(),
@@ -549,12 +548,11 @@ pub fn flash_tq_decode_k8v4_metal(
     let max_blocks_per_seq = block_tables.dim(1)? as i32;
     let sw = sliding_window.unwrap_or(0) as i32;
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq-decode-k8v4");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq_decode_k8v4(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         o_s.buffer(),
@@ -635,12 +633,11 @@ pub fn flash_tq4_store_metal(
         _ => candle::bail!("Metal"),
     };
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq4-store");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq4_store(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         k_s.buffer(),
@@ -728,12 +725,11 @@ pub fn flash_tq4_decode_metal(
     let max_blocks_per_seq = block_tables.dim(1)? as i32;
     let sw = sliding_window.unwrap_or(0) as i32;
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq4-decode");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq4_decode(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         o_s.buffer(),
@@ -847,12 +843,11 @@ pub fn flash_tq4_prefill_metal(
             _ => candle::bail!("Metal"),
         };
 
-        let command_buffer = device.command_buffer()?;
-        command_buffer.set_label("tq4-prefill");
+        let command_encoder = device.command_encoder()?;
 
         metal_kernels::flash_tq4_prefill(
             device.device(),
-            &command_buffer,
+            command_encoder.as_ref(),
             metal_kernels::Kernels::default(),
             ty,
             o_s.buffer(),
@@ -940,12 +935,11 @@ pub fn flash_tq3_store_metal(
         _ => candle::bail!("Metal"),
     };
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq3-store");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq3_store(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         k_s.buffer(),
@@ -1033,12 +1027,11 @@ pub fn flash_tq3_decode_metal(
     let max_blocks_per_seq = block_tables.dim(1)? as i32;
     let sw = sliding_window.unwrap_or(0) as i32;
 
-    let command_buffer = device.command_buffer()?;
-    command_buffer.set_label("tq3-decode");
+    let command_encoder = device.command_encoder()?;
 
     metal_kernels::flash_tq3_decode(
         device.device(),
-        &command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         ty,
         o_s.buffer(),
@@ -1152,12 +1145,11 @@ pub fn flash_tq3_prefill_metal(
             _ => candle::bail!("Metal"),
         };
 
-        let command_buffer = device.command_buffer()?;
-        command_buffer.set_label("tq3-prefill");
+        let command_encoder = device.command_encoder()?;
 
         metal_kernels::flash_tq3_prefill(
             device.device(),
-            &command_buffer,
+            command_encoder.as_ref(),
             metal_kernels::Kernels::default(),
             ty,
             o_s.buffer(),

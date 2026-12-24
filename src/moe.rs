@@ -918,8 +918,6 @@ pub fn moe_gemm_wna16(
         };
 
         let output = Tensor::zeros((size_m, size_n), dtype, dev)?;
-        let command_buffer = metal_dev.command_buffer()?;
-        let command_buffer_ref = command_buffer.as_ref();
 
         {
             let (input_s, input_l) = input.storage_and_layout();
@@ -974,7 +972,7 @@ pub fn moe_gemm_wna16(
 
             crate::metal_kernels::call_wna16_moe_gemm(
                 metal_dev.device(),
-                command_buffer_ref,
+                metal_dev.command_encoder()?.as_ref(),
                 crate::metal_kernels::Kernels::default(),
                 dtype,
                 input_ms.buffer(),
@@ -2066,9 +2064,6 @@ pub fn moe_gemm_nvfp4(
 
             let output = Tensor::zeros((num_tokens, topk, n), dtype, dev)?;
 
-            let command_buffer = metal_dev.command_buffer()?;
-            let command_buffer_ref = command_buffer.as_ref();
-
             {
                 let (input_s, input_l) = input.storage_and_layout();
                 let input_ms = match &*input_s {
@@ -2144,7 +2139,7 @@ pub fn moe_gemm_nvfp4(
 
                 metal_kernels::call_nvfp4_moe_gemm(
                     metal_dev.device(),
-                    command_buffer_ref,
+                    metal_dev.command_encoder()?.as_ref(),
                     metal_kernels::Kernels::default(),
                     dtype,
                     x,
@@ -2849,8 +2844,6 @@ pub fn moe_gemm_mxfp4(
             use candle_core::Storage;
 
             let reuse_topk = !input_has_topk_dim && topk <= 8;
-            let command_buffer = metal_dev.command_buffer()?;
-            let command_buffer_ref = command_buffer.as_ref();
             let output = Tensor::zeros((num_tokens, topk, n), dtype, dev)?;
 
             {
@@ -2935,7 +2928,7 @@ pub fn moe_gemm_mxfp4(
 
                     metal_kernels::call_mxfp4_moe_gemm(
                         metal_dev.device(),
-                        command_buffer_ref,
+                        metal_dev.command_encoder()?.as_ref(),
                         metal_kernels::Kernels::default(),
                         dtype,
                         x,
@@ -2960,7 +2953,7 @@ pub fn moe_gemm_mxfp4(
 
                     metal_kernels::call_mxfp4_moe_gemm(
                         metal_dev.device(),
-                        command_buffer_ref,
+                        metal_dev.command_encoder()?.as_ref(),
                         metal_kernels::Kernels::default(),
                         dtype,
                         x,

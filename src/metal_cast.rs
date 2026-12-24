@@ -82,7 +82,14 @@ fn launch(
     use candle_core::Device;
     use metal::MTLSize;
 
-    if dim % 4 != 0 {
+    if dim == 0
+        || seq == 0
+        || heads == 0
+        || dim % 4 != 0
+        || !x.is_contiguous()
+        || x.layout().start_offset() % 4 != 0
+        || seq.checked_mul(heads)?.checked_mul(dim)? != x.elem_count()
+    {
         return None;
     }
     let device = match x.device() {
@@ -94,9 +101,6 @@ fn launch(
         candle_core::Storage::Metal(s) => s,
         _ => return None,
     };
-    if !x_layout.is_contiguous() {
-        return None;
-    }
 
     let out_shape = if shd_to_hsd {
         candle_core::Shape::from_dims(&[heads, seq, dim])
@@ -115,11 +119,11 @@ fn launch(
         .load_pipeline(device.device(), kernel_name.to_string())
         .ok()?;
 
-    let command_buffer = match device.command_buffer() {
+    let command_encoder = match device.command_encoder() {
         Ok(cb) => cb,
         Err(e) => return Some(Err(e)),
     };
-    let encoder = command_buffer.new_compute_command_encoder();
+    let encoder = command_encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
     {
         let (out_storage, _) = out.storage_and_layout();
@@ -142,13 +146,22 @@ fn launch(
             height: 1,
             depth: 1,
         };
-        let groups = MTLSize {
-            width: total.div_ceil(256),
-            height: 1,
-            depth: 1,
-        };
-        encoder.dispatch_thread_groups(groups, threads);
+        // The vector kernel has no bounds check. Rounding up the grid can
+        // overwrite another live allocation on a short final group.
+        encoder.dispatch_threads(MTLSize::new(total, 1, 1), threads);
     }
-    encoder.end_encoding();
     Some(Ok(out))
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+fn short_cast_transpose_round_trips() -> candle_core::Result<()> {
+    use candle_core::{DType, Device};
+    let dev = Device::new_metal(0)?;
+    let x = Tensor::arange(0f32, 768., &dev)?.reshape((3, 2, 128))?;
+    let y = seq_heads_to_heads_seq(&x, 3, 2, 128, DType::F16).unwrap()?;
+    let z = heads_seq_to_seq_heads(&y, 3, 2, 128, DType::F32).unwrap()?;
+    assert_eq!(x.to_vec3::<f32>()?, z.to_vec3::<f32>()?);
+    assert!(seq_heads_to_heads_seq(&x, 4, 2, 128, DType::F16).is_none());
+    Ok(())
 }

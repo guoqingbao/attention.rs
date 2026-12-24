@@ -459,6 +459,79 @@ impl PagedAttention {
         Ok(())
     }
 
+    #[cfg(feature = "metal-flash")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_indexed_metal(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        kc: &Tensor,
+        vc: &Tensor,
+        slots: &Tensor,
+        meta: &InputMetadata,
+        selection: Option<(&Tensor, &Tensor, usize)>,
+        cap: Option<f64>,
+    ) -> Result<Tensor> {
+        let (rows, kv, d) = k.dims3()?;
+        if q.dim(0)? != rows
+            || q.dim(2)? != d
+            || k.dims() != v.dims()
+            || slots.dims() != [rows]
+            || self.alibi_slopes.is_some()
+            || self.k_scale.is_some()
+            || get_turboquant_mode().is_some()
+        {
+            candle_core::bail!(
+                "Metal indexed attention requires matching QKV, native or Q8_0 pages and no ALiBi"
+            );
+        }
+        let table = meta
+            .block_tables
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("missing page table".into()))?;
+        let lens = meta
+            .context_lens
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("missing context lengths".into()))?;
+        let cu = if meta.is_prefill {
+            Some(
+                meta.cu_seqlens_q
+                    .as_ref()
+                    .ok_or_else(|| candle_core::Error::Msg("missing packed offsets".into()))?,
+            )
+        } else {
+            None
+        };
+        if qwen4::metal::cache_kind(kc, vc, kv, d)? == 3 {
+            qwen4::metal::store_q8_0(&k.contiguous()?, &v.contiguous()?, kc, vc, slots)?;
+        } else {
+            let dtype = metal_flash_standard_kernel_dtype(k.dtype(), kc, vc, false)?;
+            crate::metal_flash::flash_reshape_and_cache_metal(
+                &metal_flash_cast_contiguous(k, dtype)?,
+                &metal_flash_cast_contiguous(v, dtype)?,
+                kc,
+                vc,
+                None,
+                None,
+                slots,
+            )?;
+        }
+        qwen4::metal::indexed(
+            q,
+            kc,
+            vc,
+            table,
+            lens,
+            cu,
+            selection,
+            kv,
+            self.scale,
+            self.sliding_window.unwrap_or(0),
+            cap.unwrap_or(0.) as f32,
+        )
+    }
+
     /// Store current K/V rows in the regular paged cache, then run Qwen4's
     /// block-indexed sparse attention over that cache.
     #[allow(clippy::too_many_arguments)]
@@ -477,7 +550,30 @@ impl PagedAttention {
         head_dim: usize,
         _softcapping: Option<f64>,
     ) -> Result<Tensor> {
-        #[cfg(not(feature = "flash"))]
+        #[cfg(feature = "metal-flash")]
+        {
+            let (q, k, v, _, kv, d) = Self::packed_qkv(query, key, value)?;
+            if kv != num_kv_heads || d != head_dim {
+                candle_core::bail!("Qwen4 QSA projection shape mismatch");
+            }
+            let slots = input_metadata
+                .slot_mapping
+                .flatten_all()?
+                .to_dtype(DType::I64)?
+                .contiguous()?;
+            return self.forward_indexed_metal(
+                &q,
+                &k,
+                &v,
+                key_cache,
+                value_cache,
+                &slots,
+                input_metadata,
+                Some((selected_groups, positions, compress_ratio)),
+                _softcapping,
+            );
+        }
+        #[cfg(not(any(feature = "flash", feature = "metal-flash")))]
         {
             let _ = (
                 query,
@@ -1466,6 +1562,19 @@ impl PagedAttention {
 
             if let (Some(key_cache), Some(value_cache)) = (key_cache.as_ref(), value_cache.as_ref())
             {
+                if key_cache.dtype() == DType::U8 && key_cache.dim(3)? > head_size_p {
+                    return self.forward_indexed_metal(
+                        &query_p,
+                        &key_p,
+                        &value_p,
+                        key_cache,
+                        value_cache,
+                        &slot_mapping,
+                        input_metadata,
+                        None,
+                        softcapping,
+                    );
+                }
                 // Standard cache write: needed for BF16/FP8 and Turbo8 (K in FP8 cache)
                 // Turbo4/3 use TQ buffers exclusively (standard cache is 1-block dummy)
                 let tq_uses_std = matches!(tq_mode_metal, None | Some(TurboquantMode::Turbo8));
@@ -1618,6 +1727,40 @@ impl PagedAttention {
             }
 
             if input_metadata.is_prefill {
+                // Use the same matrix algorithm as fresh prefill, reading the
+                // prefix and the new chunk directly from physical KV pages.
+                // Opt in because its rounding differs from vector attention.
+                static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TILED.get_or_init(|| {
+                    std::env::var("XINFER_METAL_TILED_PREFILL").as_deref() == Ok("1")
+                }) && input_metadata.max_seqlen_q >= 32
+                    && input_metadata.max_seqlen_q == query_p.dim(0)?
+                    && input_metadata.max_seqlen_k > input_metadata.max_seqlen_q
+                    && input_metadata.cu_seqlens_q.as_ref().map(|t| t.elem_count()) == Some(2)
+                    && self.sliding_window.is_none()
+                    && softcapping.is_none()
+                    && tq_mode_metal.is_none()
+                    && !fp8_cache_metal
+                    && matches!(head_size_p, 128 | 256)
+                    && orig_query_dtype == DType::F16
+                    && key_cache.dtype() == DType::F16
+                    && value_cache.dtype() == DType::F16
+                    && key_cache.dim(1)? == 32
+                    && block_tables.dtype() == DType::U32
+                    && block_tables.is_contiguous()
+                    && key_cache.is_contiguous()
+                    && value_cache.is_contiguous()
+                {
+                    return candle_nn::ops::sdpa_paged_causal(
+                        &query_p.contiguous()?,
+                        key_cache,
+                        value_cache,
+                        block_tables,
+                        input_metadata.max_seqlen_k,
+                        self.scale,
+                    );
+                }
+
                 // Turbo4: prefill reads from TQ4 buffers (4-bit K + 4-bit V)
                 if matches!(tq_mode_metal, Some(TurboquantMode::Turbo4)) {
                     let dtype = metal_flash_supported_quantized_source_dtype(query_p.dtype())?;

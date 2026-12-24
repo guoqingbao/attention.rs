@@ -239,11 +239,10 @@ pub fn topk_select(scores: &Tensor, topk: usize) -> Result<(Tensor, Tensor)> {
     let weights_m = get_metal_slice(&topk_weights)?;
     let indices_m = get_metal_slice(&topk_indices)?;
     let dev = scores_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("dflash-topk-select");
+    let command_encoder = dev.command_encoder()?;
     metal_kernels::call_dflash_topk_select(
         dev.device(),
-        &*command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         (scores_m.storage.buffer(), scores_m.offset_in_bytes),
         weights_m.storage.buffer(),
@@ -403,11 +402,10 @@ pub fn dflash_select_candidates(
     let anchor_m = get_metal_slice(&anchor_token)?;
     let selected_m = get_metal_slice(&selected_tokens)?;
     let dev = hidden_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("dflash-select-candidates");
+    let command_encoder = dev.command_encoder()?;
     metal_kernels::call_dflash_select_candidates(
         dev.device(),
-        &*command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         (hidden_m.storage.buffer(), hidden_m.offset_in_bytes),
         (unary_m.storage.buffer(), unary_m.offset_in_bytes),
@@ -606,11 +604,10 @@ fn dflash_grouped_conv_metal(
     let base_m = get_metal_slice(&base_kernel)?;
     let output_m = get_metal_slice(&output)?;
     let dev = hidden_m.storage.device();
-    let command_buffer = dev.command_buffer()?;
-    command_buffer.set_label("dflash-grouped-conv");
+    let command_encoder = dev.command_encoder()?;
     metal_kernels::call_dflash_grouped_conv(
         dev.device(),
-        &*command_buffer,
+        command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
         expected_dtype,
         (hidden_m.storage.buffer(), hidden_m.offset_in_bytes),

@@ -1,5 +1,13 @@
 //! Qwen4-Exp kernels: Gated Residual (Hyper-Connection) and QSA indexer.
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
+#[cfg(feature = "metal")]
+pub use self::metal::{
+    hc_write, ple_conv_update_slots, qsa_paged_groups_metal, qsa_prepare_packed,
+    qsa_sparse_attention,
+};
+
 #[cfg(feature = "cuda")]
 use candle_core::{DType, Device};
 use candle_core::{Result, Tensor};
@@ -717,7 +725,7 @@ pub fn qsa_prepare_packed(
     Ok((queries, groups))
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments, unused_variables)]
 pub fn qsa_prepare_packed(
     packed: &Tensor,
@@ -1428,7 +1436,7 @@ pub fn qsa_select_topk(_scores: &Tensor, _topk: usize) -> Result<Tensor> {
     candle_core::bail!("Qwen4 QSA selection requires cuda feature")
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_sparse_attention(
     _query: &Tensor,
@@ -1536,7 +1544,7 @@ pub fn hc_read(
     candle_core::bail!("qwen4 hc_read requires cuda feature")
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 pub fn hc_write(
     _hyper_input: &Tensor,
     _block_out: &Tensor,
@@ -1565,7 +1573,7 @@ pub fn qsa_indexer_mask(
     candle_core::bail!("qwen4 qsa_indexer_mask requires cuda feature")
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 pub fn ple_conv_update_slots(
     _input: &Tensor,
     _weights: &Tensor,
@@ -1576,10 +1584,13 @@ pub fn ple_conv_update_slots(
     candle_core::bail!("qwen4 PLE conv requires cuda feature")
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn sparse_gqa_skips_masked_groups_and_includes_tail() -> candle_core::Result<()> {
     use candle_core::{DType, Device, Tensor};
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
     let table = Tensor::new(&[[0u32, 1]], &dev)?;
     let lens = Tensor::new(&[23u32], &dev)?;

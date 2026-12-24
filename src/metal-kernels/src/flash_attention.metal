@@ -253,6 +253,23 @@ inline float2 flash_weights(float score, thread float& m, thread float& l) {
     return float2(alpha, p);
 }
 
+template <typename cache_t, int QUERIES>
+inline void flash_update_128(
+    device const cache_t* keys, device const cache_t* values, uint base, float scale,
+    thread const float4* q, thread float* m, thread float* l, thread float4* o) {
+    device const cache_t* k = keys + base;
+    device const cache_t* v = values + base;
+    const float4 key = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3]));
+    const float4 value = float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+    #pragma unroll
+    for (int j = 0; j < QUERIES; ++j) {
+        const float score = simd_sum(dot(q[j], key)) * scale;
+        const float2 w = flash_weights(score, m[j], l[j]);
+        // Match the scalar loop's FMA rounding on the weighted value.
+        o[j] = fma(value, w.y, o[j] * w.x);
+    }
+}
+
 template <typename cache_t, int BLOCK_SIZE, int QUERIES>
 inline void flash_dense_tiles_128(
     device const cache_t* k_cache, device const cache_t* v_cache,
@@ -266,18 +283,44 @@ inline void flash_dense_tiles_128(
             const int idx = pos + t;
             const uint token = blocks[idx / BLOCK_SIZE] * BLOCK_SIZE + idx % BLOCK_SIZE;
             const uint base = (token * num_kv_heads + kv_head) * 128 + dim_base;
-            device const cache_t* k = k_cache + base;
-            device const cache_t* v = v_cache + base;
-            const float4 key = float4(float(k[0]), float(k[1]), float(k[2]), float(k[3]));
-            const float4 value = float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
-            #pragma unroll
-            for (int j = 0; j < QUERIES; ++j) {
-                const float score = simd_sum(dot(q[j], key)) * scale;
-                const float2 w = flash_weights(score, m[j], l[j]);
-                // Match the scalar loop's FMA rounding on the weighted value.
-                o[j] = fma(value, w.y, o[j] * w.x);
-            }
+            flash_update_128<cache_t, QUERIES>(k_cache, v_cache, base, scale, q, m, l, o);
         }
+    }
+}
+
+// Adjacent query heads within one GQA group see exactly the same pages
+// and mask. Reuse each float4 K/V load across them without synchronizing
+// SIMD groups or changing the FP32 accumulation order of any head.
+template <typename T, typename cache_t, int BLOCK_SIZE, int HEADS>
+inline void flash_grouped_128(
+    device const T* query, device const cache_t* k, device const cache_t* v,
+    device const uint* pages, int kv_head, int kv_heads, int dim_base,
+    int start, int end, float scale, thread float* m, thread float* l,
+    thread float4* acc) {
+    float4 q[HEADS];
+    #pragma unroll
+    for (int h = 0; h < HEADS; ++h) {
+        device const T* x = query + h * 128 + dim_base;
+        q[h] = float4(float(x[0]), float(x[1]), float(x[2]), float(x[3]));
+        m[h] = -INFINITY;
+        l[h] = 0.0f;
+        acc[h] = 0.0f;
+    }
+    // Resolve each physical page once, including partial splits and windows.
+    const uint stride = kv_heads * 128;
+    constexpr int TILE = 4;
+    int pos = start;
+    while (pos < end) {
+        const uint token = pages[pos / BLOCK_SIZE] * BLOCK_SIZE + pos % BLOCK_SIZE;
+        const int stop = min(end, (pos / BLOCK_SIZE + 1) * BLOCK_SIZE);
+        uint base = token * stride + kv_head * 128 + dim_base;
+        for (; pos + TILE <= stop; pos += TILE, base += TILE * stride) {
+            #pragma unroll
+            for (int t = 0; t < TILE; ++t)
+                flash_update_128<cache_t, HEADS>(k, v, base + t * stride, scale, q, m, l, acc);
+        }
+        for (; pos < stop; ++pos, base += stride)
+            flash_update_128<cache_t, HEADS>(k, v, base, scale, q, m, l, acc);
     }
 }
 
@@ -285,7 +328,7 @@ inline void flash_dense_tiles_128(
 // its head dimensions over lanes. This keeps the same paged-cache semantics as
 // the reference kernel without placing a full HEAD_DIM accumulator in one
 // thread.
-template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE>
+template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE, int HEADS = 1>
 [[kernel]] void flash_attention_prefill_vec(
     device T* output [[buffer(0)]],
     device const T* q [[buffer(1)]],
@@ -325,9 +368,13 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     constexpr int VECTORS_PER_LANE = HEAD_DIM / 128;
     static_assert(HEAD_DIM % 128 == 0, "head dimension must be a multiple of 128");
 
-    const int q_head_within_kv = tgid.x;
-    const int kv_head_idx = tgid.y;
-    const int query_token_idx = tgid.z * QUERIES_PER_GROUP + simd_gid;
+    const int q_head_within_kv = tgid.x * HEADS;
+    // Match the prefill grid in lib.rs. Long chunks keep one KV
+    // head active across many neighboring workgroups for cache reuse.
+    const bool long_chunk = num_q_tokens >= 128;
+    const int kv_head_idx = long_chunk ? tgid.z : tgid.y;
+    const int tile = long_chunk ? tgid.y : tgid.z;
+    const int query_token_idx = tile * QUERIES_PER_GROUP + simd_gid;
     if (query_token_idx >= num_q_tokens || q_head_within_kv >= num_q_heads / num_kv_heads) {
         return;
     }
@@ -357,6 +404,20 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     const int q_head_idx = kv_head_idx * (num_q_heads / num_kv_heads) + q_head_within_kv;
     const int dim_base = int(simd_lid) * VECTORS_PER_LANE * 4;
     device const T* q_ptr = q + (query_token_idx * num_q_heads + q_head_idx) * HEAD_DIM;
+    if (HEADS > 1) {
+        float m[HEADS], l[HEADS];
+        float4 acc[HEADS];
+        flash_grouped_128<T, cache_t, BLOCK_SIZE, HEADS>(
+            q_ptr, k_cache, v_cache, block_tables + seq_idx * block_table_stride,
+            kv_head_idx, num_kv_heads, dim_base, kv_begin, kv_end, scale, m, l, acc);
+        device T* dst = output + (query_token_idx * num_q_heads + q_head_idx) * HEAD_DIM + dim_base;
+        #pragma unroll
+        for (int h = 0; h < HEADS; ++h) {
+            const float4 o = acc[h] * (1.0f / max(l[h], 1e-10f));
+            for (int i = 0; i < 4; ++i) dst[h * HEAD_DIM + i] = T(o[i]);
+        }
+        return;
+    }
     float4 q_reg[VECTORS_PER_LANE];
     float4 o_acc[VECTORS_PER_LANE];
     for (int i = 0; i < VECTORS_PER_LANE; ++i) {
@@ -488,8 +549,12 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     static_assert(HEAD_DIM % 128 == 0, "head dimension must be a multiple of 128");
 
     const int q_head_within_kv = tgid.x;
-    const int kv_head_idx = tgid.y;
-    const int q0_idx = int(tgid.z) * QUERIES_PER_GROUP + int(simd_gid) * 2;
+    // Match the prefill grid in lib.rs. Long chunks keep one KV
+    // head active across many neighboring workgroups for cache reuse.
+    const bool long_chunk = num_q_tokens >= 128;
+    const int kv_head_idx = long_chunk ? tgid.z : tgid.y;
+    const int tile = long_chunk ? tgid.y : tgid.z;
+    const int q0_idx = tile * QUERIES_PER_GROUP + int(simd_gid) * 2;
     const int q1_idx = q0_idx + 1;
     if (q0_idx >= num_q_tokens || q_head_within_kv >= num_q_heads / num_kv_heads) {
         return;
@@ -527,7 +592,9 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     float l0 = 0.0f, l1 = 0.0f;
 
     int pos = kv_begin;
-    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f && begin0 == begin1 && q1_valid) {
+    // An odd tail aliases q1 to q0 and suppresses its store. It can still
+    // use the unmasked scan through end0, including the full cached prefix.
+    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f && begin0 == begin1) {
         const float4 queries[2] = {q0_reg[0], q1_reg[0]};
         float4 outputs[2] = {o0_acc[0], o1_acc[0]};
         float maxima[2] = {m0, m1};
@@ -1103,7 +1170,7 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
 // output values assigned to it. The previous kernel assigned KV positions to
 // individual threads and kept a full HEAD_DIM accumulator in every thread,
 // causing large register spills for HEAD_DIM=128/256.
-template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE>
+template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZE, int HEADS = 1>
 [[kernel]] void flash_attention_decode_splitk_vec(
     device float* partial_out [[buffer(0)]],
     device float* partial_max [[buffer(1)]],
@@ -1135,7 +1202,7 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     constexpr int VECTORS_PER_LANE = HEAD_DIM / 128;
     static_assert(HEAD_DIM % 128 == 0, "head dimension must be a multiple of 128");
 
-    const int head_idx = tgid.x;
+    const int head_idx = tgid.x * HEADS;
     const int seq_idx = tgid.y;
     const int split_idx = tgid.z;
     const int kv_head_idx = head_idx / (num_q_heads / num_kv_heads);
@@ -1149,6 +1216,27 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     const int meta_offset = (seq_idx * num_q_heads + head_idx) * num_splits + split_idx;
     const int out_offset = meta_offset * HEAD_DIM;
 
+    if (HEADS > 1) {
+        float m[HEADS], l[HEADS];
+        float4 acc[HEADS];
+        const int base = simd_lid * 4;
+        flash_grouped_128<T, cache_t, BLOCK_SIZE, HEADS>(
+            q + seq_idx * q_stride + head_idx * HEAD_DIM, k_cache, v_cache,
+            block_tables + seq_idx * max_blocks_per_seq, kv_head_idx, num_kv_heads,
+            base, split_start, split_end, scale, m, l, acc);
+        // Empty window partitions also write the neutral state (0, -inf, 0).
+        #pragma unroll
+        for (int h = 0; h < HEADS; ++h) {
+            const int idx = meta_offset + h * num_splits;
+            for (int i = 0; i < 4; ++i)
+                partial_out[idx * HEAD_DIM + base + i] = acc[h][i];
+            if (simd_lid == 0) {
+                partial_max[idx] = m[h];
+                partial_sum[idx] = l[h];
+            }
+        }
+        return;
+    }
     if (split_start >= split_end) {
         for (int i = 0; i < VECTORS_PER_LANE; ++i) {
             const int d = simd_lid * (VECTORS_PER_LANE * 4) + i * 4;
@@ -1490,6 +1578,18 @@ template [[host_name("flash_prefill_" SUFFIX)]] \
     const constant int&, const constant int&, const constant int&, \
     const constant int&, \
     threadgroup char*, uint3, uint3, uint, uint);
+
+#define INSTANTIATE_GROUPED_128(FUNC, NAME, T, HEADS, SUFFIX) \
+template [[host_name(NAME #HEADS "_" SUFFIX "_hd128_bs32")]] \
+kernel decltype(FUNC<T, T, false, 128, 32, HEADS>) FUNC<T, T, false, 128, 32, HEADS>;
+
+#define INSTANTIATE_GROUPED_TYPE(T, SUFFIX) \
+INSTANTIATE_GROUPED_128(flash_attention_prefill_vec, "flash_prefill_pack", T, 2, SUFFIX) \
+INSTANTIATE_GROUPED_128(flash_attention_prefill_vec, "flash_prefill_pack", T, 4, SUFFIX) \
+INSTANTIATE_GROUPED_128(flash_attention_decode_splitk_vec, "flash_decode_splitk_pack", T, 2, SUFFIX)
+
+INSTANTIATE_GROUPED_TYPE(half, "f16")
+INSTANTIATE_GROUPED_TYPE(bfloat16_t, "bf16")
 
 #define INSTANTIATE_FLASH_PREFILL_VEC(T, CACHE_T, IS_FP8, HD, BS, SUFFIX) \
 template [[host_name("flash_prefill_vec_" SUFFIX)]] \

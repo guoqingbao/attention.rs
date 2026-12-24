@@ -1,0 +1,317 @@
+#include "metal_dtype.metal"
+#include <metal_stdlib>
+using namespace metal;
+
+// Type codes are uniform across a dispatch. Packed Q/K, norm weights
+// and rotary tables can have different storage types for GGUF models.
+inline float load_x(device const uchar *x, uint i, uint ty) {
+    if (ty == 0) return float(((device const half*)x)[i]);
+    if (ty == 1) return float(((device const bfloat16_t*)x)[i]);
+    return ((device const float*)x)[i];
+}
+inline void store_x(device uchar *x, uint i, uint ty, float v) {
+    if (ty == 0) ((device half*)x)[i] = half(v);
+    else if (ty == 1) ((device bfloat16_t*)x)[i] = bfloat16_t(v);
+    else ((device float*)x)[i] = v;
+}
+inline float rounded_x(float v, uint ty) {
+    return ty == 0 ? float(half(v)) : ty == 1 ? float(bfloat16_t(v)) : v;
+}
+inline uint seq_for(uint row, device const uint *cu, uint n) {
+    if (!cu) return row;
+    uint lo = 0, hi = n;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2;
+        if (cu[mid + 1] <= row) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+struct Index {
+    uint rows, seqs, slots, heads, kv, dim, ratio, pairs, max_pos;
+    uint interleaved, input_ty, norm_ty, rope_ty;
+    float eps;
+};
+inline float pooled_key(device const uchar* x, uint row, uint d, constant Index& p) {
+    float sum = 0;
+    uint start = (row * (p.heads + p.kv) + p.heads) * p.dim;
+    for (uint h = 0; h < p.kv; h++) sum += load_x(x, start + h*p.dim + d, p.input_ty);
+    return sum / float(p.kv);
+}
+
+// Complete groups read the previous tail before the separate pending
+// dispatch overwrites it. Each SIMD group normalizes one index head.
+kernel void q4_prepare(
+    constant Index& p [[buffer(0)]],
+    device const uchar *x [[buffer(1)]], device const uchar *qw [[buffer(2)]],
+    device const uchar *kw [[buffer(3)]], device const uchar *cosine [[buffer(4)]],
+    device const uchar *sine [[buffer(5)]], device const long *pos [[buffer(6)]],
+    device const uint *cu [[buffer(7)]], device const long *slots [[buffer(8)]],
+    device const float *pending [[buffer(9)]], device uchar *q [[buffer(10)]],
+    device uchar *groups [[buffer(11)]],
+    uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = id.x, head = id.y;
+    bool key = head == p.heads;
+    uint position = uint(pos[row]);
+    if (position >= p.max_pos) return;
+    uint first = row, at = position, slot = 0;
+    bool carry = false;
+    if (key) {
+        if ((position + 1) % p.ratio) return;
+        uint seq = seq_for(row, cu, p.seqs);
+        if (seq >= p.seqs || ulong(slots[seq]) >= p.slots) return;
+        slot = uint(slots[seq]);
+        uint start = cu ? cu[seq] : row;
+        at = position + 1 - p.ratio;
+        first = row + 1 - min(row + 1 - start, p.ratio);
+        carry = row + 1 - start < p.ratio;
+    }
+    float val[4], ss = 0;
+    for (uint d = lane; d < p.dim; d += 32) {
+        float a = 0;
+        if (key) {
+            if (carry) a = pending[slot*p.dim+d];
+            for (uint r = first; r <= row; ++r) a += pooled_key(x, r, d, p);
+            a /= float(p.ratio);
+        } else {
+            a = load_x(x, (row*(p.heads+p.kv)+head)*p.dim+d, p.input_ty);
+        }
+        a = rounded_x(a,p.norm_ty);
+        val[d/32] = a;
+        ss = fma(a,a,ss);
+    }
+    for (uint mask=16; mask; mask>>=1) ss += simd_shuffle_xor(ss,mask);
+    float scale = rsqrt(ss/float(p.dim)+p.eps);
+    threadgroup float norm[128];
+    for (uint d=lane; d<p.dim; d+=32) {
+        float w = load_x(key ? kw : qw,d,p.norm_ty);
+        norm[d] = rounded_x(val[d/32] * scale * w, p.norm_ty);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device uchar *out = key ? groups : q;
+    uint dst = (key ? row : row*p.heads+head)*p.dim;
+    for (uint i=lane; i<p.pairs; i+=32) {
+        uint a = p.interleaved ? 2*i : i, b = a + (p.interleaved ? 1 : p.pairs);
+        float c=load_x(cosine,at*p.pairs+i,p.rope_ty), s=load_x(sine,at*p.pairs+i,p.rope_ty);
+        store_x(out,dst+a,p.rope_ty,norm[a]*c-norm[b]*s);
+        store_x(out,dst+b,p.rope_ty,norm[b]*c+norm[a]*s);
+    }
+    for (uint d=2*p.pairs+lane; d<p.dim; d+=32) store_x(out,dst+d,p.rope_ty,norm[d]);
+}
+
+kernel void q4_pending(
+    constant Index& p [[buffer(0)]], device const uchar *x [[buffer(1)]],
+    device const long *pos [[buffer(2)]], device const uint *cu [[buffer(3)]],
+    device const long *slots [[buffer(4)]], device float *pending [[buffer(5)]],
+    uint seq [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    uint begin = cu ? cu[seq] : seq, end = cu ? cu[seq+1] : seq+1;
+    if (begin >= end || end > p.rows || d >= p.dim || ulong(slots[seq]) >= p.slots) return;
+    uint last = uint(pos[end-1]);
+    if (last >= p.max_pos) return;
+    uint rem = (last+1)%p.ratio, idx=uint(slots[seq])*p.dim+d;
+    float sum = rem > end-begin ? pending[idx] : 0.0f;
+    for (uint r=end-min(end-begin,rem); r<end; ++r) sum += pooled_key(x,r,d,p);
+    pending[idx] = sum;
+}
+
+struct Pages {
+    uint seqs, pages, blocks, groups, dim, ratio, ty, heads, start, cols;
+};
+inline uint physical_group(device const uint *table, uint seq, uint group, constant Pages& p) {
+    uint page = group/p.groups;
+    if (seq >= p.seqs || page >= p.pages) return UINT_MAX;
+    uint block = table[seq*p.pages+page];
+    return block < p.blocks ? block*p.groups+group%p.groups : UINT_MAX;
+}
+kernel void q4_store(
+    constant Pages& p [[buffer(0)]], device const uchar *src [[buffer(1)]],
+    device uchar *cache [[buffer(2)]], device const long *pos [[buffer(3)]],
+    device const uint *cu [[buffer(4)]], device const uint *table [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    uint end=uint(pos[row])+1;
+    if (!end || end%p.ratio || d>=p.dim) return;
+    uint group=physical_group(table,seq_for(row,cu,p.seqs),end/p.ratio-1,p);
+    if (group != UINT_MAX) store_x(cache,group*p.dim+d,p.ty,load_x(src,row*p.dim+d,p.ty));
+}
+
+// Bound scratch memory by scoring a tile of queries directly against
+// physical pages. Scores for masked columns must sort after every real key.
+kernel void q4_scores(
+    constant Pages& p [[buffer(0)]], device const uchar *q [[buffer(1)]],
+    device const uchar *cache [[buffer(2)]], device const long *pos [[buffer(3)]],
+    device const uint *cu [[buffer(4)]], device const uint *table [[buffer(5)]],
+    device float *scores [[buffer(6)]],
+    uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row=p.start+id.y, col=id.x;
+    uint group=physical_group(table,seq_for(row,cu,p.seqs),col,p);
+    float score=-INFINITY;
+    if (group!=UINT_MAX && col < (uint(pos[row])+1)/p.ratio) {
+        score=0;
+        for(uint h=0;h<p.heads;++h) {
+            float dot=0;
+            for(uint d=lane;d<p.dim;d+=32)
+                dot=fma(load_x(q,(row*p.heads+h)*p.dim+d,p.ty),
+                        load_x(cache,group*p.dim+d,p.ty),dot);
+            score+=max(simd_sum(dot),0.0f);
+        }
+        score*=rsqrt(float(p.dim));
+    }
+    if(!lane) scores[id.y*p.cols+col]=score;
+}
+
+kernel void q4_ple(
+    constant uint *p [[buffer(0)]], device const uchar *x [[buffer(1)]],
+    device const float *weights [[buffer(2)]], device uchar *state [[buffer(3)]],
+    device const long *slots [[buffer(4)]], device uchar *out [[buffer(5)]],
+    uint2 id [[thread_position_in_grid]]) {
+    uint c=id.x, row=id.y, width=p[0], taps=p[1], dilation=p[2], len=p[3], ty=p[4];
+    if(c>=width || ulong(slots[row])>=p[5]) return;
+    uint base=uint(slots[row])*len*width+c, i=row*width+c;
+    float val=load_x(x,i,ty);
+    float sum=val*weights[c*taps+taps-1];
+    for(uint t=0;t+1<taps;++t)
+        sum=fma(load_x(state,base+t*dilation*width,ty),weights[c*taps+t],sum);
+    sum=rounded_x(sum,ty);
+    store_x(out,i,ty,sum/(1.0f+exp(-sum)));
+    for(uint t=1;t<len;++t) store_x(state,base+(t-1)*width,ty,load_x(state,base+t*width,ty));
+    if(len) store_x(state,base+(len-1)*width,ty,val);
+}
+
+// GGML Q8_0 block layout, 32 signed bytes preceded by an FP16 scale.
+// Compute the integer values using the unrounded scale like GGML.
+kernel void flash_store_q8_0(
+    constant uint *p [[buffer(0)]], device const uchar *k [[buffer(1)]],
+    device const uchar *v [[buffer(2)]], device uchar *kc [[buffer(3)]],
+    device uchar *vc [[buffer(4)]], device const long *slots [[buffer(5)]],
+    uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (ulong(slots[id.y])>=p[1]) return;
+    uint src=(id.y*p[0]+id.x)*32+lane;
+    ulong dst=(ulong(slots[id.y])*p[0]+id.x)*34;
+    for (uint i=0; i<2; ++i) {
+        float x=load_x(i ? v : k,src,p[2]);
+        float scale=simd_max(abs(x))/127.0f;
+        device uchar *block=(i ? vc : kc)+dst;
+        if (!lane) *(device half*)block=half(scale);
+        float value=scale>0 ? round(x*(1.0f/scale)) : 0;
+        block[lane+2]=as_type<uchar>(char(clamp(value,-127.0f,127.0f)));
+    }
+}
+
+inline float read_kv(device const uchar *data, ulong index, uint type) {
+    if (type != 3) return load_x(data,uint(index),type);
+    device const uchar *block=data+(index/32)*34;
+    return float(*(device const half*)block)*float(as_type<char>(block[2+index%32]));
+}
+
+struct Attention {
+    uint heads, kv, dim, page_size, pages, blocks, seqs, topk, ratio;
+    uint ty, cache_ty, window;
+    float scale, cap;
+};
+
+// Four independent online softmax accumulators. Consecutive lanes read
+// adjacent dimensions of a single K/V head. No attention matrix or
+// dequantized copy of the cache is materialized.
+template<uint D, uint Cache>
+kernel void flash_indexed_impl(
+    constant Attention& p [[buffer(0)]],
+    device const uchar *query [[buffer(1)]], device const uchar *keys [[buffer(2)]],
+    device const uchar *values [[buffer(3)]], device const uint *table [[buffer(4)]],
+    device const uint *lens [[buffer(5)]], device const uint *cu [[buffer(6)]],
+    device const uint *selected [[buffer(7)]], device const uint *positions [[buffer(8)]],
+    device uchar *out [[buffer(9)]], uint2 id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint dim = D ? D : p.dim;
+    const uint cache_ty = D ? Cache : p.cache_ty;
+    uint row=id.x, head=id.y, seq=seq_for(row,cu,p.seqs);
+    if(seq>=p.seqs) return;
+    uint ctx=lens[seq], kh=head/(p.heads/p.kv);
+    uint remaining=cu ? cu[seq+1]-row-1 : 0;
+    if (ctx>ulong(p.pages)*p.page_size || remaining>ctx) return;
+    uint end=positions ? min(ctx,positions[row]+1) : ctx-remaining;
+    uint start=p.window && end>p.window ? end-p.window : 0;
+    uint base=(row*p.heads+head)*dim;
+    uint visible=end/p.ratio, count=min(visible,p.topk);
+    uint total=selected ? count*p.ratio+end%p.ratio : end-start;
+    float q[D ? D/32 : 8], acc[D ? D/32 : 8]={};
+    for (uint j=0;j<dim/32;++j) q[j]=load_x(query,base+j*32+lane,p.ty);
+    float mx=-INFINITY, sum=0;
+    #pragma unroll 4
+    for (uint i=sg; i<total; i+=4) {
+        uint pos=start+i;
+        if (selected) {
+            if (i<count*p.ratio) {
+                uint group=selected[row*p.topk+i/p.ratio];
+                if (group>=visible) continue;
+                pos=group*p.ratio+i%p.ratio;
+            } else pos=visible*p.ratio+i-count*p.ratio;
+        }
+        if(pos<start || pos>=end || pos/p.page_size>=p.pages) continue;
+        uint block=table[seq*p.pages+pos/p.page_size];
+        if(block>=p.blocks) continue;
+        ulong at=((ulong(block)*p.page_size+pos%p.page_size)*p.kv+kh)*dim+lane;
+        float dot=0;
+        for(uint j=0;j<dim/32;++j) dot=fma(q[j],read_kv(keys,at+j*32,cache_ty),dot);
+        float score=simd_sum(dot)*p.scale;
+        if(p.cap>0) score=p.cap*tanh(score/p.cap);
+        float next=max(mx,score);
+        float alpha=exp(mx-next), prob=exp(score-next);
+        for(uint j=0;j<dim/32;++j)
+            acc[j]=fma(prob,read_kv(values,at+j*32,cache_ty),alpha*acc[j]);
+        sum=fma(alpha,sum,prob);
+        mx=next;
+    }
+    threadgroup float partial[4*(D ? D : 256)], maxes[4], sums[4];
+    if(!lane) { maxes[sg]=mx; sums[sg]=sum; }
+    for(uint j=0;j<dim/32;++j) partial[sg*dim+32*j+lane]=acc[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    float m=max(max(maxes[0],maxes[1]),max(maxes[2],maxes[3]));
+    float factor[4], denom=0;
+    for (uint i=0;i<4;++i) {
+        factor[i]=sums[i]>0 ? exp(maxes[i]-m) : 0;
+        denom+=factor[i]*sums[i];
+    }
+    for(uint d=lane;d<dim;d+=32) {
+        float y=0;
+        for(uint i=0;i<4;++i) y+=partial[i*dim+d]*factor[i];
+        store_x(out,base+d,p.ty,denom>0 ? y/denom : 0);
+    }
+}
+
+typedef decltype(flash_indexed_impl<0,0>) indexed_t;
+template [[host_name("flash_indexed")]] kernel indexed_t flash_indexed_impl<0,0>;
+template [[host_name("flash_indexed_f16_128")]] kernel indexed_t flash_indexed_impl<128,0>;
+template [[host_name("flash_indexed_bf16_128")]] kernel indexed_t flash_indexed_impl<128,1>;
+template [[host_name("flash_indexed_f32_128")]] kernel indexed_t flash_indexed_impl<128,2>;
+template [[host_name("flash_indexed_q8_128")]] kernel indexed_t flash_indexed_impl<128,3>;
+template [[host_name("flash_indexed_f16_256")]] kernel indexed_t flash_indexed_impl<256,0>;
+template [[host_name("flash_indexed_bf16_256")]] kernel indexed_t flash_indexed_impl<256,1>;
+template [[host_name("flash_indexed_f32_256")]] kernel indexed_t flash_indexed_impl<256,2>;
+template [[host_name("flash_indexed_q8_256")]] kernel indexed_t flash_indexed_impl<256,3>;
+
+// Preserve the intermediate product rounding of broadcast_mul followed by add.
+kernel void q4_hc_write(
+    constant uint *p [[buffer(0)]], device const uchar *x [[buffer(1)]],
+    device const uchar *block [[buffer(2)]], device const uchar *gate [[buffer(3)]],
+    device uchar *out [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    uint branch = i/p[2], row = branch/p[1], ty = p[3];
+    float product = load_x(block, row*p[2]+i%p[2], ty) * load_x(gate, branch, ty);
+    store_x(out, i, ty, load_x(x,i,ty) + rounded_x(product,ty));
+}
+
+// Keep the RMS denominator in its own tensor. Metal can otherwise
+// contract division by sqrt to a reciprocal sqrt with different rounding.
+kernel void q4_gdn_sigmoid(
+    constant uint *p [[buffer(0)]], device const uchar *x [[buffer(1)]],
+    device const uchar *z [[buffer(2)]], device const uchar *w [[buffer(3)]],
+    device const float *rms [[buffer(4)]], device uchar *out [[buffer(5)]],
+    uint at [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    float gate=1.f/(1.f+exp(-load_x(z,at,p[1])));
+    float v=load_x(x,at,p[0])/rms[at/128];
+    v*=load_x(w,at%128,p[2]);
+    store_x(out,at,p[0],v*gate);
+}
