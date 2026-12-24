@@ -4076,3 +4076,65 @@ fn sparse_attention_skips_holes_and_partial_warps() -> Result<()> {
     assert!(rows[1].iter().all(|&x| x == 0.));
     Ok(())
 }
+
+/// Apply DeepSeek V4's clipped SwiGLU, route weighting and W2 FP8 activation QAT.
+#[cfg(feature = "cuda")]
+pub fn routed_swiglu(gate_up: &Tensor, routes: &Tensor, limit: f32) -> Result<Tensor> {
+    let (tokens, topk, packed) = gate_up.dims3()?;
+    if packed % 256 != 0
+        || gate_up.elem_count() == 0
+        || gate_up.elem_count() > i32::MAX as usize
+        || gate_up.dtype() != DType::BF16
+        || routes.dtype() != DType::F32
+        || routes.dims() != [tokens, topk]
+        || !routes.device().same_device(gate_up.device())
+        || !gate_up.is_contiguous()
+        || !routes.is_contiguous()
+        || !limit.is_finite()
+        || limit <= 0.
+    {
+        candle_core::bail!("invalid DeepSeek V4 routed SwiGLU layout or clipping limit");
+    }
+    let width = packed / 2;
+    let stream = get_cuda_stream(gate_up.device())?;
+    // Every warp initializes a complete 128-element activation block.
+    let out = unsafe { Tensor::empty_((tokens, topk, width), DType::BF16, gate_up.device()) }?;
+    let status = unsafe {
+        kernels::ffi::ds_routed_swiglu(
+            get_cuda_ptr(gate_up)?,
+            get_cuda_ptr(routes)?,
+            get_cuda_mut_ptr(&out)?,
+            (tokens * topk) as i32,
+            width as i32,
+            limit,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 routed SwiGLU CUDA error: {status}");
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn routed_swiglu_matches_quantized_candle() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::rand(-16f32, 16., (4, 6, 2048), &dev)?.to_dtype(DType::BF16)?;
+    let x = x.narrow(0, 1, 3)?;
+    let weights = Tensor::from_vec(
+        [0f32, 0.15, 0.33, 0.7, 0.05, 1.].repeat(3),
+        (3, 6),
+        &dev,
+    )?;
+    let xf = x.to_dtype(DType::F32)?;
+    let g = xf.narrow(2, 0, 1024)?.minimum(10f32)?;
+    let u = xf.narrow(2, 1024, 1024)?.clamp(-10f32, 10f32)?;
+    let weighted = (candle_nn::ops::silu(&g)? * u)?.broadcast_mul(&weights.unsqueeze(2)?)?;
+    let expected = fp8_act_quant_nope_bf16(&weighted.to_dtype(DType::BF16)?, 1, 1024, 0, 128)?;
+    let got = routed_swiglu(&x, &weights, 10.)?;
+    let diff = (expected.to_dtype(DType::F32)? - got.to_dtype(DType::F32)?)?;
+    assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    assert!(routed_swiglu(&x, &weights, -1.).is_err());
+    Ok(())
+}

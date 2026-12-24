@@ -4335,6 +4335,16 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn ds_routed_swiglu(
+        gate_up: *const c_void,
+        routes: *const c_void,
+        output: *mut c_void,
+        rows: c_int,
+        width: c_int,
+        limit: f32,
+        stream: i64,
+    ) -> c_int;
+
     pub fn ds_fp8_act_quant_nope_bf16(
         input: *const c_void,
         output: *mut c_void,
