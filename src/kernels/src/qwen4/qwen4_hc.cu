@@ -199,6 +199,44 @@ __global__ void hc_group_norm(const T* input, const T* weight, T* out,
     }
 }
 
+// 2048-wide Qwen4 branches. Retain inputs and weights across the reduction.
+// The first warp folds the eight partial rows in the same order as the
+// generic shared-memory tree, saving three block-wide barriers.
+template <typename T>
+__global__ void hc_norm_2048(const T* __restrict__ input, const T* __restrict__ weight,
+                            T* __restrict__ out, int hc, float eps) {
+    const int lane = threadIdx.x;
+    const size_t base = (size_t)blockIdx.x * 2048 + lane;
+    const int w = (blockIdx.x % hc) * 2048 + lane;
+    float x[8], scale[8], s[4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x[i] = hc_to_f32(input[base + 256 * i]);
+        scale[i] = 1.f + hc_to_f32(weight[w + 256 * i]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        s[i] = __fmul_rn(x[i], x[i]) + __fmul_rn(x[i+4], x[i+4]);
+    __shared__ float buf[256];
+    buf[lane] = (s[0] + s[2]) + (s[1] + s[3]);
+    __syncthreads();
+    if (lane < 32) {
+        float a[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a[i] = buf[lane + i * 32] + buf[lane + i * 32 + 128];
+        float sum = (a[0] + a[2]) + (a[1] + a[3]);
+        #pragma unroll
+        for (int step = 16; step; step >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, step);
+        if (lane == 0) buf[0] = sqrtf(__fmul_rn(sum, 1.f / 2048) + eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        hc_from_f32((x[i] / buf[0]) * scale[i], out + base + i * 256);
+}
+
 // The last hc rows of the packed down projection produce the write gates.
 template <typename T>
 __global__ void hc_activate(const T* packed, T* down, T* inject, int tokens,
@@ -366,6 +404,11 @@ extern "C" int qwen4_hc_group_norm(const void* input, const void* weight, void* 
     int tokens, int hc, int hidden, float eps, int dtype, cudaStream_t stream) {
     auto launch = [&](auto value) {
         using T = decltype(value);
+        if (hidden == 2048) {
+            hc_norm_2048<<<tokens * hc, 256, 0, stream>>>(static_cast<const T*>(input),
+                static_cast<const T*>(weight), static_cast<T*>(out), hc, eps);
+            return;
+        }
         hc_group_norm<<<tokens * hc, 256, 0, stream>>>(static_cast<const T*>(input),
             static_cast<const T*>(weight), static_cast<T*>(out), hc, hidden, eps);
     };

@@ -216,7 +216,9 @@ pub fn hc_read_grouped(
     let code = dtype_code(dtype)?;
     let stream = get_cuda_stream(device)?;
     let hidden = width / hc;
-    let normed = Tensor::zeros((tokens, width), dtype, device)?;
+    // Each checked launch writes its full output on this stream before
+    // it is consumed. Avoid recording redundant memset nodes in the graph.
+    let normed = unsafe { Tensor::empty_((tokens, width), dtype, device) }?;
     let check = |rc: i32| -> Result<()> {
         if rc != 0 {
             candle_core::bail!("Qwen4 grouped hyper-connection CUDA error: {rc}");
@@ -237,9 +239,9 @@ pub fn hc_read_grouped(
         ))?;
     }
     let packed = normed.matmul(&packed_down.t()?)?;
-    let down = Tensor::zeros((tokens, rank), dtype, device)?;
+    let down = unsafe { Tensor::empty_((tokens, rank), dtype, device) }?;
     let inject = (down_rows != rank)
-        .then(|| Tensor::zeros((tokens, hc), dtype, device))
+        .then(|| unsafe { Tensor::empty_((tokens, hc), dtype, device) })
         .transpose()?;
     unsafe {
         check(ffi::qwen4_hc_activate(
@@ -258,7 +260,7 @@ pub fn hc_read_grouped(
         ))?;
     }
     let logits = down.matmul(&up.t()?)?;
-    let mixed = Tensor::zeros((tokens, hidden), dtype, device)?;
+    let mixed = unsafe { Tensor::empty_((tokens, hidden), dtype, device) }?;
     unsafe {
         check(ffi::qwen4_hc_mix(
             get_cuda_ptr(&normed)?,
