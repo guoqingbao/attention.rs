@@ -164,8 +164,8 @@ fn gptoss_swiglu_metal(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -> Re
         .load_pipeline(device.device(), kernel_name.to_string())
         .map_err(|e| candle_core::Error::msg(format!("Metal pipeline error: {e}")))?;
 
-    let command_buffer = device.command_buffer()?;
-    let encoder = command_buffer.new_compute_command_encoder();
+    let command_encoder = device.command_encoder()?;
+    let encoder = command_encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
     {
@@ -207,7 +207,6 @@ fn gptoss_swiglu_metal(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -> Re
         encoder.dispatch_thread_groups(grid_size, group_size);
     }
 
-    encoder.end_encoding();
     Ok(output)
 }
 

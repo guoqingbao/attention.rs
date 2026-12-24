@@ -1,0 +1,824 @@
+//! Paged Qwen4 selection and attention. Metadata stays on the GPU.
+use ::metal::MTLSize;
+use candle_core::{bail, DType, Device, Error, Result, Storage, Tensor};
+
+fn ty(t: &Tensor) -> Result<u32> {
+    match t.dtype() {
+        DType::F16 => Ok(0),
+        DType::BF16 => Ok(1),
+        DType::F32 => Ok(2),
+        d => bail!("unsupported Metal attention type {d:?}"),
+    }
+}
+
+// Constants are scalar u32 words (including f32::to_bits for floats).
+// Use the layout offset even for contiguous slices of the cache and workspace.
+fn dispatch(
+    name: &str,
+    params: &[u32],
+    buffers: &[Option<&Tensor>],
+    x: usize,
+    y: usize,
+    threads: usize,
+) -> Result<()> {
+    let device = buffers[0].unwrap().device();
+    let Device::Metal(dev) = device else {
+        bail!("{name} requires Metal")
+    };
+    if x == 0 || y == 0 {
+        return Ok(());
+    }
+    for t in buffers.iter().flatten() {
+        if !t.is_contiguous()
+            || !device.same_device(t.device())
+            || t.elem_count() > u32::MAX as usize
+        {
+            bail!("{name} requires contiguous tensors on one Metal device with 32-bit indices");
+        }
+    }
+    let pipeline = metal_kernels::Kernels::default()
+        .load_pipeline(dev.device(), name.to_owned())
+        .map_err(Error::wrap)?;
+    let enc = dev.command_encoder()?;
+    let enc: &::metal::ComputeCommandEncoderRef = enc.as_ref();
+    enc.set_compute_pipeline_state(&pipeline);
+    metal_kernels::utils::set_param(enc, 0, params);
+    for (i, buf) in buffers.iter().enumerate() {
+        let index = (i + 1) as u64;
+        if let Some(t) = buf {
+            let (s, l) = t.storage_and_layout();
+            let Storage::Metal(s) = &*s else {
+                bail!("expected Metal buffer")
+            };
+            enc.set_buffer(
+                index,
+                Some(s.buffer()),
+                (l.start_offset() * t.dtype().size_in_bytes()) as u64,
+            );
+        } else {
+            enc.set_buffer(index, None, 0);
+        }
+    }
+    enc.dispatch_thread_groups(
+        MTLSize::new(x as u64, y as u64, 1),
+        MTLSize::new(threads as u64, 1, 1),
+    );
+    Ok(())
+}
+
+fn offsets(cu: Option<&Tensor>, rows: usize, seqs: usize) -> Result<()> {
+    match cu {
+        Some(t) if t.dtype() == DType::U32 && t.dims() == [seqs + 1] => Ok(()),
+        None if seqs == rows => Ok(()),
+        _ => bail!("invalid Qwen4 sequence offsets for {rows} rows and {seqs} sequences"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare_packed(
+    x: &Tensor,
+    qw: &Tensor,
+    kw: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    pos: &Tensor,
+    cu: Option<&Tensor>,
+    slots: &Tensor,
+    pending: &Tensor,
+    heads: usize,
+    kv: usize,
+    ratio: usize,
+    eps: f32,
+    interleaved: bool,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, width) = x.dims2()?;
+    let dim = qw.dims1()?;
+    let (n, pairs) = cos.dims2()?;
+    let seqs = slots.dims1()?;
+    let (capacity, state_dim) = pending.dims2()?;
+    offsets(cu, rows, seqs)?;
+    if rows == 0
+        || seqs == 0
+        || heads == 0
+        || kv == 0
+        || !(1..=128).contains(&dim)
+        || heads.checked_add(kv).and_then(|h| h.checked_mul(dim)) != Some(width)
+        || state_dim != dim
+        || capacity == 0
+        || kw.dims() != [dim]
+        || qw.dtype() != kw.dtype()
+        || pairs == 0
+        || pairs > dim / 2
+        || sin.dims() != cos.dims()
+        || sin.dtype() != cos.dtype()
+        || pos.dims() != [rows]
+        || pos.dtype() != DType::I64
+        || slots.dtype() != DType::I64
+        || pending.dtype() != DType::F32
+        || !(1..=u32::MAX as usize).contains(&ratio)
+    {
+        bail!("invalid Qwen4 packed projection, rotary tables or sequence state");
+    }
+    let p = [
+        rows as u32,
+        seqs as u32,
+        capacity as u32,
+        heads as u32,
+        kv as u32,
+        dim as u32,
+        ratio as u32,
+        pairs as u32,
+        n as u32,
+        interleaved as u32,
+        ty(x)?,
+        ty(qw)?,
+        ty(cos)?,
+        eps.to_bits(),
+    ];
+    let q = Tensor::zeros((rows, heads, dim), cos.dtype(), x.device())?;
+    let groups = Tensor::zeros((rows, dim), cos.dtype(), x.device())?;
+    dispatch(
+        "q4_prepare",
+        &p,
+        &[
+            Some(x),
+            Some(qw),
+            Some(kw),
+            Some(cos),
+            Some(sin),
+            Some(pos),
+            cu,
+            Some(slots),
+            Some(pending),
+            Some(&q),
+            Some(&groups),
+        ],
+        rows,
+        heads + 1,
+        32,
+    )?;
+    dispatch(
+        "q4_pending",
+        &p,
+        &[Some(x), Some(pos), cu, Some(slots), Some(pending)],
+        seqs,
+        1,
+        128,
+    )?;
+    Ok((q, groups))
+}
+
+/// Store newly completed groups before querying the same page table.
+/// None means every causal key fits the budget, so ordinary Flash Attention
+/// can consume the KV pages. The index cache is still needed on later steps.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_paged_groups_metal(
+    q: &Tensor,
+    groups: &Tensor,
+    cache: &Tensor,
+    pos: &Tensor,
+    cu: Option<&Tensor>,
+    table: &Tensor,
+    ratio: usize,
+    budget: usize,
+    max_context: usize,
+) -> Result<Option<Tensor>> {
+    let (rows, heads, d) = q.dims3()?;
+    let (blocks, gpd, cd) = cache.dims3()?;
+    let (seqs, pages) = table.dims2()?;
+    offsets(cu, rows, seqs)?;
+    if d != cd
+        || !(1..=128).contains(&d)
+        || rows == 0
+        || heads == 0
+        || gpd == 0
+        || ratio == 0
+        || budget < ratio
+        || table.dtype() != DType::U32
+        || pos.dtype() != DType::I64
+        || pos.dims() != [rows]
+        || groups.dims() != [rows, d]
+        || groups.dtype() != q.dtype()
+        || cache.dtype() != q.dtype()
+        || max_context == 0
+        || max_context > u32::MAX as usize
+        || max_context > pages * gpd * ratio
+    {
+        bail!("invalid Qwen4 paged index or selection budget");
+    }
+    let cols = max_context / ratio;
+    let mut p = [
+        seqs as u32,
+        pages as u32,
+        blocks as u32,
+        gpd as u32,
+        d as u32,
+        ratio as u32,
+        ty(q)?,
+        heads as u32,
+        0,
+        cols as u32,
+    ];
+    dispatch(
+        "q4_store",
+        &p,
+        &[Some(groups), Some(cache), Some(pos), cu, Some(table)],
+        rows,
+        1,
+        d,
+    )?;
+    let k = budget / ratio;
+    if cols <= k {
+        return Ok(None);
+    }
+    // Limit the temporary score matrix to about 4 MiB, including on long prompts.
+    let tile = (1_048_576 / cols).clamp(1, 256);
+    let mut selected = Vec::new();
+    for start in (0..rows).step_by(tile) {
+        let n = tile.min(rows - start);
+        p[8] = start as u32;
+        // One SIMD group writes each score, including masked columns.
+        let scores = unsafe { Tensor::empty_((n, cols), DType::F32, q.device())? };
+        dispatch(
+            "q4_scores",
+            &p,
+            &[
+                Some(q),
+                Some(cache),
+                Some(pos),
+                cu,
+                Some(table),
+                Some(&scores),
+            ],
+            cols,
+            n,
+            32,
+        )?;
+        let indices = if k <= 64 && cols > 4096 {
+            crate::topk::vocab_topk(&scores, k)?.1
+        } else {
+            scores
+                .arg_sort_last_dim(false)?
+                .narrow(1, 0, k)?
+                .contiguous()?
+        };
+        selected.push(indices);
+    }
+    Ok(Some(if selected.len() == 1 {
+        selected.pop().unwrap()
+    } else {
+        Tensor::cat(&selected, 0)?
+    }))
+}
+
+pub fn ple_conv_update_slots(
+    input: &Tensor,
+    weights: &Tensor,
+    state: &mut Tensor,
+    slots: &Tensor,
+    dilation: usize,
+) -> Result<Tensor> {
+    let (batch, c) = input.dims2()?;
+    let (wc, k) = weights.dims2()?;
+    let (capacity, len, sc) = state.dims3()?;
+    if k == 0
+        || dilation == 0
+        || (k - 1).checked_mul(dilation) != Some(len)
+        || c != wc
+        || c != sc
+        || state.dtype() != input.dtype()
+        || weights.dtype() != DType::F32
+        || slots.dtype() != DType::I64
+        || slots.dims() != [batch]
+    {
+        bail!("invalid Qwen4 PLE state or weights");
+    }
+    let x = input.contiguous()?;
+    let w = weights.contiguous()?;
+    let y = x.zeros_like()?;
+    dispatch(
+        "q4_ple",
+        &[
+            c as u32,
+            k as u32,
+            dilation as u32,
+            len as u32,
+            ty(input)?,
+            capacity as u32,
+        ],
+        &[Some(&x), Some(&w), Some(state), Some(slots), Some(&y)],
+        c.div_ceil(128),
+        batch,
+        128,
+    )?;
+    Ok(y)
+}
+
+pub(crate) fn cache_kind(k: &Tensor, v: &Tensor, kv: usize, d: usize) -> Result<u32> {
+    let (blocks, page, h, width) = k.dims4()?;
+    if blocks == 0
+        || page == 0
+        || kv == 0
+        || kv != h
+        || d == 0
+        || d % 32 != 0
+        || d > 256
+        || v.dims() != k.dims()
+        || v.dtype() != k.dtype()
+        || !k.is_contiguous()
+        || !v.is_contiguous()
+    {
+        bail!("invalid paged attention KV cache shape or type");
+    }
+    if k.dtype() == DType::U8 && width == d / 32 * 34 {
+        return Ok(3);
+    }
+    if width != d {
+        bail!("unexpected KV cache head width {width}");
+    }
+    ty(k)
+}
+
+#[cfg(feature = "metal-flash")]
+pub(crate) fn store_q8_0(
+    k: &Tensor,
+    v: &Tensor,
+    kc: &Tensor,
+    vc: &Tensor,
+    slots: &Tensor,
+) -> Result<()> {
+    let (rows, h, d) = k.dims3()?;
+    if cache_kind(kc, vc, h, d)? != 3
+        || v.dims() != k.dims()
+        || k.dtype() != v.dtype()
+        || slots.dtype() != DType::I64
+        || slots.dims() != [rows]
+    {
+        bail!("invalid Q8_0 KV store");
+    }
+    dispatch(
+        "flash_store_q8_0",
+        &[
+            (h * d / 32) as u32,
+            (kc.dim(0)? * kc.dim(1)?) as u32,
+            ty(k)?,
+        ],
+        &[Some(k), Some(v), Some(kc), Some(vc), Some(slots)],
+        h * d / 32,
+        rows,
+        32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn indexed(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    table: &Tensor,
+    lens: &Tensor,
+    cu: Option<&Tensor>,
+    selection: Option<(&Tensor, &Tensor, usize)>,
+    kv: usize,
+    scale: f32,
+    window: usize,
+    cap: f32,
+) -> Result<Tensor> {
+    let (rows, heads, d) = q.dims3()?;
+    let (seqs, pages) = table.dims2()?;
+    let ct = cache_kind(k, v, kv, d)?;
+    offsets(cu, rows, seqs)?;
+    if heads == 0
+        || heads % kv != 0
+        || table.dtype() != DType::U32
+        || lens.dtype() != DType::U32
+        || lens.dims() != [seqs]
+        || pages == 0
+        || seqs == 0
+    {
+        bail!("invalid indexed attention metadata");
+    }
+    let (groups, positions, topk, ratio) = if let Some((groups, pos, ratio)) = selection {
+        let (n, topk) = groups.dims2()?;
+        if groups.dtype() != DType::U32
+            || topk == 0
+            || n != rows
+            || pos.dims() != [rows]
+            || !matches!(pos.dtype(), DType::U32 | DType::I64)
+            || ratio == 0
+            || k.dim(1)? % ratio != 0
+        {
+            bail!("invalid QSA group selection or positions");
+        }
+        (
+            Some(groups.contiguous()?),
+            Some(pos.to_dtype(DType::U32)?.contiguous()?),
+            topk,
+            ratio,
+        )
+    } else {
+        (None, None, 0, 1)
+    };
+    let q = q.contiguous()?;
+    let y = q.zeros_like()?;
+    let p = [
+        heads as u32,
+        kv as u32,
+        d as u32,
+        k.dim(1)? as u32,
+        pages as u32,
+        k.dim(0)? as u32,
+        seqs as u32,
+        topk as u32,
+        ratio as u32,
+        ty(&q)?,
+        ct,
+        window as u32,
+        scale.to_bits(),
+        cap.to_bits(),
+    ];
+    dispatch(
+        match (d, ct) {
+            (128, 0) => "flash_indexed_f16_128",
+            (128, 1) => "flash_indexed_bf16_128",
+            (128, 2) => "flash_indexed_f32_128",
+            (128, 3) => "flash_indexed_q8_128",
+            (256, 0) => "flash_indexed_f16_256",
+            (256, 1) => "flash_indexed_bf16_256",
+            (256, 2) => "flash_indexed_f32_256",
+            (256, 3) => "flash_indexed_q8_256",
+            _ => "flash_indexed",
+        },
+        &p,
+        &[
+            Some(&q),
+            Some(k),
+            Some(v),
+            Some(table),
+            Some(lens),
+            cu,
+            groups.as_ref(),
+            positions.as_ref(),
+            Some(&y),
+        ],
+        rows,
+        heads,
+        128,
+    )?;
+    Ok(y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_sparse_attention(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    groups: &Tensor,
+    pos: &Tensor,
+    table: &Tensor,
+    lens: &Tensor,
+    cu: Option<&Tensor>,
+    ks: Option<&Tensor>,
+    vs: Option<&Tensor>,
+    abs: Option<&Tensor>,
+    quant: Option<&Tensor>,
+    kv: usize,
+    ratio: usize,
+    scale: f32,
+    prefill: bool,
+) -> Result<Tensor> {
+    if ks.is_some() || vs.is_some() || abs.is_some() || quant.is_some() || prefill != cu.is_some() {
+        bail!("Metal QSA expects native or Q8_0 KV pages and matching prefill offsets");
+    }
+    indexed(
+        query,
+        key,
+        value,
+        table,
+        lens,
+        cu,
+        Some((groups, pos, ratio)),
+        kv,
+        scale,
+        0,
+        0.,
+    )
+}
+
+pub fn hc_write(
+    x: &Tensor,
+    block: &Tensor,
+    gate: &Tensor,
+    hc: usize,
+    hidden: usize,
+) -> Result<Tensor> {
+    let (rows, width) = x.dims2()?;
+    if hc == 0
+        || hidden == 0
+        || hc.checked_mul(hidden) != Some(width)
+        || block.dims() != [rows, hidden]
+        || gate.dims() != [rows, hc]
+        || x.dtype() != block.dtype()
+        || x.dtype() != gate.dtype()
+    {
+        bail!("invalid hyper-connection residual or injection");
+    }
+    // One thread writes each residual element, including the last partial group.
+    let out = unsafe { Tensor::empty_(x.shape(), x.dtype(), x.device())? };
+    dispatch(
+        "q4_hc_write",
+        &[x.elem_count() as u32, hc as u32, hidden as u32, ty(x)?],
+        &[
+            Some(&x.contiguous()?),
+            Some(&block.contiguous()?),
+            Some(&gate.contiguous()?),
+            Some(&out),
+        ],
+        x.elem_count().div_ceil(256),
+        1,
+        256,
+    )?;
+    Ok(out)
+}
+
+pub(crate) fn gdn_sigmoid(x: &Tensor, z: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
+    // The caller checks the head width and both input lengths. No padding.
+    let out = unsafe { Tensor::empty_(x.shape(), x.dtype(), x.device())? };
+    let xg = x.to_dtype(DType::F32)?.reshape(((), 128))?;
+    let sum = xg.sqr()?.sum_keepdim(1)?;
+    let rms = ((sum / 128.)? + eps)?.sqrt()?;
+    dispatch(
+        "q4_gdn_sigmoid",
+        &[ty(x)?, ty(z)?, ty(w)?],
+        &[Some(x), Some(z), Some(w), Some(&rms), Some(&out)],
+        x.elem_count() / 128,
+        1,
+        128,
+    )?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fused_hc_and_gdn_match_candle() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let mut seed = 45u32;
+        let mut data = |n| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed as i32 as f32 / 1e9
+                })
+                .collect::<Vec<_>>()
+        };
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let x = Tensor::from_vec(data(64 * 512), (64, 512), &dev)?.to_dtype(dtype)?;
+            let z = Tensor::from_vec(data(64 * 512), (64, 512), &dev)?.to_dtype(dtype)?;
+            let w = Tensor::from_vec(data(128), 128, &dev)?.to_dtype(dtype)?;
+            let cpu = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            if dtype != DType::F32 {
+                let gate = z.narrow(1, 0, 4)?.contiguous()?;
+                let b = z.narrow(1, 4, 128)?.contiguous()?;
+                let add = b
+                    .unsqueeze(1)?
+                    .broadcast_mul(&gate.unsqueeze(2)?)?
+                    .flatten_from(1)?;
+                let y = hc_write(&x, &b, &gate, 4, 128)?;
+                assert_eq!(cpu(&y)?, cpu(&(&x + add)?)?);
+            }
+            // A zero bias selects the original, unfused Candle implementation.
+            let expected = crate::gdn::gated_rmsnorm_sigmoid_mul(
+                &x,
+                &z,
+                &w,
+                Some(&w.zeros_like()?),
+                1e-6,
+                128,
+            )?;
+            let y = crate::gdn::gated_rmsnorm_sigmoid_mul(&x, &z, &w, None, 1e-6, 128)?;
+            let diff = cpu(&y)?
+                .iter()
+                .zip(cpu(&expected)?)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(diff, 0, "GDN dtype {dtype:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_index_carries_tail_across_chunks() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let w = Tensor::ones(4, DType::F32, &dev)?;
+        let cos = Tensor::zeros((8, 1), DType::F32, &dev)?;
+        let sin = Tensor::ones((8, 1), DType::F32, &dev)?;
+        let slots = Tensor::new(&[2i64, 0], &dev)?;
+        let state = Tensor::zeros((3, 4), DType::F32, &dev)?;
+        let x = Tensor::new(
+            &[
+                [1f32, 2., 3., 4., 1., 2., 0., 0.],
+                [2., 3., 4., 5., 2., 1., 0., 0.],
+                [1., 2., 3., 4., 0., 0., 1., 1.],
+            ],
+            &dev,
+        )?;
+        let pos = Tensor::new(&[0i64, 1, 0], &dev)?;
+        let cu = Tensor::new(&[0u32, 2, 3], &dev)?;
+        let (q, g) = qsa_prepare_packed(
+            &x,
+            &w,
+            &w,
+            &cos,
+            &sin,
+            &pos,
+            Some(&cu),
+            &slots,
+            &state,
+            1,
+            1,
+            2,
+            0.,
+            false,
+        )?;
+        assert_eq!(state.to_vec2::<f32>()?[0], [0., 0., 1., 1.]);
+        let q = q.to_vec3::<f32>()?;
+        for (a, b) in q[0][0].iter().zip([-2., 1., 3., 4.]) {
+            assert!((a - b / 7.5f32.sqrt()).abs() < 1e-5);
+        }
+        let g = g.to_vec2::<f32>()?;
+        assert!(g[0].iter().all(|&v| v == 0.));
+        assert!((g[1][1] - 2f32.sqrt()).abs() < 1e-5);
+        let (_, g) = qsa_prepare_packed(
+            &x.narrow(0, 0, 2)?,
+            &w,
+            &w,
+            &cos,
+            &sin,
+            &Tensor::new(&[2i64, 1], &dev)?,
+            None,
+            &slots,
+            &state,
+            1,
+            1,
+            2,
+            0.,
+            true,
+        )?;
+        let g = g.to_vec2::<f32>()?;
+        for (a, b) in g[1].iter().zip([-1., 2., 1., 1.]) {
+            assert!((a - b / 1.75f32.sqrt()).abs() < 1e-5);
+        }
+        assert_eq!(state.to_vec2::<f32>()?[2], [1., 2., 0., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn paged_selection_respects_prompt_boundaries() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let table = Tensor::new(&[[2u32, 0], [1, 0]], &dev)?;
+        let cu = Tensor::new(&[0u32, 6, 8], &dev)?;
+        let pos = Tensor::new(&[0i64, 1, 2, 3, 4, 5, 0, 1], &dev)?;
+        let cache = Tensor::zeros((3, 2, 1), DType::F32, &dev)?;
+        let q = Tensor::ones((8, 2, 1), DType::F32, &dev)?;
+        let keys = Tensor::new(&[0f32, 1., 0., 3., 0., 2., 0., 9.], &dev)?.reshape((8, 1))?;
+        assert!(
+            qsa_paged_groups_metal(&q, &keys, &cache, &pos, Some(&cu), &table, 2, 6, 6)?.is_none()
+        );
+        assert_eq!(
+            cache.flatten_all()?.to_vec1::<f32>()?,
+            [2., 0., 9., 0., 1., 3.]
+        );
+        let ids = qsa_paged_groups_metal(&q, &keys, &cache, &pos, Some(&cu), &table, 2, 4, 6)?
+            .unwrap()
+            .to_vec2::<u32>()?;
+        assert_eq!(ids[1][0], 0);
+        assert_eq!(ids[3], [1, 0]);
+        assert_eq!(ids[5], [1, 2]);
+        assert_eq!(ids[7][0], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ple_dilated_history_uses_request_slots() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let mut state = Tensor::arange(0f32, 12., &dev)?.reshape((3, 4, 1))?;
+        let w = Tensor::new(&[[1f32, 2., -1.]], &dev)?;
+        let x = Tensor::new(&[[24f32], [3.], [5.]], &dev)?;
+        let slots = Tensor::new(&[2i64, 0, -1], &dev)?;
+        let y = ple_conv_update_slots(&x, &w, &mut state, &slots, 2)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (&a, b) in y.iter().zip([4f32, 1., 0.]) {
+            assert!((a - b / (1. + (-b).exp())).abs() < 1e-5);
+        }
+        assert_eq!(
+            state.flatten_all()?.to_vec1::<f32>()?,
+            [1., 2., 3., 3., 4., 5., 6., 7., 9., 10., 11., 24.]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "metal-flash")]
+    #[test]
+    fn q8_cache_matches_ggml_bytes_and_causal_gqa() -> Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let dev = Device::new_metal(0)?;
+        let slots = Tensor::new(&[4i64, 5, 0, 1, 2, 3, -1], &dev)?;
+        let kc = Tensor::zeros((3, 2, 1, 34), DType::U8, &dev)?;
+        let vc = kc.zeros_like()?;
+        let mut decoded = vec![];
+        let mut inputs = vec![];
+        let mut packed = vec![];
+        for seed in [5usize, 11] {
+            let data = (0..7 * 32)
+                .map(|i| {
+                    if i < 32 {
+                        0.
+                    } else {
+                        ((i * seed % 113) as f32 - 56.) / 64.
+                    }
+                })
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(data, (7, 1, 32), &Device::Cpu)?;
+            let qt = QTensor::quantize(&x, GgmlDType::Q8_0)?;
+            packed.push(qt.data()?.into_owned());
+            decoded.push(
+                qt.dequantize(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+            inputs.push(x.to_device(&dev)?);
+        }
+        store_q8_0(&inputs[0], &inputs[1], &kc, &vc, &slots)?;
+        for (t, expected) in [&kc, &vc].iter().zip(packed) {
+            let bytes = t.flatten_all()?.to_vec1::<u8>()?;
+            for (phys, logical) in [2, 3, 4, 5, 0, 1].into_iter().enumerate() {
+                assert_eq!(
+                    &bytes[34 * phys..34 * (phys + 1)],
+                    &expected[34 * logical..34 * (logical + 1)]
+                );
+            }
+        }
+        let table = Tensor::new(&[[2u32, 0], [1, 0]], &dev)?;
+        let lens = Tensor::new(&[4u32, 2], &dev)?;
+        let cu = Tensor::new(&[0u32, 2, 3], &dev)?;
+        let q = inputs[1].narrow(0, 1, 6)?.reshape((3, 2, 32))?;
+        let result = indexed(
+            &q,
+            &kc,
+            &vc,
+            &table,
+            &lens,
+            Some(&cu),
+            None,
+            1,
+            0.125,
+            0,
+            0.,
+        )?
+        .to_vec3::<f32>()?;
+        let query = q.to_vec3::<f32>()?;
+        for (r, range) in [0..3, 0..4, 4..6].into_iter().enumerate() {
+            for h in 0..2 {
+                let prob = range
+                    .clone()
+                    .map(|i| {
+                        let dot = (0..32)
+                            .map(|j| query[r][h][j] * decoded[0][32 * i + j])
+                            .sum::<f32>();
+                        (dot * 0.125).exp()
+                    })
+                    .collect::<Vec<_>>();
+                for j in 0..32 {
+                    let expected = range
+                        .clone()
+                        .zip(&prob)
+                        .map(|(i, p)| p * decoded[1][32 * i + j])
+                        .sum::<f32>()
+                        / prob.iter().sum::<f32>();
+                    assert!((result[r][h][j] - expected).abs() < 2e-6);
+                }
+            }
+        }
+        let decode = Tensor::cat(&[q.narrow(0, 1, 1)?, q.narrow(0, 2, 1)?], 0)?;
+        let groups = Tensor::new(&[[0u32, 1], [0, 1]], &dev)?;
+        let pos = Tensor::new(&[3i64, 1], &dev)?;
+        let y = indexed(
+            &decode,
+            &kc,
+            &vc,
+            &table,
+            &lens,
+            None,
+            Some((&groups, &pos, 2)),
+            1,
+            0.125,
+            0,
+            0.,
+        )?;
+        assert_eq!(y.to_vec3::<f32>()?, &result[1..]);
+        Ok(())
+    }
+}

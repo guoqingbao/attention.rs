@@ -206,12 +206,12 @@ fn launch_fused_rope_metal(
     };
 
     let device = q_metal.device();
-    let command_buffer = device.command_buffer()?;
+    let command_encoder = device.command_encoder()?;
     let kernels = metal_kernels::Kernels::default();
 
     metal_kernels::call_fused_rope(
         device.device(),
-        &*command_buffer,
+        command_encoder.as_ref(),
         kernels,
         dtype,
         q_metal.buffer(),

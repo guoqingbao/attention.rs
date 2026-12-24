@@ -2255,7 +2255,6 @@ pub fn flash_attention_prefill(
 ) -> Result<(), MetalKernelError> {
     const TOKEN_TILE: u64 = 8;
     let vectorized = matches!(head_size, 128 | 256);
-    let shared_kv = vectorized && num_seqs == 1 && num_query_tokens >= TOKEN_TILE as i32;
     let quantized_cache = k_scale.is_some() && v_scale.is_some();
 
     let type_prefix = match ty {
@@ -2265,7 +2264,24 @@ pub fn flash_attention_prefill(
     };
 
     let fp8_suffix = if quantized_cache { "_fp8" } else { "" };
-    let name = if shared_kv {
+    let group = num_query_heads / num_kv_heads;
+    let heads_per_simd =
+        if head_size == 128 && block_size == 32 && !quantized_cache && softcapping == 0.0 {
+            if group % 4 == 0 {
+                4
+            } else if group % 2 == 0 {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+    let pair_rows =
+        heads_per_simd == 1 && vectorized && num_seqs == 1 && num_query_tokens >= TOKEN_TILE as i32;
+    let name = if heads_per_simd > 1 {
+        format!("flash_prefill_pack{heads_per_simd}_{type_prefix}_hd128_bs32")
+    } else if pair_rows {
         format!(
             "flash_prefill_vec_q2_{}{}_hd{}_bs{}",
             type_prefix, fp8_suffix, head_size, block_size
@@ -2367,8 +2383,8 @@ pub fn flash_attention_prefill(
         &kv_head_stride as *const _ as *const c_void,
     );
 
-    let num_queries_per_kv = (num_query_heads / num_kv_heads) as u64;
-    let token_tile = if shared_kv {
+    let groups_per_kv = (group / heads_per_simd) as u64;
+    let token_tile = if pair_rows {
         16
     } else if vectorized {
         TOKEN_TILE
@@ -2378,7 +2394,7 @@ pub fn flash_attention_prefill(
     let num_token_chunks = (num_query_tokens as u64 + token_tile - 1) / token_tile;
 
     let thread_group_size = MTLSize {
-        width: if shared_kv {
+        width: if pair_rows {
             token_tile * 16
         } else if vectorized {
             TOKEN_TILE * 32
@@ -2388,10 +2404,18 @@ pub fn flash_attention_prefill(
         height: 1,
         depth: 1,
     };
+    // Match long_chunk in both vector prefill kernels. Schedule neighboring
+    // tiles of the same KV head together. Short chunks benefit from spreading
+    // their few tiles across heads first.
+    let (height, depth) = if vectorized && num_query_tokens >= 128 {
+        (num_token_chunks, num_kv_heads as u64)
+    } else {
+        (num_kv_heads as u64, num_token_chunks)
+    };
     let thread_groups_count = MTLSize {
-        width: num_queries_per_kv,
-        height: num_kv_heads as u64,
-        depth: num_token_chunks,
+        width: groups_per_kv,
+        height,
+        depth,
     };
 
     encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
@@ -2572,10 +2596,10 @@ pub fn flash_attention_decode_splitk(
 ) -> Result<(), MetalKernelError> {
     let vectorized = matches!(head_size, 128 | 256);
     let q_heads_per_kv = num_q_heads / num_kv_heads;
-    // The dense 128-wide SIMD loop can overlap four reads without the
-    // two threadgroup barriers per tile required by the shared GQA path.
-    let dense_tiles =
-        head_size == 128 && k_scale.is_none() && v_scale.is_none() && softcapping == 0.0;
+    // Direct reads avoid two barriers per four keys. Pair 128-wide heads
+    // to amortize KV traffic while retaining the original split boundaries.
+    let dense_tiles = vectorized && k_scale.is_none() && v_scale.is_none() && softcapping == 0.0;
+    let pair = dense_tiles && head_size == 128 && block_size == 32 && q_heads_per_kv % 2 == 0;
     let vectorized_gqa =
         vectorized && !dense_tiles && q_heads_per_kv >= 4 && q_heads_per_kv % 4 == 0;
     let num_threads = if vectorized_gqa {
@@ -2602,7 +2626,9 @@ pub fn flash_attention_decode_splitk(
     {
         let name = format!(
             "flash_decode_splitk{}_{}{}_hd{}_bs{}",
-            if vectorized_gqa {
+            if pair {
+                "_pack2"
+            } else if vectorized_gqa {
                 "_gqa"
             } else if vectorized {
                 "_vec"
@@ -2698,7 +2724,9 @@ pub fn flash_attention_decode_splitk(
         }
 
         let thread_groups_count = MTLSize {
-            width: if vectorized_gqa {
+            width: if pair {
+                (num_q_heads / 2) as u64
+            } else if vectorized_gqa {
                 (num_q_heads / 4) as u64
             } else {
                 num_q_heads as u64

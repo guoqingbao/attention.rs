@@ -593,7 +593,7 @@ pub fn gated_rmsnorm_silu_mul(
 }
 
 /// Sigmoid-gated variant (Qwen4 `output_gate_type = "sigmoid"`).
-/// Metal fallback implemented with Candle ops: rmsnorm(x) * gamma * sigmoid(z).
+/// Fuse the application of per-head weights and gate for Qwen4.
 #[cfg(feature = "metal")]
 pub fn gated_rmsnorm_sigmoid_mul(
     x: &Tensor,
@@ -610,6 +610,19 @@ pub fn gated_rmsnorm_sigmoid_mul(
             "metal gated_rmsnorm_sigmoid_mul invalid group_size={} for value_dim={}",
             group_size,
             value_dim
+        );
+    }
+    if group_size == 128
+        && norm_bias.is_none()
+        && norm_weight.dims() == [128]
+        && z.elem_count() == x_c.elem_count()
+        && x_c.device().is_metal()
+    {
+        return crate::qwen4::metal::gdn_sigmoid(
+            &x_c,
+            &z.contiguous()?,
+            &norm_weight.contiguous()?,
+            eps,
         );
     }
     let num_groups = value_dim / group_size;
