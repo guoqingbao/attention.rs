@@ -1692,3 +1692,78 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
     }
     Ok(())
 }
+
+/// BF16 shared expert for a single Qwen4-35B decode row, including the
+/// scalar output gate. Callers with other geometries use the standard MLP.
+#[cfg(feature = "cuda")]
+pub fn shared_decode(
+    x: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    router: &Tensor,
+) -> Result<Tensor> {
+    let device = x.device();
+    for (t, shape) in [
+        (x, [1, 2048]),
+        (gate, [512, 2048]),
+        (up, [512, 2048]),
+        (down, [2048, 512]),
+        (router, [1, 2048]),
+    ] {
+        if t.dtype() != DType::BF16
+            || !device.same_device(t.device())
+            || t.dims() != shape
+            || !t.is_contiguous()
+            || t.layout().start_offset() % 8 != 0
+        {
+            candle_core::bail!(
+                "Qwen4 shared decode requires aligned BF16 weights and input, expected {shape:?}"
+            );
+        }
+    }
+    let stream = get_cuda_stream(device)?;
+    // Both kernels fully initialize their output before any consumer runs.
+    let mid = unsafe { Tensor::empty_(513, DType::BF16, device) }?;
+    let out = unsafe { Tensor::empty_((1, 2048), DType::BF16, device) }?;
+    let rc = unsafe {
+        crate::kernels::ffi::qwen4_shared_decode(
+            get_cuda_ptr(x)?,
+            get_cuda_ptr(gate)?,
+            get_cuda_ptr(up)?,
+            get_cuda_ptr(down)?,
+            get_cuda_ptr(router)?,
+            get_cuda_ptr_mut(&mid)?,
+            get_cuda_ptr_mut(&out)?,
+            stream,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("Qwen4 shared expert CUDA error: {rc}");
+    }
+    Ok(out)
+}
+
+#[cfg(all(feature = "cuda", test))]
+#[test]
+fn shared_decode_matches_bf16_mlp() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let weight = |n, k| Tensor::rand(-0.05f32, 0.05, (n, k), &dev)?.to_dtype(DType::BF16);
+    let gate = weight(512, 2048)?;
+    let up = weight(512, 2048)?;
+    let down = weight(2048, 512)?;
+    let router = weight(1, 2048)?;
+    let x = Tensor::rand(-1f32, 1., (1, 2048), &dev)?.to_dtype(DType::BF16)?;
+    let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
+    let y = mid
+        .matmul(&down.t()?)?
+        .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
+    let out = shared_decode(&x, &gate, &up, &down, &router)?;
+    let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
+    assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
+    assert!(shared_decode(&x, &gate, &up, &gate, &router).is_err());
+    Ok(())
+}

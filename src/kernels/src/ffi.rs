@@ -4653,6 +4653,16 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_shared_decode(
+        x: *const c_void,
+        gate: *const c_void,
+        up: *const c_void,
+        down: *const c_void,
+        router: *const c_void,
+        mid: *mut c_void,
+        output: *mut c_void,
+        stream: i64,
+    ) -> c_int;
     pub fn qwen4_hc_group_norm(
         input: *const c_void,
         weight: *const c_void,

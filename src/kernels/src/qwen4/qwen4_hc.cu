@@ -532,3 +532,63 @@ extern "C" int qwen4_ple_conv_update_slots(
     }
     return (int)cudaGetLastError();
 }
+
+// Single-token Qwen4 shared expert. One block owns both rows of a
+// gate/up pair, with an extra block for the scalar shared-expert gate.
+namespace {
+using BF = __nv_bfloat16;
+
+template<int Width, int Threads>
+__device__ __forceinline__ float shared_dot(const BF* x, const BF* w, int lane) {
+    float sum = 0.f;
+    #pragma unroll
+    for (int k = 0; k < Width; k += Threads * 8) {
+        const int off = k + lane * 8;
+        const uint4 a = *reinterpret_cast<const uint4*>(x + off);
+        const uint4 b = *reinterpret_cast<const uint4*>(w + off);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            sum += hc_to_f32(reinterpret_cast<const BF*>(&a)[j])
+                 * hc_to_f32(reinterpret_cast<const BF*>(&b)[j]);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, step);
+    return sum;
+}
+
+__global__ void shared_gate_up(const BF* input, const BF* gate, const BF* up,
+                               const BF* router, BF* mid) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const BF* weight = row == 512 ? router : (tid < 64 ? gate : up) + row * 2048;
+    const float dot = shared_dot<2048, 64>(input, weight, tid % 64);
+    __shared__ float sums[4];
+    if (tid % 32 == 0) sums[tid / 32] = dot;
+    __syncthreads();
+    if (!tid) {
+        const float g = hc_to_f32(__float2bfloat16(sums[0] + sums[1]));
+        if (row == 512) {
+            mid[row] = __float2bfloat16(1.f / (1.f + expf(-g)));
+        } else {
+            const float u = hc_to_f32(__float2bfloat16(sums[2] + sums[3]));
+            const BF silu = __float2bfloat16(g / (1.f + expf(-g)));
+            mid[row] = __float2bfloat16(hc_to_f32(silu) * u);
+        }
+    }
+}
+
+__global__ void shared_down(const BF* mid, const BF* weight, BF* output) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    const float dot = shared_dot<512, 32>(mid, weight + row * 512, threadIdx.x % 32);
+    if (threadIdx.x % 32 == 0)
+        output[row] = __float2bfloat16(hc_to_f32(__float2bfloat16(dot)) * hc_to_f32(mid[512]));
+}
+} // namespace
+
+extern "C" int qwen4_shared_decode(const BF* input, const BF* gate, const BF* up,
+    const BF* down, const BF* router, BF* mid, BF* output, cudaStream_t stream) {
+    shared_gate_up<<<513, 128, 0, stream>>>(input, gate, up, router, mid);
+    shared_down<<<512, 128, 0, stream>>>(mid, down, output);
+    return cudaGetLastError();
+}
