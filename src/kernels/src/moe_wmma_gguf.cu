@@ -340,6 +340,27 @@ __global__ void moe_gemm_gguf_prefill_kernel(
         }
         __syncthreads();
 
+        // Store four adjacent channels with each route and scale lookup.
+        if constexpr (lanes == 8 && Tiles == 2) {
+            if (size_n % 4 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+                #pragma unroll
+                for (int i = threadId * 4; i < rows * cols; i += BLOCK_THREADS * 4) {
+                    int m_seg = m_base + i / cols;
+                    int n_global = n_base + i % cols;
+                    if (m_seg < num_rows_in_segment && n_global < size_n && segment_start + m_seg < size_m) {
+                        int token = sorted_token_ids[segment_start + m_seg];
+                        float4 val = *reinterpret_cast<const float4*>(C_sh + i);
+                        if (topk_weights) {
+                            float w = topk_weights[token];
+                            val = make_float4(val.x*w, val.y*w, val.z*w, val.w*w);
+                        }
+                        *reinterpret_cast<float4*>(output + (size_t)token * size_n + n_global) = val;
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+        }
         // Cooperative Store to Global
         const int C_ELEMS_PER_BLOCK = rows * cols;
         #pragma unroll
