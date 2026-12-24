@@ -357,3 +357,53 @@ extern "C" void sampling_bf16(
     }
   #endif
 }
+
+// Partition each of Candle's 1024 strided argmax lanes into 32 consecutive
+// ranges. Merge in original order, retaining even the original tie-breaking
+// tree (important for BF16 logits) and initial NaN behavior.
+namespace {
+struct GreedyCandidate { float value; int index; };
+__global__ void greedy_partials(const float* logits, GreedyCandidate* partials, int vocab) {
+    int row = blockIdx.y;
+    int slot = blockIdx.x * 256 + threadIdx.x;
+    int part = slot / 1024;
+    int lane = slot % 1024;
+    int span = ((vocab - 1) / 32768 + 1) * 1024;
+    int first = part * span + lane;
+    int end = min(vocab, (part + 1) * span);
+    const float* src = logits + size_t(row) * vocab;
+    GreedyCandidate best = {-INFINITY, first};
+    for (int i = first; i < end; i += 1024) {
+        float value = src[i];
+        if (i == lane || value > best.value) best = {value, i};
+    }
+    partials[row * 32768 + slot] = best;
+}
+
+__global__ void greedy_finish(const GreedyCandidate* partials, unsigned* tokens) {
+    __shared__ GreedyCandidate candidates[1024];
+    int lane = threadIdx.x;
+    const GreedyCandidate* row = partials + blockIdx.x * 32768;
+    GreedyCandidate best = row[lane];
+    #pragma unroll
+    for (int i = 1; i < 32; ++i) {
+        GreedyCandidate other = row[i * 1024 + lane];
+        if (other.value > best.value) best = other;
+    }
+    candidates[lane] = best;
+    for (int d = 512; d; d >>= 1) {
+        __syncthreads();
+        if (lane < d && candidates[lane + d].value > candidates[lane].value)
+            candidates[lane] = candidates[lane + d];
+    }
+    if (!lane) tokens[blockIdx.x] = candidates[0].index;
+}
+}
+
+extern "C" int greedy_argmax_f32(const float* logits, void* scratch, unsigned* tokens,
+                                  int batch, int vocab, cudaStream_t stream) {
+    auto* partials = static_cast<GreedyCandidate*>(scratch);
+    greedy_partials<<<dim3(128, batch), 256, 0, stream>>>(logits, partials, vocab);
+    greedy_finish<<<batch, 1024, 0, stream>>>(partials, tokens);
+    return cudaGetLastError();
+}

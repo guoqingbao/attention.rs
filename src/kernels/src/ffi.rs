@@ -826,6 +826,15 @@ extern "C" {
         stream: i64,
     );
 
+    pub fn greedy_argmax_f32(
+        logits: *const f32,
+        scratch: *mut c_void,
+        tokens: *mut u32,
+        batch: c_int,
+        vocab: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn sampling_f32(
         logits_d: *const f32,
         out_tokens_d: *mut i32,

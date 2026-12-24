@@ -156,3 +156,61 @@ impl Sampler {
         candle_core::bail!("Sampler requires CUDA or Metal device")
     }
 }
+
+/// Multi-block greedy sampling for small batches with large vocabularies.
+/// Use the original reduction on unsupported layouts or devices.
+#[cfg(feature = "cuda")]
+pub fn greedy_argmax(logits: &Tensor) -> Result<Vec<u32>> {
+    use candle_core::cuda_backend::{cudarc::driver::DevicePtr, WrapErr};
+    use candle_core::{DType, Storage};
+    let (batch, vocab) = logits.dims2()?;
+    if !logits.device().is_cuda()
+        || logits.dtype() != DType::F32
+        || !logits.is_contiguous()
+        || !(1..=8).contains(&batch)
+        || !(32768..=i32::MAX as usize / 2).contains(&vocab)
+    {
+        return logits.argmax(1)?.to_vec1::<u32>();
+    }
+    let dev = logits.device().as_cuda_device()?;
+    let (storage, layout) = logits.storage_and_layout();
+    let Storage::Cuda(s) = &*storage else {
+        candle_core::bail!("expected CUDA logits")
+    };
+    let input = s.as_cuda_slice::<f32>()?.slice(layout.start_offset()..);
+    // 32 partitions of 1024 (score, index) pairs per row.
+    let partials = unsafe { dev.alloc::<u64>(batch * 32 * 1024) }.w()?;
+    let tokens = unsafe { dev.alloc::<u32>(batch) }.w()?;
+    let rc = unsafe {
+        ffi::greedy_argmax_f32(
+            *input.device_ptr() as *const f32,
+            *partials.device_ptr() as *mut core::ffi::c_void,
+            *tokens.device_ptr() as *mut u32,
+            batch as i32,
+            vocab as i32,
+            *dev.cu_stream() as i64,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("greedy argmax CUDA error: {rc}");
+    }
+    dev.dtoh_sync_copy(&tokens).w()
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn greedy_reduction_matches_candle_ties_and_slices() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    for n in [32768, 131073, 248320] {
+        let mut scores = vec![f32::NEG_INFINITY; 5 * n];
+        scores[n + 1] = 4.;
+        scores[n + 1026] = 4.;
+        scores[2 * n - 1] = 4.;
+        scores[3 * n - 1] = 1.;
+        scores[3 * n] = f32::NAN;
+        scores[4 * n - 1] = 4.;
+        let x = Tensor::from_vec(scores, (5, n), &dev)?.narrow(0, 1, 4)?;
+        assert_eq!(greedy_argmax(&x)?, x.argmax(1)?.to_vec1::<u32>()?);
+    }
+    Ok(())
+}
