@@ -50,60 +50,63 @@ __global__ void ds_sparse_attn_kernel(
 
   const int *tok_idxs = topk_idxs + token * topk;
 
-  for (int ki = 0; ki < topk; ++ki) {
-    int kv_idx = tok_idxs[ki];
+  // The indexer pads short contexts to the full selection budget. Each
+  // warp reads the same 32 indices in parallel and visits valid lanes in
+  // order. All warps therefore reach the block barriers in lockstep.
+  const int lane = tid & 31;
+  for (int base = 0; base < topk; base += 32) {
+    int idx = base + lane < topk ? tok_idxs[base + lane] : -1;
+    unsigned mask = __ballot_sync(0xffffffff, idx >= 0 && idx < kv_len);
+    while (mask) {
+      int kv_idx = __shfl_sync(0xffffffff, idx, __ffs(mask) - 1);
+      mask &= mask - 1;
+      float partial = 0.0f;
+      const __nv_bfloat16 *krow = kv + kv_idx * head_dim;
+      #pragma unroll
+      for (int i = 0; i < dims_per_thread; ++i)
+        partial += q_reg[i] * __bfloat162float(krow[tid * dims_per_thread + i]);
 
-    // The top-k builders intentionally pad causal/future slots with -1.  All
-    // threads take the same branch, so skipping here is synchronization-safe
-    // and keeps both the numerator and denominator unchanged.
-    if (kv_idx < 0 || kv_idx >= kv_len) continue;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        partial += __shfl_down_sync(0xffffffff, partial, off);
 
-    float partial = 0.0f;
-    const __nv_bfloat16 *krow = kv + kv_idx * head_dim;
-    #pragma unroll
-    for (int i = 0; i < dims_per_thread; ++i)
-      partial += q_reg[i] * __bfloat162float(krow[tid * dims_per_thread + i]);
+      if ((tid & 31) == 0)
+        s_score[tid >> 5] = partial;
+      __syncthreads();
 
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-      partial += __shfl_down_sync(0xffffffff, partial, off);
+      float score;
+      if (tid == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < kSparseThreads / 32; ++w)
+          s += s_score[w];
+        score = s * softmax_scale;
+        s_score[0] = score;
+      }
+      __syncthreads();
+      score = s_score[0];
+      // All threads must consume s_score[0] before warp leaders overwrite the
+      // shared buffer in the next iteration.
+      __syncthreads();
 
-    if ((tid & 31) == 0)
-      s_score[tid >> 5] = partial;
-    __syncthreads();
+      float new_max = fmaxf(running_max, score);
+      float old_scale = expf(running_max - new_max);
+      float exp_score = expf(score - new_max);
 
-    float score;
-    if (tid == 0) {
-      float s = 0.0f;
-      for (int w = 0; w < kSparseThreads / 32; ++w)
-        s += s_score[w];
-      score = s * softmax_scale;
-      s_score[0] = score;
+      #pragma unroll
+      for (int i = 0; i < dims_per_thread; ++i)
+        acc[i] *= old_scale;
+      running_sum = running_sum * old_scale + exp_score;
+      running_max = new_max;
+
+      // The official TileLang kernel keeps the softmax denominator in FP32 but
+      // casts the unnormalized probabilities to BF16 before the P@V GEMM.
+      // Retaining FP32 here looks more accurate in isolation, yet crosses a QAT
+      // precision boundary and measurably changes every sparse layer.
+      float value_weight = ds_sparse_round_bf16(exp_score);
+      #pragma unroll
+      for (int i = 0; i < dims_per_thread; ++i)
+        acc[i] += value_weight * __bfloat162float(krow[tid * dims_per_thread + i]);
     }
-    __syncthreads();
-    score = s_score[0];
-    // All threads must consume s_score[0] before warp leaders overwrite the
-    // shared buffer in the next iteration.
-    __syncthreads();
-
-    float new_max = fmaxf(running_max, score);
-    float old_scale = expf(running_max - new_max);
-    float exp_score = expf(score - new_max);
-
-    #pragma unroll
-    for (int i = 0; i < dims_per_thread; ++i)
-      acc[i] *= old_scale;
-    running_sum = running_sum * old_scale + exp_score;
-    running_max = new_max;
-
-    // The official TileLang kernel keeps the softmax denominator in FP32 but
-    // casts the unnormalized probabilities to BF16 before the P@V GEMM.
-    // Retaining FP32 here looks more accurate in isolation, yet crosses a QAT
-    // precision boundary and measurably changes every sparse layer.
-    float value_weight = ds_sparse_round_bf16(exp_score);
-    #pragma unroll
-    for (int i = 0; i < dims_per_thread; ++i)
-      acc[i] += value_weight * __bfloat162float(krow[tid * dims_per_thread + i]);
   }
 
   float sink_val = attn_sink[head];

@@ -4052,3 +4052,27 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn sparse_attention_skips_holes_and_partial_warps() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let q = Tensor::zeros((2, 2, 512), DType::BF16, &dev)?;
+    let kv = Tensor::from_vec(vec![1f32, 2., 4.], (3, 1), &dev)?
+        .broadcast_as((3, 512))?
+        .contiguous()?
+        .to_dtype(DType::BF16)?;
+    let sink = Tensor::zeros(2, DType::F32, &dev)?;
+    let mut ids = vec![u32::MAX; 2 * 67];
+    ids[0] = 0;
+    ids[31] = 3; // out of bounds
+    ids[32] = 1;
+    ids[66] = 2;
+    let ids = Tensor::from_vec(ids, (2, 67), &dev)?;
+    let out = sparse_attention(&q, &kv, &sink, &ids, 2, 2, 512, 3, 67, 1.)?;
+    let rows = out.to_dtype(DType::F32)?.flatten_from(1)?.to_vec2::<f32>()?;
+    // Uniform weights on three selected values and a zero-valued sink.
+    assert!(rows[0].iter().all(|&x| x == 1.75));
+    assert!(rows[1].iter().all(|&x| x == 0.));
+    Ok(())
+}
