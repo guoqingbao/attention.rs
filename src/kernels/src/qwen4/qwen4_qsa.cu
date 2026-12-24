@@ -258,7 +258,11 @@ __global__ void qwen4_qsa_decode_scores_kernel(
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int pos = static_cast<int>(positions[0]);
+  const int row = blockIdx.y;
+  q += (int64_t)row * n_heads * head_dim;
+  scores += (int64_t)row * group_capacity;
+  sequence_index += row;
+  const int pos = static_cast<int>(positions[row]);
   const int visible_groups = pos < 0 ? 0 : (pos + 1) / compress_ratio;
   const int groups_per_page = page_size / compress_ratio;
   __shared__ float warp_sums[4 * 4];
@@ -310,6 +314,7 @@ extern "C" int qwen4_qsa_decode_scores(
     const int32_t* block_tables,
     const int64_t* positions,
     float* scores,
+    int rows,
     int group_capacity,
     int sequence_index,
     int max_pages,
@@ -320,12 +325,14 @@ extern "C" int qwen4_qsa_decode_scores(
     int dtype,
     float score_scale,
     int64_t stream_) {
-  if (group_capacity <= 0 || sequence_index < 0 || max_pages <= 0 || page_size <= 0 ||
+  if (rows <= 0 || rows > 65535 || group_capacity <= 0 || sequence_index < 0 || max_pages <= 0 || page_size <= 0 ||
       compress_ratio <= 0 || page_size % compress_ratio != 0 ||
       n_heads <= 0 || n_heads > 4 || head_dim <= 0 || head_dim > 128)
     return (int)cudaErrorInvalidValue;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
-  const int grid_size = min(group_capacity, kQsaDecodeMaxGrid);
+  // Bound empty CTAs on short contexts. The grid-stride loop covers
+  // longer contexts without reading positions back to the host.
+  const dim3 grid_size(min(group_capacity, max(128, kQsaDecodeMaxGrid / rows)), rows);
   if (dtype == 0) {
     qwen4_qsa_decode_scores_kernel<__nv_bfloat16><<<grid_size, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(query),

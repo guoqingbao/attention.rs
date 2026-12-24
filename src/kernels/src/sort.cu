@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
 #include <device_launch_parameters.h>
 #include <cstdint>
 #include <type_traits>
@@ -100,6 +101,29 @@ int next_power_of_2(int x) {
     return n;
 }
 
+// Prefill groups a flat array of routed expert IDs. A bitonic network
+// needs 120 launches at 32K entries. Sort full-width key/index pairs in
+// one CUB call instead. Use the caller's two buffers for the sorted output.
+static bool sort_flat_u32(uint32_t* keys, uint32_t* indices, int n, cudaStream_t stream) {
+    size_t bytes = 0;
+    const uint32_t* empty = nullptr;
+    if (cub::DeviceRadixSort::SortPairs(nullptr, bytes, empty, keys, empty, indices,
+                                        n, 0, 32, stream) != cudaSuccess)
+        return false;
+    uint32_t* work;
+    // Keep the CUB temporary storage 256-byte aligned.
+    const size_t count = ((size_t)n + 31) & ~size_t(31);
+    if (cudaMallocAsync(&work, bytes + 2 * count * sizeof(uint32_t), stream) != cudaSuccess)
+        return false;
+    auto* input = work;
+    auto* ids = work + count;
+    prepare_data_kernel<<<(n + 255) / 256, 256, 0, stream>>>(keys, ids, input, 1, n, n, 0u);
+    auto status = cub::DeviceRadixSort::SortPairs(work + 2 * count, bytes, input, keys,
+                                                 ids, indices, n, 0, 32, stream);
+    cudaFreeAsync(work, stream);
+    return status == cudaSuccess;
+}
+
 #define ASORT_OP(T, RUST_NAME, ASC) \
 extern "C" void RUST_NAME( \
     void * x1, void * dst1, const int nrows, const int ncols, bool inplace, int64_t stream \
@@ -111,6 +135,8 @@ extern "C" void RUST_NAME( \
     /* If there's nothing to sort, return early. */ \
     if (nrows == 0 || ncols == 0) return; \
     \
+    if (ASC && std::is_same_v<T, uint32_t> && inplace && nrows == 1 && ncols >= 1024 && \
+        sort_flat_u32(reinterpret_cast<uint32_t*>(x), dst, ncols, custream)) return; \
     /* Calculate padding and total padded size. */ \
     int ncols_pad = next_power_of_2(ncols); \
     size_t padded_size_elements = (size_t)nrows * ncols_pad; \

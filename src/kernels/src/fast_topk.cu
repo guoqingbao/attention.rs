@@ -176,9 +176,13 @@ __global__ void fast_topk_sort_selected_kernel(
 
     // Bitonic sorting network. Its comparator matches the legacy selector:
     // higher score first, then lower group index for exact ties.
-    for (int width = 2; width <= sort_len; width <<= 1) {
+    // Padding already has the lowest priority, so only sort the smallest
+    // power of two covering the live prefix.
+    int live_len = 1;
+    while (live_len < valid_topk) live_len <<= 1;
+    for (int width = 2; width <= live_len; width <<= 1) {
         for (int stride = width >> 1; stride > 0; stride >>= 1) {
-            for (int i = tid; i < sort_len; i += blockDim.x) {
+            for (int i = tid; i < live_len; i += blockDim.x) {
                 const int partner = i ^ stride;
                 if (partner > i) {
                     const bool ascending = (i & width) == 0;
@@ -226,9 +230,11 @@ __global__ void fast_topk_radix_kernel(
         ? seq_len
         : max(0, min(seq_len, (int)((positions[batch_idx] + 1) / compress_ratio)));
     const int effective_topk = min(topk, valid_len);
-    if (valid_len == 0) {
-        for (int i = tid; i < topk; i += TOPK_NUM_THREADS)
-            batch_out[i] = 0;
+    // All visible groups fit. The following sort still establishes the
+    // same score order (including the index tie-break) as radix selection.
+    if (positions && valid_len <= topk) {
+        for (int i = tid; i < valid_len; i += TOPK_NUM_THREADS)
+            batch_out[i] = i;
         return;
     }
 

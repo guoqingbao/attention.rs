@@ -4,7 +4,7 @@
  *
  * This kernel performs efficient sampling from logits by:
  *  - Stage A: Tiled local top-k extraction per vocabulary chunk
- *  - Stage B: Global top-k merge, softmax, top-p filtering, and sampling
+ *  - Stage B: Parallel top-k reduction, softmax, top-p filtering, and sampling
  * Uses Philox RNG for deterministic, reproducible sampling across runs.
  * Supports float32, float16, and bfloat16 input logits.
  *
@@ -12,7 +12,7 @@
  * https://github.com/guoqingbao/attention.rs/tree/main/src/kernels/src/gpu_sampling.cu
  *
  * @details
- * - Two-stage algorithm: local top-k per tile, then global merge and sample.
+ * - Hierarchical selection followed by one sampling block per row.
  * - Supports top-k values of 32, 64, 128, or 256 via template instantiation.
  * - Uses CUB block radix sort for efficient in-block sorting.
  * - Temperature scaling and top-p (nucleus) sampling within top-k.
@@ -82,137 +82,48 @@ static __device__ __forceinline__ float u01_from_u32(uint32_t x) {
   return ((float)x + 0.5f) * (1.0f / 4294967296.0f);
 }
 
+// Each pass reduces groups of 1024 to K. Subsequent passes carry the
+// original vocabulary IDs, so no block has to serially merge a whole row.
+// CUB's input is blocked. Keep it in vocabulary order for stable ties and
+// request striped output so lane t holds rank t, not rank t * ITEMS.
+constexpr int THREADS = 256;
+constexpr int ITEMS = 4;
+constexpr int CHUNK = THREADS * ITEMS;
+
+template<int K, typename T>
+__global__ void select_tiles(const T* values, const int* ids, int width,
+                             float inv_temp, float* out_vals, int* out_ids) {
+  const int base = blockIdx.x * CHUNK + threadIdx.x * ITEMS;
+  const size_t row = (size_t)blockIdx.y * width;
+  float v[ITEMS];
+  int i[ITEMS];
+  #pragma unroll
+  for (int j = 0; j < ITEMS; ++j) {
+    const int col = base + j;
+    v[j] = col < width ? to_float(values[row + col]) * inv_temp : -CUDART_INF_F;
+    i[j] = col < width ? (ids ? ids[row + col] : col) : -1;
+  }
+  using Sort = cub::BlockRadixSort<float, THREADS, ITEMS, int>;
+  __shared__ typename Sort::TempStorage temp;
+  Sort(temp).SortDescendingBlockedToStriped(v, i);
+  if (threadIdx.x < K) {
+    const size_t dst = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * K + threadIdx.x;
+    out_vals[dst] = v[0];
+    out_ids[dst] = i[0];
+  }
+}
+
 template<int K>
-static __device__ __forceinline__ void merge_topk_desc_safe(
-    const float* aV, const int* aI, // sorted desc, len K
-    const float* bV, const int* bI, // sorted desc, len K
-    float* outV, int* outI          // sorted desc, len K
-) {
-  int ia = 0, ib = 0;
-  #pragma unroll
-  for (int t = 0; t < K; ++t) {
-    float va = (ia < K) ? aV[ia] : -CUDART_INF_F;
-    float vb = (ib < K) ? bV[ib] : -CUDART_INF_F;
-    bool take_b = (vb > va);
-    outV[t] = take_b ? vb : va;
-    outI[t] = take_b ? bI[ib] : aI[ia];
-    if (take_b) ib++; else ia++;
-  }
-}
-
-// ---------------- Stage A: tiled local topK per (batch, tile) ----------------
-//
-// One block handles one tile of the vocab for one batch element.
-// It sorts a CHUNK of logits within the block (descending) and writes top-K.
-// Template parameter T: input logit type (float, __half, __nv_bfloat16)
-template<int K, int BLOCK_THREADS, int ITEMS_PER_THREAD, typename T>
-__global__ void stageA_local_topk(
-    const T* __restrict__ logits, // [B,V]
-    int B, int V,
-    float temperature,
-    int tiles_per_row,                // number of tiles along vocab
-    float* __restrict__ out_vals,      // [B, tiles, K]
-    int* __restrict__ out_idx          // [B, tiles, K]
-) {
-  int b = blockIdx.x;
-  int tile = blockIdx.y;
-  if (b >= B) return;
-
-  constexpr int CHUNK = BLOCK_THREADS * ITEMS_PER_THREAD;
-  int base = tile * CHUNK;
-
-  const T* row = logits + (size_t)b * (size_t)V;
-
-  float invT = (temperature > 1e-6f) ? (1.0f / temperature) : 1e6f;
-
-  float v[ITEMS_PER_THREAD];
-  int   i[ITEMS_PER_THREAD];
-
-  #pragma unroll
-  for (int it = 0; it < ITEMS_PER_THREAD; ++it) {
-    int idx = base + threadIdx.x + it * BLOCK_THREADS;
-    if (idx < V) {
-      v[it] = to_float(row[idx]) * invT;
-      i[it] = idx;
-    } else {
-      v[it] = -CUDART_INF_F;
-      i[it] = -1;
-    }
-  }
-
-  using BlockSort = cub::BlockRadixSort<float, BLOCK_THREADS, ITEMS_PER_THREAD, int>;
-  __shared__ typename BlockSort::TempStorage temp;
-  BlockSort(temp).SortDescending(v, i);
-  __syncthreads();
-
-  // Write out the first K ranks from the sorted block.
-  // Rank = threadIdx.x + it*BLOCK_THREADS
-  int out_base = (b * tiles_per_row + tile) * K;
-
-  #pragma unroll
-  for (int it = 0; it < ITEMS_PER_THREAD; ++it) {
-    int rank = threadIdx.x + it * BLOCK_THREADS;
-    if (rank < K) {
-      out_vals[out_base + rank] = v[it];
-      out_idx[out_base + rank]  = i[it];
-    }
-  }
-}
-
-// ---------------- Stage B: reduce tiles -> global topK -> softmax -> top-p -> sample ----------------
-//
-// One block per batch element.
-// Merges (tiles_per_row) lists of K candidates into one global K.
-// Then samples.
-template<int K, int BLOCK_THREADS>
-__global__ void stageB_reduce_and_sample(
-    int B,
-    int tiles_per_row,
-    const float* __restrict__ tile_vals, // [B, tiles, K] sorted desc per tile
-    const int* __restrict__ tile_idx,    // [B, tiles, K]
-    float top_p,
-    int top_k,
-    uint64_t seed,
-    uint64_t token_pos,
-    int* __restrict__ out_tokens         // [B]
-) {
-  int b = blockIdx.x;
-  if (b >= B) return;
-  int tid = threadIdx.x;
-
+__global__ void sample_sorted(const float* values, const int* ids,
+                              float top_p, int top_k, uint64_t seed,
+                              uint64_t token_pos, int* out_tokens) {
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
   __shared__ float topv[K];
-  __shared__ int   topi[K];
-  __shared__ float tmpv[K];
-  __shared__ int   tmpi[K];
-
-  // init with -inf
-  for (int t = tid; t < K; t += BLOCK_THREADS) {
-    topv[t] = -CUDART_INF_F;
-    topi[t] = -1;
-  }
+  __shared__ int topi[K];
+  topv[tid] = values[b * K + tid];
+  topi[tid] = ids[b * K + tid];
   __syncthreads();
-
-  // Sequentially merge each tile's topK into running topK.
-  // K is small (32/64/128/256), tiles_per_row is modest; this is fast in practice.
-  for (int tile = 0; tile < tiles_per_row; ++tile) {
-    const int base = (b * tiles_per_row + tile) * K;
-
-    // Load tile candidates into tmp (shared)
-    for (int t = tid; t < K; t += BLOCK_THREADS) {
-      tmpv[t] = tile_vals[base + t];
-      tmpi[t] = tile_idx [base + t];
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-      float outV[K];
-      int   outI[K];
-      merge_topk_desc_safe<K>(topv, topi, tmpv, tmpi, outV, outI);
-      #pragma unroll
-      for (int t = 0; t < K; ++t) { topv[t] = outV[t]; topi[t] = outI[t]; }
-    }
-    __syncthreads();
-  }
 
   int k_eff = top_k > 0 ? (top_k < K ? top_k : K) : K;
   if (k_eff < 1) k_eff = 1;
@@ -282,46 +193,30 @@ void gpu_topk_topp_sample(
     const SamplerParams& p,
     cudaStream_t stream
 ) {
-  // Best-practice defaults:
-  // - 256 threads is a good balance for scanning vocab.
-  // - ITEMS_PER_THREAD controls chunk size. 4 is safe; 8 may be faster on some GPUs.
-  constexpr int BLOCK_THREADS = 256;
-  constexpr int ITEMS_PER_THREAD = 4;
-  constexpr int CHUNK = BLOCK_THREADS * ITEMS_PER_THREAD;
-
-  // tiles along vocab; ensure at least 1
   int tiles = (p.V + CHUNK - 1) / CHUNK;
-
-  // Allocate intermediate buffers: [B, tiles, K]
-  // In production, allocate once and reuse.
-  // For now, consistent with user request, we allocate here.
-  float* tile_vals_d = nullptr;
-  int*   tile_idx_d  = nullptr;
-
-  size_t vals_bytes = (size_t)p.B * (size_t)tiles * (size_t)K * sizeof(float);
-  size_t idx_bytes  = (size_t)p.B * (size_t)tiles * (size_t)K * sizeof(int);
-
-  CUDA_CHECK(cudaMallocAsync(&tile_vals_d, vals_bytes, stream));
-  CUDA_CHECK(cudaMallocAsync(&tile_idx_d,  idx_bytes,  stream));
-
-  // Stage A: grid = (B, tiles)
-  dim3 gridA(p.B, tiles, 1);
-  dim3 blockA(BLOCK_THREADS, 1, 1);
-  stageA_local_topk<K, BLOCK_THREADS, ITEMS_PER_THREAD, T>
-      <<<gridA, blockA, 0, stream>>>(
-          logits_d, p.B, p.V, p.temperature, tiles, tile_vals_d, tile_idx_d);
-
-  // Stage B: one block per batch element
-  dim3 gridB(p.B, 1, 1);
-  dim3 blockB(256, 1, 1);
-  stageB_reduce_and_sample<K, 256>
-      <<<gridB, blockB, 0, stream>>>(
-          p.B, tiles, tile_vals_d, tile_idx_d, p.top_p, p.top_k, p.seed, p.token_pos, out_tokens_d);
-
+  // Ping-pong between the first and second pass capacities. A single
+  // stream-ordered allocation holds both values and indices.
+  const size_t first = (size_t)p.B * tiles * K;
+  const size_t second = tiles > 1 ? (size_t)p.B * ((tiles * K + CHUNK - 1) / CHUNK) * K : 0;
+  float* scratch;
+  CUDA_CHECK(cudaMallocAsync(&scratch, (first + second) * (sizeof(float) + sizeof(int)), stream));
+  int* indices = reinterpret_cast<int*>(scratch + first + second);
+  const float inv_temp = p.temperature > 1e-6f ? 1.f / p.temperature : 1e6f;
+  select_tiles<K><<<dim3(tiles, p.B), THREADS, 0, stream>>>(
+      logits_d, nullptr, p.V, inv_temp, scratch, indices);
+  size_t src = 0;
+  while (tiles > 1) {
+    const int width = tiles * K;
+    tiles = (width + CHUNK - 1) / CHUNK;
+    const size_t dst = src == 0 ? first : 0;
+    select_tiles<K><<<dim3(tiles, p.B), THREADS, 0, stream>>>(
+        scratch + src, indices + src, width, 1.f, scratch + dst, indices + dst);
+    src = dst;
+  }
+  sample_sorted<K><<<p.B, K, 0, stream>>>(scratch + src, indices + src,
+      p.top_p, p.top_k, p.seed, p.token_pos, out_tokens_d);
   CUDA_CHECK(cudaGetLastError());
-
-  CUDA_CHECK(cudaFreeAsync(tile_vals_d, stream));
-  CUDA_CHECK(cudaFreeAsync(tile_idx_d,  stream));
+  CUDA_CHECK(cudaFreeAsync(scratch, stream));
 }
 
 // Explicit instantiations for float

@@ -2596,11 +2596,11 @@ extern "C" void gated_delta_rule_recurrence_varlen_bf16(
 // q/k have num_k_heads, v/g/beta/state/out have num_v_heads.
 // Each v_head maps to k_head via: k_head = v_head / kv_group_size.
 // Fuses the q_scale multiplication to avoid separate kernel launch.
-// Uses shared memory double buffering for q/k with k cached in registers.
-// Grid:  (v_dim / WARPS_PER_BLOCK, batch * num_v_heads)  Block: (32, WARPS_PER_BLOCK)
+// Each warp owns COLS value columns, with one lane per K shard.
+// Grid: (ceil(v_dim / (COLS * WARPS_PER_BLOCK)), batch * num_v_heads).
 // =============================================================================
 
-template <typename T, int BK, int WARPS_PER_BLOCK>
+template <typename T, int BK, int WARPS_PER_BLOCK, int COLS = 1>
 __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
     const T* __restrict__ q,          // [total_tokens, num_k_heads, k_dim]
     const T* __restrict__ k,          // [total_tokens, num_k_heads, k_dim]
@@ -2621,7 +2621,11 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
     const int seq_head = blockIdx.y;
     const int lane = threadIdx.x;
     const int warp_id = threadIdx.y;
-    const int v_idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    // Process adjacent value columns independently to reuse each Q/K
+    // read and overlap the warp reductions without reassociating them.
+    constexpr int tile = WARPS_PER_BLOCK * COLS;
+    static_assert(tile <= GDN_WARP_SIZE && BK % GDN_WARP_SIZE == 0);
+    const int v_idx = blockIdx.x * tile + warp_id * COLS;
     if (seq_head >= batch * num_v_heads) return;
 
     const int seq_idx = seq_head / num_v_heads;
@@ -2651,7 +2655,7 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
     // pair and the value columns needed by all warps in this block.
     constexpr int steps = WARPS_PER_BLOCK;
     __shared__ float q_buf[steps][BK], k_buf[steps][BK];
-    __shared__ float scalars[steps][2], values[steps][WARPS_PER_BLOCK];
+    __shared__ float scalars[steps][2], values[steps][tile];
 
     const bool v_valid = (v_idx < v_dim);
 
@@ -2659,12 +2663,14 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
         state + ((slot * num_v_heads + v_head_idx) * k_dim * v_dim) : nullptr;
 
     constexpr int ROWS_PER_LANE = (BK + GDN_WARP_SIZE - 1) / GDN_WARP_SIZE;
-    float s_shard[ROWS_PER_LANE];
+    float s_shard[COLS][ROWS_PER_LANE];
     if (v_valid) {
 #pragma unroll
         for (int r = 0; r < ROWS_PER_LANE; ++r) {
             const int k_idx = r * GDN_WARP_SIZE + lane;
-            s_shard[r] = (k_idx < k_dim) ? state_head[k_idx * v_dim + v_idx] : 0.0f;
+#pragma unroll
+            for (int c = 0; c < COLS; ++c)
+                s_shard[c][r] = state_head[k_idx * v_dim + v_idx + c];
         }
     }
 
@@ -2676,8 +2682,8 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
                 q_buf[warp_id][j] = to_float(q_base[token * token_stride_qk + j]) * q_scale;
                 k_buf[warp_id][j] = to_float(k_base[token * token_stride_qk + j]);
             }
-            const int col = blockIdx.x * WARPS_PER_BLOCK + lane;
-            if (lane < WARPS_PER_BLOCK && col < v_dim)
+            const int col = blockIdx.x * tile + lane;
+            if (lane < tile && col < v_dim)
                 values[warp_id][lane] = to_float(v_base[token * token_stride_v + col]);
             if (lane == 0) {
                 scalars[warp_id][0] = expf(g_base[token * token_stride_g]);
@@ -2693,36 +2699,39 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
             const float decay = scalars[cur][0];
             const float beta_t = scalars[cur][1];
 
-            float kv_partial = 0.0f;
 #pragma unroll
-            for (int r = 0; r < ROWS_PER_LANE; ++r) {
-                const int k_idx = r * GDN_WARP_SIZE + lane;
-                s_shard[r] *= decay;
-                kv_partial = __fmaf_rn(s_shard[r], k_buf[cur][k_idx], kv_partial);
-            }
-            const float kv_mem = warp_reduce_sum(kv_partial);
-            const float delta = (values[cur][warp_id] - kv_mem) * beta_t;
-
-            float y_partial = 0.0f;
-#pragma unroll
-            for (int r = 0; r < ROWS_PER_LANE; ++r) {
-                const int k_idx = r * GDN_WARP_SIZE + lane;
-                s_shard[r] = __fmaf_rn(k_buf[cur][k_idx], delta, s_shard[r]);
-                y_partial = __fmaf_rn(s_shard[r], q_buf[cur][k_idx], y_partial);
-            }
-            const float y_t = warp_reduce_sum(y_partial);
-
-            if (lane == 0) {
-                out_base[t * token_stride_v + v_idx] = from_float<T>(y_t);
-            }
-            if (state_snapshots != nullptr) {
-                float* snapshot_head = state_snapshots +
-                    (((start + t) * num_v_heads + v_head_idx) * k_dim * v_dim);
+            for (int c = 0; c < COLS; ++c) {
+                float kv_partial = 0.0f;
 #pragma unroll
                 for (int r = 0; r < ROWS_PER_LANE; ++r) {
                     const int k_idx = r * GDN_WARP_SIZE + lane;
-                    if (k_idx < k_dim) {
-                        snapshot_head[k_idx * v_dim + v_idx] = s_shard[r];
+                    s_shard[c][r] *= decay;
+                    kv_partial = __fmaf_rn(s_shard[c][r], k_buf[cur][k_idx], kv_partial);
+                }
+                const float kv_mem = warp_reduce_sum(kv_partial);
+                const float delta = (values[cur][warp_id * COLS + c] - kv_mem) * beta_t;
+
+                float y_partial = 0.0f;
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_LANE; ++r) {
+                    const int k_idx = r * GDN_WARP_SIZE + lane;
+                    s_shard[c][r] = __fmaf_rn(k_buf[cur][k_idx], delta, s_shard[c][r]);
+                    y_partial = __fmaf_rn(s_shard[c][r], q_buf[cur][k_idx], y_partial);
+                }
+                const float y_t = warp_reduce_sum(y_partial);
+
+                if (lane == 0) {
+                    out_base[t * token_stride_v + v_idx + c] = from_float<T>(y_t);
+                }
+                if (state_snapshots != nullptr) {
+                    float* snapshot_head = state_snapshots +
+                        (((start + t) * num_v_heads + v_head_idx) * k_dim * v_dim);
+#pragma unroll
+                    for (int r = 0; r < ROWS_PER_LANE; ++r) {
+                        const int k_idx = r * GDN_WARP_SIZE + lane;
+                        if (k_idx < k_dim) {
+                            snapshot_head[k_idx * v_dim + v_idx + c] = s_shard[c][r];
+                        }
                     }
                 }
             }
@@ -2735,9 +2744,9 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
 #pragma unroll
         for (int r = 0; r < ROWS_PER_LANE; ++r) {
             const int k_idx = r * GDN_WARP_SIZE + lane;
-            if (k_idx < k_dim) {
-                state_head[k_idx * v_dim + v_idx] = s_shard[r];
-            }
+#pragma unroll
+            for (int c = 0; c < COLS; ++c)
+                state_head[k_idx * v_dim + v_idx + c] = s_shard[c][r];
         }
     }
 }
@@ -2750,7 +2759,23 @@ void launch_gated_delta_rule_recurrence_varlen_gqa(
     int batch, int num_v_heads, int num_k_heads, int k_dim, int v_dim,
     float q_scale, cudaStream_t stream) {
 
-    if (k_dim == 128) {
+    if (k_dim == 128 && v_dim == 128 && !state_snapshots && batch * num_v_heads >= 32) {
+        // Leave enough independent blocks for small batches. Both shapes
+        // divide v_dim exactly, so a warp never owns a partial column group.
+        constexpr int warps = 8;
+        dim3 block(GDN_WARP_SIZE, warps);
+        if (batch * num_v_heads < 64) {
+            dim3 grid(128 / (warps * 2), batch * num_v_heads);
+            gated_delta_rule_recurrence_varlen_gqa_kernel<T, 128, warps, 2><<<grid, block, 0, stream>>>(
+                q, k, v, g, beta, state, slots, out, nullptr, cu_seqlens,
+                batch, num_v_heads, num_k_heads, k_dim, v_dim, q_scale);
+        } else {
+            dim3 grid(128 / (warps * 4), batch * num_v_heads);
+            gated_delta_rule_recurrence_varlen_gqa_kernel<T, 128, warps, 4><<<grid, block, 0, stream>>>(
+                q, k, v, g, beta, state, slots, out, nullptr, cu_seqlens,
+                batch, num_v_heads, num_k_heads, k_dim, v_dim, q_scale);
+        }
+    } else if (k_dim == 128) {
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int BK = 128;
         dim3 grid((v_dim + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, batch * num_v_heads);
