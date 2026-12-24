@@ -4672,6 +4672,15 @@ extern "C" {
         output: *mut c_void,
         stream: i64,
     ) -> c_int;
+    pub fn qwen4_hc_decode(
+        normed: *const c_void,
+        packed: *const c_void,
+        up: *const c_void,
+        down: *mut c_void,
+        inject: *mut c_void,
+        mixed: *mut c_void,
+        stream: i64,
+    ) -> c_int;
     pub fn qwen4_hc_group_norm(
         input: *const c_void,
         weight: *const c_void,

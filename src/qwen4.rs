@@ -238,20 +238,40 @@ pub fn hc_read_grouped(
             stream,
         ))?;
     }
-    let packed = normed.matmul(&packed_down.t()?)?;
     let down = unsafe { Tensor::empty_((tokens, rank), dtype, device) }?;
     let inject = (down_rows != rank)
         .then(|| unsafe { Tensor::empty_((tokens, hc), dtype, device) })
         .transpose()?;
+    let mixed = unsafe { Tensor::empty_((tokens, hidden), dtype, device) }?;
+    let inject_ptr = inject
+        .as_ref()
+        .map(get_cuda_ptr_mut)
+        .transpose()?
+        .unwrap_or(std::ptr::null_mut());
+    if (tokens, hc, hidden, rank) == (1, 4, 2048, 256)
+        && dtype == DType::BF16
+        && packed_down.layout().start_offset() % 8 == 0
+        && up.layout().start_offset() % 8 == 0
+    {
+        unsafe {
+            check(ffi::qwen4_hc_decode(
+                get_cuda_ptr(&normed)?,
+                get_cuda_ptr(packed_down)?,
+                get_cuda_ptr(up)?,
+                get_cuda_ptr_mut(&down)?,
+                inject_ptr,
+                get_cuda_ptr_mut(&mixed)?,
+                stream,
+            ))?;
+        }
+        return Ok((mixed, inject));
+    }
+    let packed = normed.matmul(&packed_down.t()?)?;
     unsafe {
         check(ffi::qwen4_hc_activate(
             get_cuda_ptr(&packed)?,
             get_cuda_ptr_mut(&down)?,
-            inject
-                .as_ref()
-                .map(get_cuda_ptr_mut)
-                .transpose()?
-                .unwrap_or(std::ptr::null_mut()),
+            inject_ptr,
             tokens as i32,
             hc as i32,
             rank as i32,
@@ -260,7 +280,6 @@ pub fn hc_read_grouped(
         ))?;
     }
     let logits = down.matmul(&up.t()?)?;
-    let mixed = unsafe { Tensor::empty_((tokens, hidden), dtype, device) }?;
     unsafe {
         check(ffi::qwen4_hc_mix(
             get_cuda_ptr(&normed)?,
@@ -1651,7 +1670,7 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
         let norm = Tensor::rand(-0.25f32, 0.25, width, &dev)?.to_dtype(dtype)?;
         let down = Tensor::rand(-0.01f32, 0.01, (rank + hc, width), &dev)?.to_dtype(dtype)?;
         let up = Tensor::rand(-0.1f32, 0.1, (width, rank), &dev)?.to_dtype(dtype)?;
-        for (tokens, combine) in [(1, true), (9, true), (3, false)] {
+        for (tokens, combine) in [(1, true), (1, false), (9, true), (3, false)] {
             let x = Tensor::rand(-2f32, 2., (tokens, width), &dev)?.to_dtype(dtype)?;
             let packed = down.narrow(0, 0, if combine { rank + hc } else { rank })?;
             let (mixed, gates) = hc_read_grouped(&x, &norm, &packed, &up, hc, 1e-6)?;

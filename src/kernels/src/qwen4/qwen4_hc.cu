@@ -592,3 +592,52 @@ extern "C" int qwen4_shared_decode(const BF* input, const BF* gate, const BF* up
     shared_down<<<512, 128, 0, stream>>>(mid, down, output);
     return cudaGetLastError();
 }
+
+// Decode for four 2048-wide residual streams and a rank-256 mixer.
+// Retain BF16 boundaries after projections, sigmoid, product and branch sum.
+namespace {
+__global__ void hc_down_decode(const BF* normed, const BF* packed, BF* down, BF* inject) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    float value = shared_dot<8192, 256>(normed, packed + row * 8192, tid);
+    __shared__ float partial[8];
+    if (tid % 32 == 0) partial[tid / 32] = value;
+    __syncthreads();
+    if (tid < 32) {
+        value = tid < 8 ? partial[tid] : 0.f;
+        #pragma unroll
+        for (int i = 4; i; i >>= 1) value += __shfl_down_sync(0xffffffff, value, i);
+        if (!tid) {
+            float x = hc_to_f32(__float2bfloat16(value)) * .25f;
+            float denom = 1.f + expf(-x);
+            if (row < 256) down[row] = __float2bfloat16(x / denom);
+            else inject[row - 256] = __float2bfloat16(2.f / denom);
+        }
+    }
+}
+
+// Each warp owns one output feature across all four branches.
+__global__ void hc_up_decode(const BF* normed, const BF* down, const BF* up, BF* mixed) {
+    const int col = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    float sum = 0.f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const int row = h * 2048 + col;
+        float dot = shared_dot<256, 32>(down, up + row * 256, lane);
+        if (!lane) {
+            float logit = hc_to_f32(__float2bfloat16(dot));
+            BF gate = __float2bfloat16(1.f / (1.f + expf(-logit)));
+            sum += hc_to_f32(__float2bfloat16(hc_to_f32(normed[row]) * hc_to_f32(gate)));
+        }
+    }
+    if (!lane) mixed[col] = __float2bfloat16(hc_to_f32(__float2bfloat16(sum)) * .25f);
+}
+} // namespace
+
+extern "C" int qwen4_hc_decode(const BF* normed, const BF* packed, const BF* up,
+    BF* down, BF* inject, BF* mixed, cudaStream_t stream) {
+    hc_down_decode<<<inject ? 260 : 256, 256, 0, stream>>>(normed, packed, down, inject);
+    hc_up_decode<<<512, 128, 0, stream>>>(normed, down, up, mixed);
+    return cudaGetLastError();
+}
