@@ -72,7 +72,9 @@ impl Sampler {
         match dtype {
             DType::F32 => {
                 let logits_ptr = match &cuda_storage.slice {
-                    CudaStorageSlice::F32(inp) => *inp.device_ptr() as *const f32,
+                    CudaStorageSlice::F32(inp) => {
+                        *inp.slice(logits.layout().start_offset()..).device_ptr() as *const f32
+                    }
                     _ => candle_core::bail!("Dtype mismatch: expected F32 storage"),
                 };
                 unsafe {
@@ -92,7 +94,10 @@ impl Sampler {
             }
             DType::F16 => {
                 let logits_ptr = match &cuda_storage.slice {
-                    CudaStorageSlice::F16(inp) => *inp.device_ptr() as *const core::ffi::c_void,
+                    CudaStorageSlice::F16(inp) => {
+                        *inp.slice(logits.layout().start_offset()..).device_ptr()
+                            as *const core::ffi::c_void
+                    }
                     _ => candle_core::bail!("Dtype mismatch: expected F16 storage"),
                 };
                 unsafe {
@@ -112,7 +117,10 @@ impl Sampler {
             }
             DType::BF16 => {
                 let logits_ptr = match &cuda_storage.slice {
-                    CudaStorageSlice::BF16(inp) => *inp.device_ptr() as *const core::ffi::c_void,
+                    CudaStorageSlice::BF16(inp) => {
+                        *inp.slice(logits.layout().start_offset()..).device_ptr()
+                            as *const core::ffi::c_void
+                    }
                     _ => candle_core::bail!("Dtype mismatch: expected BF16 storage"),
                 };
                 unsafe {

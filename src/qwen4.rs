@@ -491,7 +491,7 @@ pub fn qsa_gather_groups(cache: &Tensor, sources: &Tensor, head_dim: usize) -> R
 /// Fused, graph-capturable decode-time QSA scoring from paged compressed keys.
 /// The fixed launch covers the page-table capacity, while the device position
 /// masks groups beyond the live context. Eager and CUDA-graph decode use this
-/// same path.
+/// same path. Query row i uses position[i] and page table sequence_index + i.
 #[cfg(feature = "cuda")]
 pub fn qsa_select_decode_paged(
     query: &Tensor,
@@ -508,15 +508,17 @@ pub fn qsa_select_decode_paged(
     let page_size = groups_per_page
         .checked_mul(compress_ratio)
         .ok_or_else(|| candle_core::Error::Msg("QSA page size overflow".into()))?;
-    if rows != 1
+    if rows == 0
+        || rows > 65535
         || n_heads == 0
         || n_heads > 4
         || head_dim == 0
         || head_dim > 128
         || cache_head_dim != head_dim
         || compress_ratio == 0
-        || sequence_index >= num_sequences
-        || position.dim(0)? != 1
+        || rows > num_sequences.saturating_sub(sequence_index)
+        || !block_tables.device().same_device(query.device())
+        || position.dims() != [rows]
         || position.dtype() != DType::I64
         || !position.device().same_device(query.device())
     {
@@ -540,7 +542,7 @@ pub fn qsa_select_decode_paged(
         .ok_or_else(|| candle_core::Error::Msg("QSA score capacity overflow".into()))?;
     let output_width = topk.min(group_capacity);
     if output_width == 0 {
-        return Tensor::zeros((1, 1), DType::U32, query.device());
+        return Tensor::zeros((rows, 1), DType::U32, query.device());
     }
 
     let query = query.contiguous()?;
@@ -551,7 +553,7 @@ pub fn qsa_select_decode_paged(
     } else {
         block_tables.to_dtype(DType::U32)?.contiguous()?
     };
-    let scores = Tensor::zeros((1, group_capacity), DType::F32, query.device())?;
+    let scores = Tensor::zeros((rows, group_capacity), DType::F32, query.device())?;
     let dtype = dtype_code(query.dtype())?;
     let stream = get_cuda_stream(query.device())?;
     let ret = unsafe {
@@ -561,6 +563,7 @@ pub fn qsa_select_decode_paged(
             get_cuda_ptr(&block_tables)? as *const i32,
             get_cuda_i64_ptr(&position)?,
             get_cuda_ptr_mut(&scores)? as *mut f32,
+            rows as i32,
             group_capacity as i32,
             sequence_index as i32,
             max_pages as i32,

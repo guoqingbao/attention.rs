@@ -1893,5 +1893,8 @@ impl PagedAttention {
     }
 }
 
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_batch_tests;
+
 #[cfg(all(test, feature = "metal"))]
 mod metal_tests;

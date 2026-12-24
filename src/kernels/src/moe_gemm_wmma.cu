@@ -538,45 +538,53 @@ extern "C" void moe_gemm_wmma(
     }
 }
 
-// A 64x64 output tile reuses each activation and dequantized weight across
-// four 16x16 fragments. One 64x64 K step stays within a 128x128 scale block.
-template<typename T>
-__global__ void moe_fp8_prefill_128(
+// One expert, 64 output columns, and 16/32/64 routed rows. With sparse
+// routing the four warps cover columns independently, avoiding the full
+// 64-row activation tile. Dequantization and WMMA reduction order match
+// the general grouped path.
+template<typename T, int M>
+__global__ void moe_fp8_grouped_128(
     const T* __restrict__ input, const uint8_t* __restrict__ weights,
     const float* __restrict__ scales, const int* __restrict__ ids,
     const int* __restrict__ offsets, const float* __restrict__ routing,
     T* __restrict__ output, int topk, int n, int k) {
     constexpr int tile = 64, stride = tile + 8;
-    const int expert = blockIdx.x;
+    const int expert = blockIdx.y;
     const int first = offsets[expert], end = offsets[expert + 1];
-    const int col = blockIdx.y * tile;
+    const int col = blockIdx.x * tile;
     const int tid = threadIdx.x;
-    const int wm = (tid / 64) * 32, wn = ((tid / 32) % 2) * 32;
-    __shared__ __align__(32) T a[tile][stride], b[tile][stride];
-    __shared__ __align__(32) float c[tile][tile];
-    __shared__ int rows[tile];
+    constexpr int mi = M == 16 ? 1 : 2;
+    constexpr int nj = M == 64 ? 2 : 1;
+    const int wm = M == 64 ? (tid / 64) * 32 : 0;
+    const int wn = (tid / 32) % (4 / nj) * (nj * 16);
+    __shared__ __align__(32) T a[M][stride], b[tile][stride];
+    __shared__ __align__(32) float c[M][tile];
+    __shared__ int rows[M];
     const auto* w = weights + ((size_t)expert * n + col) * k;
     const auto* scale_row = scales + ((size_t)expert * CEILDIV(n, 128) + col / 128) * CEILDIV(k, 128);
 
-    for (int base = first + blockIdx.z * tile; base < end; base += gridDim.z * tile) {
-        if (tid < tile) {
+    for (int base = first + blockIdx.z * M; base < end; base += gridDim.z * M) {
+        if (tid < M) {
             const int id = base + tid < end ? ids[base + tid] : 0;
             rows[tid] = routing ? id : id / topk;
         }
         __syncthreads();
-        fragment<accumulator,16,16,16,float> acc[2][2];
+        fragment<accumulator,16,16,16,float> acc[mi][nj];
         #pragma unroll
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < mi; ++i)
             #pragma unroll
-            for (int j = 0; j < 2; ++j) fill_fragment(acc[i][j], 0.f);
+            for (int j = 0; j < nj; ++j) fill_fragment(acc[i][j], 0.f);
 
         for (int kk = 0; kk < k; kk += tile) {
             const float scale = scale_row[kk / 128];
             #pragma unroll
             for (int i = tid; i < tile * tile / 8; i += 128) {
                 const int r = i / 8, d = i % 8 * 8;
-                *reinterpret_cast<uint4*>(&a[r][d]) =
-                    *reinterpret_cast<const uint4*>(input + (size_t)rows[r] * k + kk + d);
+                if (r < M) {
+                    *reinterpret_cast<uint4*>(&a[r][d]) = base + r < end
+                        ? *reinterpret_cast<const uint4*>(input + (size_t)rows[r] * k + kk + d)
+                        : make_uint4(0, 0, 0, 0);
+                }
                 const uint2 packed = *reinterpret_cast<const uint2*>(w + (size_t)r * k + kk + d);
                 if constexpr (std::is_same_v<T, half>) {
                     *reinterpret_cast<uint4*>(&b[r][d]) = vllm::fp8::scaled_convert<uint4, uint2>(packed, scale);
@@ -591,27 +599,28 @@ __global__ void moe_fp8_prefill_128(
             __syncthreads();
             #pragma unroll
             for (int d = 0; d < tile; d += 16) {
-                fragment<matrix_a,16,16,16,T,row_major> af[2];
-                fragment<matrix_b,16,16,16,T,col_major> bf[2];
+                fragment<matrix_a,16,16,16,T,row_major> af[mi];
+                fragment<matrix_b,16,16,16,T,col_major> bf[nj];
                 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < mi; ++i)
                     load_matrix_sync(af[i], &a[wm + i * 16][d], stride);
-                    load_matrix_sync(bf[i], &b[wn + i * 16][d], stride);
-                }
                 #pragma unroll
-                for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < nj; ++j)
+                    load_matrix_sync(bf[j], &b[wn + j * 16][d], stride);
+                #pragma unroll
+                for (int i = 0; i < mi; ++i)
                     #pragma unroll
-                    for (int j = 0; j < 2; ++j) mma_sync(acc[i][j], af[i], bf[j], acc[i][j]);
+                    for (int j = 0; j < nj; ++j) mma_sync(acc[i][j], af[i], bf[j], acc[i][j]);
             }
             __syncthreads();
         }
         #pragma unroll
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < mi; ++i)
             #pragma unroll
-            for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < nj; ++j)
                 store_matrix_sync(&c[wm + i * 16][wn + j * 16], acc[i][j], tile, mem_row_major);
         __syncthreads();
-        for (int i = tid; i < tile * tile; i += 128) {
+        for (int i = tid; i < M * tile; i += 128) {
             const int r = i / tile, d = i % tile;
             if (base + r >= end) break;
             const int id = ids[base + r];
@@ -645,23 +654,27 @@ extern "C" void moe_gemm_wmma_fp8(
 ) {
     g_calculate_expert_offsets(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
 
-    if (is_prefill && block_size_n == 128 && block_size_k == 128 &&
-        size_n % 64 == 0 && size_k % 64 == 0 && size_m >= num_experts * 32) {
-        const dim3 tiles(num_experts, size_n / 64, min(16, CEILDIV(size_m, (num_experts * 64))));
-        if (data_type == 0) {
-            moe_fp8_prefill_128<<<tiles, 128, 0, stream>>>(
-                static_cast<const half*>(input), weights, weight_scales, sorted_token_ids,
-                expert_offsets, topk_weights, static_cast<half*>(output), topk, size_n, size_k);
-            return;
-        }
+    if (block_size_n == 128 && block_size_k == 128 &&
+        size_n % 64 == 0 && size_k % 64 == 0) {
+        auto launch = [&](auto value, auto height) {
+            using T = decltype(value);
+            constexpr int M = decltype(height)::value;
+            const int splits = min(16, CEILDIV(size_m, (num_experts * M)));
+            const dim3 tiles(size_n / 64, num_experts, splits);
+            moe_fp8_grouped_128<T, M><<<tiles, 128, 0, stream>>>(
+                static_cast<const T*>(input), weights, weight_scales, sorted_token_ids,
+                expert_offsets, topk_weights, static_cast<T*>(output), topk, size_n, size_k);
+        };
+        auto dispatch = [&](auto value) {
+            if (size_m <= num_experts * 4) launch(value, std::integral_constant<int, 16>{});
+            else if (size_m < num_experts * 32) launch(value, std::integral_constant<int, 32>{});
+            else launch(value, std::integral_constant<int, 64>{});
+        };
+        if (data_type == 0) dispatch(half{});
 #ifndef NO_BF16_KERNEL
-        if (data_type == 1) {
-            moe_fp8_prefill_128<<<tiles, 128, 0, stream>>>(
-                static_cast<const nv_bfloat16*>(input), weights, weight_scales, sorted_token_ids,
-                expert_offsets, topk_weights, static_cast<nv_bfloat16*>(output), topk, size_n, size_k);
-            return;
-        }
+        else if (data_type == 1) dispatch(nv_bfloat16{});
 #endif
+        return;
     }
 
     int grid_n = CEILDIV(size_n, N_BLK);

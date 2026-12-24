@@ -4759,6 +4759,7 @@ extern "C" {
         block_tables: *const i32,
         positions: *const i64,
         scores: *mut f32,
+        rows: c_int,
         group_capacity: c_int,
         sequence_index: c_int,
         max_pages: c_int,
