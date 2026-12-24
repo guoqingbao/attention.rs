@@ -3577,6 +3577,32 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn gguf_single_token_routing_is_order_independent() -> candle_core::Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let experts = Tensor::from_slice(&[3u32, 7, 1, 0, 4, 6, 5, 2], (1, 8), &dev)?;
+        let slots = Tensor::arange(0u32, 8, &dev)?;
+        let (sorted, perm) = experts.flatten_all()?.sort_last_dim(true)?;
+        for (down, ty) in [(false, GgmlDType::Q4K), (true, GgmlDType::Q5K)] {
+            let w = Tensor::rand(-0.1f32, 0.1, (8, 64, 512), &dev)?;
+            let w = QTensor::quantize_on_device(&w, ty, &dev)?;
+            let x = Tensor::rand(-1f32, 1., (if down { 8 } else { 1 }, 512), &dev)?;
+            let scales = down
+                .then(|| Tensor::rand(0.05f32, 0.7, (1, 8), &dev))
+                .transpose()?;
+            let run = |ids, indices| {
+                super::moe_gemm_gguf(&x, &w, &scales, indices, ids, 8, false, DType::BF16)
+            };
+            let delta = (run(&experts, &slots)? - run(&sorted, &perm)?)?;
+            assert_eq!(delta.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn gguf_indexed_prefill_crosses_grid_y_limit() -> candle_core::Result<()> {
         use candle_core::quantized::{ggml_file::qtensor_from_ggml, GgmlDType};
         use candle_core::{DType, Device, Tensor};

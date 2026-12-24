@@ -4070,7 +4070,10 @@ fn sparse_attention_skips_holes_and_partial_warps() -> Result<()> {
     ids[66] = 2;
     let ids = Tensor::from_vec(ids, (2, 67), &dev)?;
     let out = sparse_attention(&q, &kv, &sink, &ids, 2, 2, 512, 3, 67, 1.)?;
-    let rows = out.to_dtype(DType::F32)?.flatten_from(1)?.to_vec2::<f32>()?;
+    let rows = out
+        .to_dtype(DType::F32)?
+        .flatten_from(1)?
+        .to_vec2::<f32>()?;
     // Uniform weights on three selected values and a zero-valued sink.
     assert!(rows[0].iter().all(|&x| x == 1.75));
     assert!(rows[1].iter().all(|&x| x == 0.));
@@ -4122,11 +4125,7 @@ fn routed_swiglu_matches_quantized_candle() -> Result<()> {
     let dev = Device::new_cuda(0)?;
     let x = Tensor::rand(-16f32, 16., (4, 6, 2048), &dev)?.to_dtype(DType::BF16)?;
     let x = x.narrow(0, 1, 3)?;
-    let weights = Tensor::from_vec(
-        [0f32, 0.15, 0.33, 0.7, 0.05, 1.].repeat(3),
-        (3, 6),
-        &dev,
-    )?;
+    let weights = Tensor::from_vec([0f32, 0.15, 0.33, 0.7, 0.05, 1.].repeat(3), (3, 6), &dev)?;
     let xf = x.to_dtype(DType::F32)?;
     let g = xf.narrow(2, 0, 1024)?.minimum(10f32)?;
     let u = xf.narrow(2, 1024, 1024)?.clamp(-10f32, 10f32)?;
