@@ -937,3 +937,34 @@ extern "C" void moe_gemv_wna16(
   }
 #endif
 }
+
+// Consecutive threads own adjacent hidden channels, avoiding strided
+// index reconstruction for each of the eight weighted expert outputs.
+template<class T>
+__global__ void sum_eight_experts(const T* in, T* out, int width, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const size_t base = (size_t)(i / width) * 7 * width + i;
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sum += float(in[base + (size_t)j * width]);
+    out[i] = T(sum);
+}
+
+extern "C" int moe_sum_eight(const void* input, void* output, int width, int count,
+                             int bf16, cudaStream_t stream) {
+    const int blocks = 1 + (count - 1) / 128;
+    if (bf16) {
+#ifndef NO_BF16_KERNEL
+        sum_eight_experts<<<blocks, 128, 0, stream>>>(
+            static_cast<const nv_bfloat16*>(input), static_cast<nv_bfloat16*>(output), width, count);
+#else
+        return cudaErrorNotSupported;
+#endif
+    } else {
+        sum_eight_experts<<<blocks, 128, 0, stream>>>(
+            static_cast<const float*>(input), static_cast<float*>(output), width, count);
+    }
+    return cudaGetLastError();
+}

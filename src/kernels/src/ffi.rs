@@ -1,6 +1,15 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
+    pub fn moe_sum_eight(
+        input: *const c_void,
+        output: *mut c_void,
+        width: c_int,
+        count: c_int,
+        bf16: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn call_reshape_and_cache(
         key: *const c_void,
         value: *const c_void,

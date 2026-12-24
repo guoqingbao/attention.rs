@@ -9,6 +9,83 @@ use candle_core::{Result, Tensor};
 #[cfg(feature = "cuda")]
 use kernels::ffi;
 
+/// Sum already weighted expert rows [tokens, topk, hidden] in routing order.
+pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::{DType, Storage};
+        let (tokens, topk, width) = rows.dims3()?;
+        let count = tokens.saturating_mul(width);
+        if rows.device().is_cuda()
+            && rows.is_contiguous()
+            && topk == 8
+            && (1..=i32::MAX as usize).contains(&count)
+            && matches!(rows.dtype(), DType::F32 | DType::BF16)
+        {
+            let ptr = |t: &Tensor| -> Result<*const core::ffi::c_void> {
+                let (storage, layout) = t.storage_and_layout();
+                let Storage::Cuda(c) = &*storage else {
+                    candle_core::bail!("expected CUDA storage")
+                };
+                let offset = layout.start_offset();
+                Ok(match t.dtype() {
+                    DType::F32 => *c.as_cuda_slice::<f32>()?.slice(offset..).device_ptr(),
+                    DType::BF16 => *c
+                        .as_cuda_slice::<half::bf16>()?
+                        .slice(offset..)
+                        .device_ptr(),
+                    _ => unreachable!(),
+                } as *const core::ffi::c_void)
+            };
+            // Every channel is written once, with FP32 accumulation for both types.
+            let out = unsafe { Tensor::empty_((tokens, width), rows.dtype(), rows.device()) }?;
+            let rc = unsafe {
+                ffi::moe_sum_eight(
+                    ptr(rows)?,
+                    ptr(&out)?.cast_mut(),
+                    width as i32,
+                    count as i32,
+                    (rows.dtype() == DType::BF16) as i32,
+                    *rows.device().as_cuda_device()?.cu_stream() as i64,
+                )
+            };
+            if rc != 0 {
+                candle_core::bail!("CUDA expert reduction failed: {rc}");
+            }
+            return Ok(out);
+        }
+    }
+    rows.sum(candle_core::D::Minus2)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn expert_sum_matches_strided_reduction() -> Result<()> {
+    use candle_core::{DType, Device};
+    let dev = Device::new_cuda(0)?;
+    for dtype in [DType::BF16, DType::F32] {
+        if dtype == DType::BF16
+            && crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
+        {
+            continue;
+        }
+        for (tokens, topk, width) in [(1, 8, 2048), (17, 8, 131), (3, 6, 128)] {
+            let rows = Tensor::rand(-1f32, 1., (tokens + 1, topk, width), &dev)?
+                .to_dtype(dtype)?
+                .narrow(0, 1, tokens)?;
+            let diff = (sum_experts(&rows)? - rows.sum(1)?)?;
+            assert_eq!(
+                diff.to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?,
+                0.
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(all(feature = "cuda", feature = "cutlass"), test))]
 fn pad_to(val: usize, align: usize) -> usize {
     (val + align - 1) / align * align
