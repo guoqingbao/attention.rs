@@ -448,6 +448,36 @@ extern "C" void fp8_matmul_f16(const __half *input, const uint8_t *weight,
   }
 }
 
+#ifndef NO_BF16_KERNEL
+// One warp per output channel. A warp consumes an entire 128-column
+// scale block in one iteration, with coalesced E4M3 and BF16 loads.
+__global__ void fp8_gemv_ue8m0(const __nv_bfloat16* __restrict__ input,
+                               const uint8_t* __restrict__ weight,
+                               const uint8_t* __restrict__ scales,
+                               __nv_bfloat16* __restrict__ output,
+                               int n, int k, int stride) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  if (row >= n) return;
+  const int lane = threadIdx.x % 32;
+  float sum = 0.f;
+  for (int col = lane * 4; col < k; col += 128) {
+    uint32_t bits = *reinterpret_cast<const uint32_t*>(weight + size_t(row) * k + col);
+    uint2 x = *reinterpret_cast<const uint2*>(input + col);
+    const float scale = attention_rs::e8m0::read_scale(scales, (row / 128) * stride + col / 128);
+    float2 a = vllm::fp8::fp8_pair_to_float2(bits);
+    float2 b = vllm::fp8::fp8_pair_to_float2(bits >> 16);
+    const auto* v = reinterpret_cast<const __nv_bfloat16*>(&x);
+    sum = fmaf(__bfloat162float(v[0]), a.x * scale, sum);
+    sum = fmaf(__bfloat162float(v[1]), a.y * scale, sum);
+    sum = fmaf(__bfloat162float(v[2]), b.x * scale, sum);
+    sum = fmaf(__bfloat162float(v[3]), b.y * scale, sum);
+  }
+  #pragma unroll
+  for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+  if (!lane) output[row] = __float2bfloat16(sum);
+}
+#endif
+
 extern "C" void fp8_matmul_bf16(const __nv_bfloat16 *input, const uint8_t *weight,
                         const void *weight_scale, __nv_bfloat16 *output, int M,
                         int N, int K, int scale_row_stride, int block_size_y,
@@ -456,6 +486,13 @@ extern "C" void fp8_matmul_bf16(const __nv_bfloat16 *input, const uint8_t *weigh
 #ifndef NO_BF16_KERNEL
   if (scale_dtype == 1) { // e8m0
     const uint8_t* ws = reinterpret_cast<const uint8_t*>(weight_scale);
+    if (M == 1 && block_size_x == 128 && block_size_y == 128 && K % 128 == 0 &&
+        reinterpret_cast<uintptr_t>(input) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(weight) % 4 == 0) {
+      fp8_gemv_ue8m0<<<CEILDIV(N, 4), 128, 0, stream>>>(
+          input, weight, ws, output, N, K, scale_row_stride);
+      return;
+    }
     if (M <= 32) {
       constexpr int BM = 8;
       constexpr int BN = 64;

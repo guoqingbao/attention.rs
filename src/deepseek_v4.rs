@@ -1488,7 +1488,8 @@ pub fn fp8_act_quant_nope_bf16(
             );
         }
         let seq_len = elems / (local_heads * head_dim);
-        let output = Tensor::zeros(x.shape(), DType::BF16, x.device())?;
+        // The kernel writes every non-rotary value and the copy below fills the tail.
+        let output = unsafe { Tensor::empty_(x.shape(), DType::BF16, x.device()) }?;
         // Preserve the rotary tail when this helper is used on attention
         // tensors.  MoE passes rotary_dim=0, so that hot path has no copy.
         if rotary_dim != 0 {

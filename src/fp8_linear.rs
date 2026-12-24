@@ -283,15 +283,8 @@ pub fn fp8_matmul_ue8m0(
     if input.dtype() != DType::BF16 || block_size != [128, 128] {
         candle_core::bail!("UE8M0 FP8 matmul requires BF16 input and 128x128 weight blocks");
     }
-    let input = if input.is_contiguous() {
-        input.clone()
-    } else {
-        input.contiguous()?
-    };
-    let (m, k) = input.dims2()?;
-    let quantized = Tensor::zeros((m, k), DType::BF16, input.device())?;
-    crate::deepseek_v4::copy_contiguous_into(&quantized, &input, 0)?;
-    crate::deepseek_v4::fp8_act_quant_nope_bf16_inplace(&quantized, m, k, 0, 128)?;
+    let (_, k) = input.dims2()?;
+    let quantized = crate::deepseek_v4::fp8_act_quant_nope_bf16(input, 1, k, 0, 128)?;
     fp8_matmul_fallback(&quantized, weight, weight_scale, block_size)
 }
 
@@ -1458,3 +1451,39 @@ mod grouped_gemm_pool {
 
 #[cfg(all(feature = "cuda", any(feature = "flashinfer", feature = "cutlass")))]
 use grouped_gemm_pool::get_grouped_gemm_scratch;
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn ue8m0_decode_matches_multirow_matmul() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    for (n, k) in [(131, 384), (512, 4096)] {
+        // Exact dyadic values so the reference dot products are representable in FP32.
+        let raw = (0..n * k)
+            .map(|i| [0x38u8, 0xb8, 0x30, 0x40, 0x00][(i * 7 + i / 83) % 5])
+            .collect::<Vec<_>>();
+        let w = Tensor::from_raw_buffer(&raw, DType::F8E4M3, &[n, k], &dev)?;
+        let shape = [n.div_ceil(128), k / 128];
+        let scales = (0..shape[0] * shape[1])
+            .map(|i| 124 + (i % 6) as u8)
+            .collect::<Vec<_>>();
+        let s = Tensor::from_raw_buffer(&scales, DType::F8E8M0, &shape, &dev)?;
+        let x = Tensor::from_vec(
+            (0..2 * k).map(|i| (i % 19) as f32 - 8.).collect::<Vec<_>>(),
+            (2, k),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let before = x.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        let expected = fp8_matmul_ue8m0(&x, &w, &s, &[128, 128])?;
+        let got = fp8_matmul_ue8m0(&x.narrow(0, 1, 1)?, &w, &s, &[128, 128])?;
+        assert_eq!(
+            got.to_dtype(DType::F32)?.to_vec2::<f32>()?[0],
+            expected.to_dtype(DType::F32)?.to_vec2::<f32>()?[1]
+        );
+        assert_eq!(before, x.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+    }
+    Ok(())
+}
