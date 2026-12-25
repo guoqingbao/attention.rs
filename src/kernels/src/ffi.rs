@@ -1,12 +1,14 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
-    pub fn moe_sum_eight(
+    pub fn moe_sum_experts(
         input: *const c_void,
         output: *mut c_void,
         width: c_int,
         count: c_int,
+        topk: c_int,
         bf16: c_int,
+        fp32_out: c_int,
         stream: i64,
     ) -> c_int;
 

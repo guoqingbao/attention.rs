@@ -11,6 +11,15 @@ use kernels::ffi;
 
 /// Sum already weighted expert rows [tokens, topk, hidden] in routing order.
 pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
+    sum_experts_impl(rows, rows.dtype())
+}
+
+/// Preserve FP32 through the route reduction and subsequent collective.
+pub fn sum_experts_f32(rows: &Tensor) -> Result<Tensor> {
+    sum_experts_impl(rows, candle_core::DType::F32)
+}
+
+fn sum_experts_impl(rows: &Tensor, dtype: candle_core::DType) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
         use candle_core::{DType, Storage};
@@ -18,7 +27,7 @@ pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
         let count = tokens.saturating_mul(width);
         if rows.device().is_cuda()
             && rows.is_contiguous()
-            && topk == 8
+            && (1..=32).contains(&topk)
             && (1..=i32::MAX as usize).contains(&count)
             && matches!(rows.dtype(), DType::F32 | DType::BF16)
         {
@@ -38,14 +47,16 @@ pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
                 } as *const core::ffi::c_void)
             };
             // Every channel is written once, with FP32 accumulation for both types.
-            let out = unsafe { Tensor::empty_((tokens, width), rows.dtype(), rows.device()) }?;
+            let out = unsafe { Tensor::empty_((tokens, width), dtype, rows.device()) }?;
             let rc = unsafe {
-                ffi::moe_sum_eight(
+                ffi::moe_sum_experts(
                     ptr(rows)?,
                     ptr(&out)?.cast_mut(),
                     width as i32,
                     count as i32,
+                    topk as i32,
                     (rows.dtype() == DType::BF16) as i32,
+                    (dtype == DType::F32) as i32,
                     *rows.device().as_cuda_device()?.cu_stream() as i64,
                 )
             };
@@ -55,7 +66,7 @@ pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
             return Ok(out);
         }
     }
-    rows.sum(candle_core::D::Minus2)
+    rows.to_dtype(dtype)?.sum(candle_core::D::Minus2)
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -73,6 +84,11 @@ fn expert_sum_matches_strided_reduction() -> Result<()> {
             let rows = Tensor::rand(-1f32, 1., (tokens + 1, topk, width), &dev)?
                 .to_dtype(dtype)?
                 .narrow(0, 1, tokens)?;
+            let fp32 = sum_experts_f32(&rows)?;
+            assert_eq!(
+                fp32.to_vec2::<f32>()?,
+                rows.to_dtype(DType::F32)?.sum(1)?.to_vec2::<f32>()?
+            );
             let diff = (sum_experts(&rows)? - rows.sum(1)?)?;
             assert_eq!(
                 diff.to_dtype(DType::F32)?

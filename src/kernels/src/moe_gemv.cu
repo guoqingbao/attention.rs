@@ -938,33 +938,45 @@ extern "C" void moe_gemv_wna16(
 #endif
 }
 
-// Consecutive threads own adjacent hidden channels, avoiding strided
-// index reconstruction for each of the eight weighted expert outputs.
-template<class T>
-__global__ void sum_eight_experts(const T* in, T* out, int width, int count) {
+// Adjacent threads own adjacent channels. Reduce in routing order and
+// convert only the final result, including when the collective needs FP32.
+template<class In, class Out, int Routes = 0>
+__global__ void sum_expert_rows(const In* in, Out* out, int width, int count, int topk) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    const size_t base = (size_t)(i / width) * 7 * width + i;
+    const int routes = Routes ? Routes : topk;
+    const size_t base = (size_t)(i / width) * (routes - 1) * width + i;
     float sum = 0.f;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j)
+    for (int j = 0; j < routes; ++j)
         sum += float(in[base + (size_t)j * width]);
-    out[i] = T(sum);
+    out[i] = Out(sum);
 }
 
-extern "C" int moe_sum_eight(const void* input, void* output, int width, int count,
-                             int bf16, cudaStream_t stream) {
+template<class In, class Out>
+static void launch_expert_sum(const In* input, Out* output, int width, int count,
+                              int topk, cudaStream_t stream) {
     const int blocks = 1 + (count - 1) / 128;
+    if (topk == 8)
+        sum_expert_rows<In, Out, 8><<<blocks, 128, 0, stream>>>(input, output, width, count, topk);
+    else
+        sum_expert_rows<<<blocks, 128, 0, stream>>>(input, output, width, count, topk);
+}
+
+extern "C" int moe_sum_experts(const void* input, void* output, int width, int count,
+                               int topk, int bf16, int fp32_out, cudaStream_t stream) {
     if (bf16) {
 #ifndef NO_BF16_KERNEL
-        sum_eight_experts<<<blocks, 128, 0, stream>>>(
-            static_cast<const nv_bfloat16*>(input), static_cast<nv_bfloat16*>(output), width, count);
+        auto src = static_cast<const nv_bfloat16*>(input);
+        if (fp32_out)
+            launch_expert_sum(src, static_cast<float*>(output), width, count, topk, stream);
+        else
+            launch_expert_sum(src, static_cast<nv_bfloat16*>(output), width, count, topk, stream);
 #else
         return cudaErrorNotSupported;
 #endif
     } else {
-        sum_eight_experts<<<blocks, 128, 0, stream>>>(
-            static_cast<const float*>(input), static_cast<float*>(output), width, count);
+        launch_expert_sum(static_cast<const float*>(input), static_cast<float*>(output),
+                          width, count, topk, stream);
     }
     return cudaGetLastError();
 }
