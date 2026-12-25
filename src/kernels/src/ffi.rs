@@ -1,6 +1,15 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
+    pub fn bf16_matvec_f32(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut f32,
+        batch: c_int,
+        rows: c_int,
+        width: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn moe_sum_experts(
         input: *const c_void,
         output: *mut c_void,

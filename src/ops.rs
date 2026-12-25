@@ -141,3 +141,45 @@ impl BincountOp for Tensor {
         Ok(bincount(&values, minlength))
     }
 }
+
+/// Project a small batch of BF16 vectors by a BF16 matrix without rounding
+/// the FP32 accumulation to BF16 or first expanding the matrix in memory.
+#[cfg(feature = "cuda")]
+pub fn bf16_matvec_f32(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    use crate::mla::get_cuda_ptr;
+    use candle_core::DType;
+    let (n, d) = x.dims2()?;
+    let (rows, k) = weight.dims2()?;
+    if n == 0
+        || n > 65535
+        || rows == 0
+        || rows > i32::MAX as usize - 3
+        || k != d
+        || d == 0
+        || d % 8 != 0
+        || d > i32::MAX as usize - 256
+        || !x.device().same_device(weight.device())
+        || [x, weight].iter().any(|v| {
+            v.dtype() != DType::BF16 || !v.is_contiguous() || v.layout().start_offset() % 8 != 0
+        })
+    {
+        candle_core::bail!("Expected aligned BF16 inputs [batch, width] and [rows, width] with width divisible by 8")
+    }
+    let stream = *x.device().as_cuda_device()?.cu_stream() as i64;
+    let y = unsafe { Tensor::empty_((n, rows), DType::F32, x.device())? };
+    let status = unsafe {
+        crate::kernels::ffi::bf16_matvec_f32(
+            get_cuda_ptr(x)?,
+            get_cuda_ptr(weight)?,
+            get_cuda_ptr(&y)? as *mut f32,
+            n as i32,
+            rows as i32,
+            d as i32,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("BF16 matrix-vector product failed with CUDA error {status}")
+    }
+    Ok(y)
+}

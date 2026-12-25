@@ -16,7 +16,7 @@ use candle_core::{Result, Tensor};
 const WORKSPACE_INT_SIZE: usize = 128 * 1024 * 1024;
 
 #[cfg(feature = "cuda")]
-fn get_cuda_ptr(t: &Tensor) -> Result<*const core::ffi::c_void> {
+pub(crate) fn get_cuda_ptr(t: &Tensor) -> Result<*const core::ffi::c_void> {
     let (s, l) = t.storage_and_layout();
     match (&*s, t.dtype()) {
         (Storage::Cuda(c), DType::U8) => Ok(*c
