@@ -3956,3 +3956,60 @@ pub fn moe_gemm_w2(
     );
     candle_core::bail!("moe_gemm_w2 requires cuda feature")
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn grouped_mxfp4_matches_indexed_with_partial_tiles() -> candle_core::Result<()> {
+    use candle_core::IndexOp;
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let (m, k, n, e) = (71, 96, 72, 3);
+    let ids = Tensor::from_vec([0u32, 2].repeat(m), (m, 2), &dev)?;
+    let w = Tensor::from_vec(
+        (0..e * n * k / 2).map(|i| (i * 11) as u8).collect(),
+        (e, n, k / 2),
+        &dev,
+    )?;
+    let scales = Tensor::from_vec(
+        (0..e * n * k / 32).map(|i| 124 + (i % 4) as u8).collect(),
+        (e, n, k / 32),
+        &dev,
+    )?;
+    // Powers of two commute with the indexed path’s earlier output rounding.
+    let routes = Tensor::from_vec([0.25f32, 0.5].repeat(m), (m, 2), &dev)?;
+    for dtype in [DType::BF16, DType::F16] {
+        let bias = Tensor::ones((e, n), dtype, &dev)?;
+        for routed in [true, false] {
+            let x = Tensor::from_vec(
+                (0..m * 2 * k).map(|i| (i % 7) as f32 - 3.).collect(),
+                (m, 2, k),
+                &dev,
+            )?
+            .to_dtype(dtype)?;
+            let x = if routed {
+                x
+            } else {
+                x.i((.., 0, ..))?.contiguous()?
+            };
+            let run = |prefill| {
+                moe_gemm_mxfp4(
+                    &x,
+                    &w,
+                    &scales,
+                    routed.then_some(&bias),
+                    &ids,
+                    prefill,
+                    Some(&routes),
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+            };
+            assert_eq!(run(true)?, run(false)?);
+        }
+    }
+    Ok(())
+}

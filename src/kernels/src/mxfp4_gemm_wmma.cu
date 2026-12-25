@@ -308,14 +308,14 @@ __global__ void mxfp4_moe_scatter_tokens(
 
 // Phase 2: WMMA GEMM kernel reading per-expert token lists from global memory.
 // Shared memory is now fixed-size (WMMA tiles only, ~24 KB).
-template <typename T>
+template <typename T, bool HasBias>
 __launch_bounds__(BLOCK_THREADS) __global__
     void mxfp4_moe_grouped_gemm_wmma_kernel(
         const T *__restrict__ input, const uint8_t *__restrict__ weights,
         const uint8_t *__restrict__ weight_scales, const T *__restrict__ biases,
         const uint32_t *__restrict__ indices, T *__restrict__ output,
         const float *__restrict__ topk_weights,
-        int num_tokens, int topk, int num_experts, int N, int K, bool has_bias,
+        int num_tokens, int topk, int num_experts, int N, int K,
         bool input_has_topk_dim,
         const int *__restrict__ g_token_lists,
         const int *__restrict__ g_expert_counts,
@@ -362,49 +362,40 @@ __launch_bounds__(BLOCK_THREADS) __global__
     fill_fragment(c_frag[0], 0.0f);
     fill_fragment(c_frag[1], 0.0f);
 
+    // A lane owns one input vector and one packed weight word. Resolve
+    // the indirect token address once, outside the reduction loop.
+    constexpr int words = K_BLK / 8;
+    static_assert(M_BLK * K_BLK / VEC_SIZE == BLOCK_THREADS);
+    static_assert(N_BLK * words == BLOCK_THREADS);
+    const int pos = m_base + threadId / (K_BLK / VEC_SIZE);
+    const int work = pos < M_expert ? token_list[pos] : 0;
+    const int row = input_has_topk_dim ? work : work / topk;
+    const int col = (threadId * VEC_SIZE) % K_BLK;
+    const int gn = n_base + threadId / words;
+    const int offset = (threadId % words) * 4;
+    const auto *w = expert_weight + (size_t)gn * (K / 2) + offset;
+    const auto *scales = expert_scale + (size_t)gn * scale_stride;
+    // Queue the next packed data before decoding the current tile.
+    VecT a = zero_vec;
+    uint32_t packed = 0;
+    uint8_t scale = 0;
+    auto load = [&](int k) {
+      if (pos < M_expert)
+        a = *reinterpret_cast<const VecT *>(input + (size_t)row * K + k + col);
+      if (gn < N) {
+        packed = *reinterpret_cast<const uint32_t *>(w + k / 2);
+        scale = scales[k / MXFP4_BLOCK_SIZE];
+      }
+    };
+    if (K > 0) load(0);
     for (int k_base = 0; k_base < K; k_base += K_BLK) {
-      constexpr int A_VEC_ELEMS = M_BLK * K_BLK / VEC_SIZE;
-      for (int i = threadId; i < A_VEC_ELEMS; i += BLOCK_THREADS) {
-        const int idx = i * VEC_SIZE;
-        const int lm = idx / K_BLK;
-        const int lk = idx % K_BLK;
-        const int work_pos = m_base + lm;
-        const int gk = k_base + lk;
-
-        if (work_pos < M_expert && gk < K) {
-          const int work_idx = token_list[work_pos];
-          const int input_row =
-              input_has_topk_dim ? work_idx : (work_idx / topk);
-          *reinterpret_cast<VecT *>(&A_sh[lm * K_BLK + lk]) =
-              *reinterpret_cast<const VecT *>(
-                  &input[(size_t)input_row * K + gk]);
-        } else {
-          *reinterpret_cast<VecT *>(&A_sh[lm * K_BLK + lk]) = zero_vec;
-        }
-      }
-
-      for (int ln = threadId; ln < N_BLK; ln += BLOCK_THREADS) {
-        const int gn = n_base + ln;
-        if (gn < N) {
-          uint4 w_vec = *reinterpret_cast<const uint4 *>(
-              &expert_weight[(size_t)gn * (K / 2) + k_base / 2]);
-          float scale =
-              e8m0_to_float(__ldg(&expert_scale[(size_t)gn * scale_stride +
-                                                k_base / MXFP4_BLOCK_SIZE])) *
-              0.5f;
-          T *dst = &B_sh[ln * K_BLK];
-          dequant_store_8<T>(w_vec.x, scale, LUT0, LUT1, LUT2, LUT3, dst);
-          dequant_store_8<T>(w_vec.y, scale, LUT0, LUT1, LUT2, LUT3, dst + 8);
-          dequant_store_8<T>(w_vec.z, scale, LUT0, LUT1, LUT2, LUT3, dst + 16);
-          dequant_store_8<T>(w_vec.w, scale, LUT0, LUT1, LUT2, LUT3, dst + 24);
-        } else {
-          T *dst = &B_sh[ln * K_BLK];
-#pragma unroll
-          for (int k = 0; k < K_BLK; k++)
-            dst[k] = T(0);
-        }
-      }
-
+      VecT current = a;
+      uint32_t bits = packed;
+      uint8_t exponent = scale;
+      if (k_base + K_BLK < K) load(k_base + K_BLK);
+      *reinterpret_cast<VecT *>(A_sh + threadId * VEC_SIZE) = current;
+      dequant_store_8<T>(bits, 0.5f * e8m0_to_float(exponent), LUT0, LUT1,
+                         LUT2, LUT3, B_sh + threadId * 8);
       __syncthreads();
 
 #pragma unroll
@@ -447,7 +438,7 @@ __launch_bounds__(BLOCK_THREADS) __global__
       if (work_pos < M_expert && gn < N) {
         const int work_idx = token_list[work_pos];
         float val = C_sh[lm * N_BLK + ln];
-        if (has_bias && biases != nullptr) {
+        if constexpr (HasBias) {
           if constexpr (std::is_same_v<T, half>) {
             val += __half2float(__ldg(&biases[(size_t)expert_id * N + gn]));
           } else {
@@ -530,7 +521,7 @@ static void launch_moe_wmma(
     const T *input, const uint8_t *weights, const uint8_t *weight_scales,
     const T *biases, const uint32_t *indices, T *output,
     const float *topk_weights,
-    int num_tokens, int topk, int num_experts, int N, int K, bool has_bias,
+    int num_tokens, int topk, int num_experts, int N, int K,
     bool input_has_topk_dim, cudaStream_t stream) {
   using namespace mxfp4_wmma;
 
@@ -564,7 +555,7 @@ static void launch_moe_wmma(
     kernel_fn<<<grid, block, smem, stream>>>(
         input, weights, weight_scales, biases, indices, output,
         topk_weights,
-        num_tokens, topk, num_experts, N, K, has_bias, input_has_topk_dim,
+        num_tokens, topk, num_experts, N, K, input_has_topk_dim,
         g_token_lists, g_expert_counts, list_stride);
   }
 
@@ -579,10 +570,11 @@ extern "C" void mxfp4_moe_grouped_gemm_wmma_f16(
     int num_tokens, int topk, int num_experts, int N, int K, bool has_bias,
     bool input_has_topk_dim, cudaStream_t stream) {
   launch_moe_wmma<half>(
-      mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half>,
+      has_bias && biases ? mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half, true>
+                         : mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half, false>,
       input, weights, weight_scales, biases, indices, output,
       topk_weights,
-      num_tokens, topk, num_experts, N, K, has_bias, input_has_topk_dim, stream);
+      num_tokens, topk, num_experts, N, K, input_has_topk_dim, stream);
 }
 
 #ifndef NO_BF16_KERNEL
@@ -594,10 +586,11 @@ extern "C" void mxfp4_moe_grouped_gemm_wmma_bf16(
     int num_experts, int N, int K, bool has_bias, bool input_has_topk_dim,
     cudaStream_t stream) {
   launch_moe_wmma<__nv_bfloat16>(
-      mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16>,
+      has_bias && biases ? mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16, true>
+                         : mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16, false>,
       input, weights, weight_scales, biases, indices, output,
       topk_weights,
-      num_tokens, topk, num_experts, N, K, has_bias, input_has_topk_dim, stream);
+      num_tokens, topk, num_experts, N, K, input_has_topk_dim, stream);
 }
 #else
 extern "C" void mxfp4_moe_grouped_gemm_wmma_bf16(

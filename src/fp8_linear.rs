@@ -1483,6 +1483,15 @@ fn ue8m0_decode_matches_multirow_matmul() -> Result<()> {
             got.to_dtype(DType::F32)?.to_vec2::<f32>()?[0],
             expected.to_dtype(DType::F32)?.to_vec2::<f32>()?[1]
         );
+        // Cross the WMMA threshold with a partial final M tile.
+        let prefill = fp8_matmul_ue8m0(&x.repeat((35, 1))?, &w, &s, &[128, 128])?;
+        assert_eq!(
+            prefill.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+            expected
+                .repeat((35, 1))?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?
+        );
         assert_eq!(before, x.to_dtype(DType::F32)?.to_vec2::<f32>()?);
     }
     Ok(())
