@@ -313,3 +313,70 @@ impl candle_core::CustomOp1 for GgufIqMatMul {
         self.launch(x, x_l)
     }
 }
+
+/// Try dynamic, tensor-wise E4M3 prefill with FP32 accumulation. Both the
+/// activations and weights incur FP8 rounding. Returns None when the shape,
+/// hardware or cuBLASLt version requires a higher-precision fallback.
+#[cfg(feature = "cuda")]
+pub fn try_gguf_fp8_prefill(input: &Tensor, weight: &QTensor) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::{cudarc::driver::DevicePtr, WrapErr};
+    use candle_core::{CudaStorage, Storage};
+
+    let (n, k) = weight.shape().dims2()?;
+    let mut shape = input.dims().to_vec();
+    if !has_gguf_prefill(weight.dtype())
+        || k == 0
+        || k % 256 != 0
+        || n == 0
+        || n % 16 != 0
+        || shape.last() != Some(&k)
+        || input.dtype() != DType::F32
+        || !input.device().same_device(&weight.device())
+    {
+        return Ok(None);
+    }
+    let m = input.elem_count() / k;
+    if m < 128 || n.max(m) > i32::MAX as usize / k {
+        return Ok(None);
+    }
+    let dev = input.device().as_cuda_device()?;
+    if crate::cuda_utils::sm_version(dev).unwrap_or(0) < 89 {
+        return Ok(None);
+    }
+    let (storage, layout) = input.storage_and_layout();
+    let Storage::Cuda(storage) = &*storage else {
+        return Ok(None);
+    };
+    if !layout.is_contiguous() || layout.start_offset() % 4 != 0 {
+        return Ok(None);
+    }
+    let src = storage.as_cuda_slice::<f32>()?;
+    let src = src.slice(layout.start_offset()..layout.start_offset() + m * k);
+    // Two byte matrices, a 256-byte aligned scale area and the GEMM workspace.
+    const WORKSPACE: usize = 32 << 20;
+    let scratch = unsafe { dev.alloc::<u8>((n + m) * k + 256 + WORKSPACE) }.w()?;
+    let out = unsafe { dev.alloc::<f32>(m * n) }.w()?;
+    let status = unsafe {
+        crate::kernels::ffi::gguf_prefill_fp8(
+            *src.device_ptr() as *const f32,
+            weight.device_ptr()? as *const _,
+            *out.device_ptr() as *mut f32,
+            m as i32,
+            n as i32,
+            k as i32,
+            gguf_dtype_code(weight.dtype())?,
+            *scratch.device_ptr() as *mut u8,
+            WORKSPACE,
+            *dev.cu_stream() as i64,
+        )
+    };
+    match status {
+        0 => {
+            *shape.last_mut().unwrap() = n;
+            let output = CudaStorage::wrap_cuda_slice(out, dev.clone());
+            Ok(Some(Tensor::from_storage(Storage::Cuda(output), shape)?))
+        }
+        1 => Ok(None),
+        _ => candle_core::bail!("GGUF FP8 prefill failed"),
+    }
+}

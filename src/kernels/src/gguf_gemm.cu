@@ -751,3 +751,137 @@ extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t el
     }
     return cudaGetLastError();
 }
+
+// Optional E4M3 prefill. Both scales stay on device. Weight bounds come from
+// the superblock scales so a full intermediate half matrix is never needed.
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+
+namespace {
+template<int Type>
+__global__ void gguf_absmax(const void* data, int count, float* scale) {
+    float peak = 1.e-10f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+        float bound;
+        if constexpr (Type == 0) {
+            const float4 x = static_cast<const float4*>(data)[i];
+            bound = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+        } else if constexpr (Type == 1 || Type == 4) {
+            using B = typename std::conditional<Type == 1, block_q4_K, block_q5_K>::type;
+            float2 dm = __half22float2(static_cast<const B*>(data)[i].dm);
+            bound = 63.f * ((Type == 1 ? 15 : 31) * fabsf(dm.x) + fabsf(dm.y));
+        } else if constexpr (Type == 8) {
+            bound = fabsf(__half2float(static_cast<const block_iq3_xxs*>(data)[i].d)) * (62 * 7.75f);
+        } else if constexpr (Type == 12) {
+            bound = fabsf(__half2float(static_cast<const block_iq3_s*>(data)[i].d)) * (15 * 31);
+        } else {
+            bound = fabsf(__half2float(static_cast<const block_iq2_s*>(data)[i].d)) * (43 * 3.875f);
+        }
+        peak = fmaxf(peak, bound);
+    }
+    peak = warp_reduce_max(peak);
+    if ((threadIdx.x & 31) == 0)
+        atomicMax(reinterpret_cast<unsigned*>(scale), __float_as_uint(peak / 448.f));
+}
+
+template<int Type>
+__global__ void gguf_pack_e4m3(const void* src, uint2* out, int size, const float* scale) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float v[8];
+    if constexpr (Type == 0) {
+        const auto* x = static_cast<const float4*>(src) + 2*i;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float4 a = x[j];
+            v[4*j] = a.x;
+            v[4*j+1] = a.y;
+            v[4*j+2] = a.z;
+            v[4*j+3] = a.w;
+        }
+    } else {
+        gguf_unpack8<Type>(src, i / 32, i % 32, v);
+    }
+    const float mul = 1.f / *scale;
+    uint2 result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 x = make_float2(v[2*j]*mul,v[2*j+1]*mul);
+        reinterpret_cast<uint16_t*>(&result)[j] = __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
+    }
+    out[i] = result;
+}
+
+template<int Type>
+void pack_matrix(const void* data, int elements, void* out, float* scale, cudaStream_t stream) {
+    const int count = Type == 0 ? elements/4 : elements/256;
+    gguf_absmax<Type><<<min(512, (count+255)/256), 256, 0, stream>>>(data, count, scale);
+    gguf_pack_e4m3<Type><<<((elements/8)+127)/128,128,0,stream>>>(
+        data, static_cast<uint2*>(out), elements/8, scale);
+}
+
+struct LtContext {
+    cublasLtHandle_t handle = nullptr;
+    LtContext() { cublasLtCreate(&handle); }
+    ~LtContext() { if (handle) cublasLtDestroy(handle); }
+};
+
+struct MatmulDesc {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t w = nullptr, x = nullptr, y = nullptr;
+    ~MatmulDesc() {
+        if (op) cublasLtMatmulDescDestroy(op);
+        if (w) cublasLtMatrixLayoutDestroy(w);
+        if (x) cublasLtMatrixLayoutDestroy(x);
+        if (y) cublasLtMatrixLayoutDestroy(y);
+    }
+};
+}
+
+extern "C" int gguf_prefill_fp8(
+    const float* x, const void* w, float* y, int m, int n, int k, int type,
+    uint8_t* tmp, size_t workspace_bytes, cudaStream_t stream) {
+    thread_local LtContext lt;
+    if (!lt.handle) return 1;
+    // Scratch is provided by the caller and follows the lifetime of this stream.
+    void *w8 = tmp, *x8 = tmp + size_t(n)*k;
+    auto* scales = reinterpret_cast<float*>(tmp + (size_t(m)+n)*k);
+    auto* workspace = reinterpret_cast<uint8_t*>(scales) + 256;
+    // Both scalar pointers must be 16-byte aligned for cuBLASLt.
+    float* sx = scales + 4;
+    MatmulDesc desc;
+    cublasOperation_t trans = CUBLAS_OP_T;
+    if (cublasLtMatmulDescCreate(&desc.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scales, sizeof(scales)) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx, sizeof(sx)) ||
+        cublasLtMatrixLayoutCreate(&desc.w, CUDA_R_8F_E4M3, k, n, k) ||
+        cublasLtMatrixLayoutCreate(&desc.x, CUDA_R_8F_E4M3, k, m, k) ||
+        cublasLtMatrixLayoutCreate(&desc.y, CUDA_R_32F, n, m, n)) return 1;
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref)) return 1;
+    cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace_bytes,sizeof(workspace_bytes));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int count = 0;
+    auto err = cublasLtMatmulAlgoGetHeuristic(lt.handle,desc.op,desc.w,desc.x,desc.y,desc.y,pref,1,&heur,&count);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (err || !count) return 1;
+    if (cudaMemsetAsync(scales, 0, sizeof(float)*8, stream)) return 2;
+    pack_matrix<0>(x,m*k,x8,sx,stream);
+    switch (type) {
+#define PACK(t) case t: pack_matrix<t>(w,n*k,w8,scales,stream); break
+        PACK(1);
+        PACK(4);
+        PACK(8);
+        PACK(12);
+        PACK(13);
+#undef PACK
+        default: return 1;
+    }
+    const float alpha=1.f, beta=0.f;
+    if (cudaGetLastError() != cudaSuccess) return 2;
+    const auto status = cublasLtMatmul(lt.handle, desc.op, &alpha, w8, desc.w, x8, desc.x,
+        &beta, y, desc.y, y, desc.y, &heur.algo, workspace, workspace_bytes, stream);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED) return 1;
+    return status == CUBLAS_STATUS_SUCCESS ? 0 : 2;
+}

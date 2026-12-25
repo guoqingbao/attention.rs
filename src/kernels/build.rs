@@ -383,6 +383,7 @@ fn main() -> Result<()> {
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cublasLt");
 
     Ok(())
 }

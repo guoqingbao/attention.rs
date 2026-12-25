@@ -558,6 +558,19 @@ extern "C" {
         stream: i64,
     );
 
+    pub fn gguf_prefill_fp8(
+        input: *const f32,
+        weights: *const c_void,
+        output: *mut f32,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        dtype: c_int,
+        scratch: *mut u8,
+        workspace_bytes: usize,
+        stream: i64,
+    ) -> c_int;
+
     pub fn gguf_unpack_f16_cuda(
         weights: *const c_void,
         output: *mut c_void,

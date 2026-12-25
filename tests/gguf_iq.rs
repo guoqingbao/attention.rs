@@ -74,3 +74,28 @@ fn packed_iq_matches_dequantized_dot_products() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn optional_fp8_prefill_handles_zero_scale_and_odd_batch() -> Result<()> {
+    use attention_rs::gguf_linear::try_gguf_fp8_prefill;
+    use candle_core::DType;
+    let dev = Device::new_cuda(0)?;
+    let (n, k) = (64, 512);
+    let ty = GgmlDType::IQ3_S;
+    let mut bytes = vec![0u8; n * k / 256 * ty.type_size()];
+    for block in bytes.chunks_exact_mut(ty.type_size()) {
+        block[..2].copy_from_slice(&half::f16::from_f32(0.03125).to_le_bytes());
+    }
+    let weight = qtensor_from_ggml(ty, &bytes, vec![n, k], &dev)?;
+    let short = Tensor::ones((1, k), DType::F32, &dev)?;
+    assert!(try_gguf_fp8_prefill(&short, &weight)?.is_none());
+    let x = Tensor::ones((155, k), DType::F32, &dev)?;
+    if let Some(y) = try_gguf_fp8_prefill(&x, &weight)? {
+        let expected = gguf_prefill(&x, &weight)?;
+        let err = (&expected - y)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(err < 0.05 * expected.abs()?.max_all()?.to_scalar::<f32>()?);
+        let zero = try_gguf_fp8_prefill(&x.zeros_like()?, &weight)?.unwrap();
+        assert_eq!(zero.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    }
+    Ok(())
+}
