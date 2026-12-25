@@ -1712,39 +1712,42 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
     Ok(())
 }
 
-/// BF16 shared expert for a single Qwen4-35B decode row, including the
-/// scalar output gate. Callers with other geometries use the standard MLP.
+/// Return None when the CUDA vectorized path cannot handle this layout.
+/// A selected kernel's launch errors are propagated to the caller.
 #[cfg(feature = "cuda")]
-pub fn shared_decode(
+pub fn try_shared_decode(
     x: &Tensor,
     gate: &Tensor,
     up: &Tensor,
     down: &Tensor,
     router: &Tensor,
-) -> Result<Tensor> {
+) -> Result<Option<Tensor>> {
     let device = x.device();
-    for (t, shape) in [
-        (x, [1, 2048]),
-        (gate, [512, 2048]),
-        (up, [512, 2048]),
-        (down, [2048, 512]),
-        (router, [1, 2048]),
-    ] {
-        if t.dtype() != DType::BF16
-            || !device.same_device(t.device())
-            || t.dims() != shape
-            || !t.is_contiguous()
-            || t.layout().start_offset() % 8 != 0
-        {
-            candle_core::bail!(
-                "Qwen4 shared decode requires aligned BF16 weights and input, expected {shape:?}"
-            );
-        }
+    let [1, hidden] = *x.dims() else {
+        return Ok(None);
+    };
+    let intermediate = gate.dim(0)?;
+    if !device.is_cuda()
+        || [hidden, intermediate]
+            .iter()
+            .any(|&n| n == 0 || n % 8 != 0 || n > i32::MAX as usize / 2)
+        || gate.dims() != [intermediate, hidden]
+        || up.dims() != gate.dims()
+        || down.dims() != [hidden, intermediate]
+        || router.dims() != [1, hidden]
+        || [x, gate, up, down, router].iter().any(|t| {
+            t.dtype() != DType::BF16
+                || !device.same_device(t.device())
+                || !t.is_contiguous()
+                || t.layout().start_offset() % 8 != 0
+        })
+    {
+        return Ok(None);
     }
     let stream = get_cuda_stream(device)?;
     // Both kernels fully initialize their output before any consumer runs.
-    let mid = unsafe { Tensor::empty_(513, DType::BF16, device) }?;
-    let out = unsafe { Tensor::empty_((1, 2048), DType::BF16, device) }?;
+    let mid = unsafe { Tensor::empty_(intermediate + 1, DType::BF16, device) }?;
+    let out = unsafe { Tensor::empty_((1, hidden), DType::BF16, device) }?;
     let rc = unsafe {
         crate::kernels::ffi::qwen4_shared_decode(
             get_cuda_ptr(x)?,
@@ -1754,13 +1757,15 @@ pub fn shared_decode(
             get_cuda_ptr(router)?,
             get_cuda_ptr_mut(&mid)?,
             get_cuda_ptr_mut(&out)?,
+            hidden as i32,
+            intermediate as i32,
             stream,
         )
     };
     if rc != 0 {
         candle_core::bail!("Qwen4 shared expert CUDA error: {rc}");
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(all(feature = "cuda", test))]
@@ -1771,18 +1776,28 @@ fn shared_decode_matches_bf16_mlp() -> Result<()> {
         return Ok(());
     }
     let weight = |n, k| Tensor::rand(-0.05f32, 0.05, (n, k), &dev)?.to_dtype(DType::BF16);
-    let gate = weight(512, 2048)?;
-    let up = weight(512, 2048)?;
-    let down = weight(2048, 512)?;
-    let router = weight(1, 2048)?;
-    let x = Tensor::rand(-1f32, 1., (1, 2048), &dev)?.to_dtype(DType::BF16)?;
-    let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
-    let y = mid
-        .matmul(&down.t()?)?
-        .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
-    let out = shared_decode(&x, &gate, &up, &down, &router)?;
-    let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
-    assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
-    assert!(shared_decode(&x, &gate, &up, &gate, &router).is_err());
+    for (h, n) in [
+        (2048, 512),
+        (1536, 384),
+        (776, 200),
+        (2048, 256),
+        (1024, 512),
+    ] {
+        let gate = weight(n, h)?;
+        let up = weight(n, h)?;
+        let down = weight(h, n)?;
+        let router = weight(1, h)?;
+        let x = Tensor::rand(-1f32, 1., (1, h), &dev)?.to_dtype(DType::BF16)?;
+        let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
+        let y = mid
+            .matmul(&down.t()?)?
+            .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
+        let out = try_shared_decode(&x, &gate, &up, &down, &router)?.unwrap();
+        let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
+        assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
+        assert!(try_shared_decode(&x, &gate, &up, &gate, &router)?.is_none());
+        assert!(try_shared_decode(&x.repeat((2, 1))?, &gate, &up, &down, &router)?.is_none());
+        assert!(try_shared_decode(&x.to_dtype(DType::F16)?, &gate, &up, &down, &router)?.is_none());
+    }
     Ok(())
 }

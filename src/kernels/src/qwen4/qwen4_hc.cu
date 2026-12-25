@@ -539,11 +539,12 @@ namespace {
 using BF = __nv_bfloat16;
 
 template<int Width, int Threads>
-__device__ __forceinline__ float shared_dot(const BF* x, const BF* w, int lane) {
+__device__ __forceinline__ float shared_dot(const BF* x, const BF* w, int lane, int width = Width) {
     float sum = 0.f;
     #pragma unroll
-    for (int k = 0; k < Width; k += Threads * 8) {
+    for (int k = 0; k < width; k += Threads * 8) {
         const int off = k + lane * 8;
+        if constexpr (Width == 0) { if (off >= width) break; }
         const uint4 a = *reinterpret_cast<const uint4*>(x + off);
         const uint4 b = *reinterpret_cast<const uint4*>(w + off);
         #pragma unroll
@@ -557,18 +558,19 @@ __device__ __forceinline__ float shared_dot(const BF* x, const BF* w, int lane) 
     return sum;
 }
 
+template<int Hidden>
 __global__ void shared_gate_up(const BF* input, const BF* gate, const BF* up,
-                               const BF* router, BF* mid) {
+                               const BF* router, BF* mid, int hidden, int intermediate) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const BF* weight = row == 512 ? router : (tid < 64 ? gate : up) + row * 2048;
-    const float dot = shared_dot<2048, 64>(input, weight, tid % 64);
+    const BF* weight = row == intermediate ? router : (tid < 64 ? gate : up) + size_t(row) * hidden;
+    const float dot = shared_dot<Hidden, 64>(input, weight, tid % 64, Hidden ? Hidden : hidden);
     __shared__ float sums[4];
     if (tid % 32 == 0) sums[tid / 32] = dot;
     __syncthreads();
     if (!tid) {
         const float g = hc_to_f32(__float2bfloat16(sums[0] + sums[1]));
-        if (row == 512) {
+        if (row == intermediate) {
             mid[row] = __float2bfloat16(1.f / (1.f + expf(-g)));
         } else {
             const float u = hc_to_f32(__float2bfloat16(sums[2] + sums[3]));
@@ -578,18 +580,29 @@ __global__ void shared_gate_up(const BF* input, const BF* gate, const BF* up,
     }
 }
 
-__global__ void shared_down(const BF* mid, const BF* weight, BF* output) {
+template<int Intermediate>
+__global__ void shared_down(const BF* mid, const BF* weight, BF* output, int intermediate) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
-    const float dot = shared_dot<512, 32>(mid, weight + row * 512, threadIdx.x % 32);
+    const float dot = shared_dot<Intermediate, 32>(mid, weight + size_t(row) * intermediate,
+        threadIdx.x % 32, Intermediate ? Intermediate : intermediate);
     if (threadIdx.x % 32 == 0)
-        output[row] = __float2bfloat16(hc_to_f32(__float2bfloat16(dot)) * hc_to_f32(mid[512]));
+        output[row] = __float2bfloat16(hc_to_f32(__float2bfloat16(dot)) * hc_to_f32(mid[intermediate]));
 }
 } // namespace
 
 extern "C" int qwen4_shared_decode(const BF* input, const BF* gate, const BF* up,
-    const BF* down, const BF* router, BF* mid, BF* output, cudaStream_t stream) {
-    shared_gate_up<<<513, 128, 0, stream>>>(input, gate, up, router, mid);
-    shared_down<<<512, 128, 0, stream>>>(mid, down, output);
+    const BF* down, const BF* router, BF* mid, BF* output,
+    int hidden, int intermediate, cudaStream_t stream) {
+    // Keep the common widths unrolled. All other aligned widths use
+    // the same vector loads with a guarded final iteration.
+    if (hidden == 2048)
+        shared_gate_up<2048><<<intermediate + 1, 128, 0, stream>>>(input, gate, up, router, mid, hidden, intermediate);
+    else
+        shared_gate_up<0><<<intermediate + 1, 128, 0, stream>>>(input, gate, up, router, mid, hidden, intermediate);
+    if (intermediate == 512)
+        shared_down<512><<<hidden / 4, 128, 0, stream>>>(mid, down, output, intermediate);
+    else
+        shared_down<0><<<hidden / 4, 128, 0, stream>>>(mid, down, output, intermediate);
     return cudaGetLastError();
 }
 

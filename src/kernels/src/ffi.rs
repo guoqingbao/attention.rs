@@ -4689,6 +4689,8 @@ extern "C" {
         router: *const c_void,
         mid: *mut c_void,
         output: *mut c_void,
+        hidden: c_int,
+        intermediate: c_int,
         stream: i64,
     ) -> c_int;
     pub fn qwen4_hc_decode(
