@@ -3344,6 +3344,27 @@ extern "C" {
     // Sparse MLA attention (DSA — DeepSeek Sparse Attention)
     // =========================================================================
 
+    pub fn latent_attention(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        slots: *const u32,
+        ids: *const u32,
+        sinks: *const f32,
+        out: *mut c_void,
+        scratch: *mut f32,
+        heads: c_int,
+        tokens: c_int,
+        rows: c_int,
+        stride: c_int,
+        start: c_int,
+        count: c_int,
+        window: c_int,
+        scale: f32,
+        splits: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn mla_sparse_attention_prefill(
         out: *mut c_void,
         q_abs: *const c_void,
