@@ -1626,7 +1626,7 @@ pub fn indexer_scores_decode_into(
 ///
 /// q: [1, local_heads*head_dim] BF16
 /// kv: [compressed_len, head_dim] BF16
-/// weights: [local_heads, head_dim] BF16
+/// weights: [local_heads] BF16
 /// Returns: [compressed_len] F32 scores
 pub fn indexer_scores_decode(
     q: &Tensor,
@@ -4112,6 +4112,55 @@ fn tiled_sparse_attention_matches_scalar_online_updates() -> Result<()> {
             .to_vec1::<half::bf16>()
     };
     assert_eq!(run(&aligned)?, run(&shifted)?);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn decode_indexer_preserves_score_order() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let values = |n: usize, step: f32| -> Vec<_> {
+        (0..n)
+            .map(|i| half::bf16::from_f32((i as f32 * step).sin()))
+            .collect()
+    };
+    for (heads, dim) in [
+        (1, 128),
+        (17, 128),
+        (32, 128),
+        (64, 128),
+        (65, 128),
+        (8, 64),
+    ] {
+        let q = values(heads * dim, 0.031);
+        let kv = values(13 * dim, 0.019);
+        let weights = values(heads, 0.11);
+        let expected: Vec<_> = kv
+            .chunks_exact(dim)
+            .map(|k| {
+                q.chunks_exact(dim)
+                    .zip(&weights)
+                    .fold(0f32, |sum, (head, w)| {
+                        let dot = head
+                            .iter()
+                            .zip(k)
+                            .fold(0f32, |a, (x, y)| x.to_f32().mul_add(y.to_f32(), a));
+                        dot.max(0.).mul_add(w.to_f32(), sum)
+                    })
+                    * 0.125
+            })
+            .collect();
+        let scores = indexer_scores_decode(
+            &Tensor::from_vec(q, (1, heads * dim), &dev)?,
+            &Tensor::from_vec(kv, (13, dim), &dev)?,
+            &Tensor::from_vec(weights, heads, &dev)?,
+            heads,
+            dim,
+            13,
+            0.125,
+        )?;
+        assert_eq!(scores.to_vec1::<f32>()?, expected);
+    }
     Ok(())
 }
 
