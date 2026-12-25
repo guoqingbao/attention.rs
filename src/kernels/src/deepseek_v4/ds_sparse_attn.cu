@@ -215,9 +215,82 @@ __global__ void ds_sparse_attn_pairs(
       acc.x * correction * inverse, acc.y * correction * inverse);
 }
 
+// Decode has too few queries to fill the device with a block per head.
+// Split QK across rows while retaining the same eight partial sums per dot.
+__global__ void ds_sparse_scores(
+    const __nv_bfloat162 *q, const __nv_bfloat162 *kv, const int *indices,
+    float *scores, int kv_len, int topk, float scale) {
+  const int lane = threadIdx.x % 32;
+  const int r = blockIdx.x * (kSparseThreads / 32) + threadIdx.x / 32;
+  if (r >= topk) return;
+  const int row = indices[blockIdx.z * topk + r];
+  if (row < 0 || row >= kv_len) return;
+  const int head = blockIdx.z * gridDim.y + blockIdx.y;
+  float score = 0.f;
+  #pragma unroll
+  for (int i = 0; i < kSparseThreads; i += 32) {
+    float2 query = __bfloat1622float2(q[head * kSparseThreads + i + lane]);
+    float2 key = __bfloat1622float2(kv[size_t(row) * kSparseThreads + i + lane]);
+    float part = query.x * key.x + query.y * key.y;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      part += __shfl_down_sync(0xffffffff, part, off);
+    score += part;
+  }
+  if (!lane) scores[head * topk + r] = score * scale;
+}
+
+// Each warp updates 64 columns. Scan scores in parallel, then consume
+// the values in index order to preserve the online BF16 rounding points.
+__global__ void ds_sparse_values(
+    const float *scores, const __nv_bfloat162 *kv, const float *sink,
+    const int *indices, __nv_bfloat162 *out, int kv_len, int topk) {
+  const int head = blockIdx.x * gridDim.y + blockIdx.y;
+  const int lane = threadIdx.x % 32;
+  const unsigned mask = 0xffffffff;
+  float maximum = -INFINITY;
+  float sum = 0.f;
+  float2 acc = {};
+  for (int start = 0; start < topk; start += 32) {
+    int r = start + lane;
+    int row = r < topk ? indices[blockIdx.x * topk + r] : -1;
+    bool active = row >= 0 && row < kv_len;
+    unsigned valid = __ballot_sync(mask, active);
+    if (!valid) continue;
+    float score = active ? scores[head * topk + r] : -INFINITY;
+    float next = fmaxf(maximum, score);
+    #pragma unroll
+    for (int step = 1; step < 32; step *= 2)
+      next = fmaxf(next, __shfl_up_sync(mask, next, step));
+    float prev = __shfl_up_sync(mask, next, 1);
+    float prob = active ? expf(score - next) : 0.f;
+    float correction = active ? expf((lane ? prev : maximum) - next) : 1.f;
+    float weight = ds_sparse_round_bf16(prob);
+    maximum = __shfl_sync(mask, next, 31);
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      int idx = __shfl_sync(mask, active ? row : 0, i);
+      float2 value = __bfloat1622float2(kv[size_t(idx) * kSparseThreads + threadIdx.x]);
+      if (!(valid & (1u << i))) value = make_float2(0.f, 0.f);
+      float c = __shfl_sync(mask, correction, i);
+      float w = __shfl_sync(mask, weight, i);
+      sum = sum * c + __shfl_sync(mask, prob, i);
+      acc.x = fmaf(w, value.x, acc.x * c);
+      acc.y = fmaf(w, value.y, acc.y * c);
+    }
+  }
+  float s = sink[blockIdx.y];
+  float next = fmaxf(maximum, s);
+  float correction = expf(maximum - next);
+  sum = sum * correction + expf(s - next);
+  float inverse = sum > 0.f ? 1.f / sum : 0.f;
+  out[head * kSparseThreads + threadIdx.x] = __floats2bfloat162_rn(
+      acc.x * correction * inverse, acc.y * correction * inverse);
+}
+
 extern "C" int ds_sparse_attn_dispatch(
     const void* q, const void* kv, const void* attn_sink,
-    const int* topk_idxs, void* out,
+    const int* topk_idxs, void* out, float* scratch,
     int seq_len, int num_heads, int head_dim, int kv_len, int topk,
     float softmax_scale, cudaStream_t stream) {
   if (seq_len <= 0 || kv_len <= 0 || topk <= 0 || num_heads <= 0) return (int)cudaSuccess;
@@ -230,6 +303,15 @@ extern "C" int ds_sparse_attn_dispatch(
   dim3 grid(seq_len, num_heads);
   if (head_dim == 2 * kSparseThreads &&
       ((uintptr_t(q) | uintptr_t(kv) | uintptr_t(out)) % alignof(__nv_bfloat162)) == 0) {
+    if (scratch) {
+      ds_sparse_scores<<<dim3((topk + 7) / 8, num_heads, seq_len), kSparseThreads, 0, stream>>>(
+          (const __nv_bfloat162*)q, (const __nv_bfloat162*)kv, topk_idxs,
+          scratch, kv_len, topk, softmax_scale);
+      ds_sparse_values<<<grid, kSparseThreads, 0, stream>>>(
+          scratch, (const __nv_bfloat162*)kv, (const float*)attn_sink,
+          topk_idxs, (__nv_bfloat162*)out, kv_len, topk);
+      return (int)cudaGetLastError();
+    }
     ds_sparse_attn_pairs<<<grid, kSparseThreads, 0, stream>>>(
         (const __nv_bfloat162*)q, (const __nv_bfloat162*)kv, (const float*)attn_sink,
         topk_idxs, (__nv_bfloat162*)out, kv_len, topk, softmax_scale);

@@ -4096,6 +4096,7 @@ extern "C" {
         attn_sink: *const c_void,
         topk_idxs: *const c_int,
         out: *mut c_void,
+        scores: *mut f32,
         seq_len: c_int,
         num_heads: c_int,
         head_dim: c_int,

@@ -2742,6 +2742,20 @@ pub fn sparse_attention_into_with_sm120_layout(
             }
         }
 
+        // Small grids benefit from splitting QK across keys. Bound the
+        // stream-ordered workspace to 2 MiB and keep prefill allocation-free.
+        let scores = if head_dim == 512
+            && seq_len.saturating_mul(num_heads) <= 128
+            && (64..=4096).contains(&topk)
+        {
+            Some(unsafe { Tensor::empty_((seq_len, num_heads, topk), DType::F32, q.device())? })
+        } else {
+            None
+        };
+        let scratch = match &scores {
+            Some(t) => get_cuda_mut_ptr(t)?.cast::<f32>(),
+            None => std::ptr::null_mut(),
+        };
         let ret = unsafe {
             kernels::ffi::ds_sparse_attn_dispatch(
                 get_cuda_ptr(q)?,
@@ -2749,6 +2763,7 @@ pub fn sparse_attention_into_with_sm120_layout(
                 get_cuda_ptr(attn_sink)? as *const core::ffi::c_void,
                 get_cuda_ptr(topk_idxs)? as *const i32,
                 get_cuda_mut_ptr(out)?,
+                scratch,
                 seq_len as i32,
                 num_heads as i32,
                 head_dim as i32,
