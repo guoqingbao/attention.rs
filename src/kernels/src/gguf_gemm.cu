@@ -1,3 +1,4 @@
+#include <type_traits>
 /*
  * Native GGUF GEMM for Q/K/IQ weight blocks.
  *
@@ -72,13 +73,22 @@ static __device__ __forceinline__ void gguf_copy_block_async(
         for (int b = 16 * nvec + lane; b < nbytes; b += nlanes) {
             dst[b] = s[b];
         }
-    } else {
+    } else if (((uintptr_t)src & 3) == 0) {
         constexpr int n4 = nbytes / 4;
         for (int v = lane; v < n4; v += nlanes) {
             gguf_cp_async_4(dst + 4 * v, s + 4 * v);
         }
         for (int b = 4 * n4 + lane; b < nbytes; b += nlanes) {
             dst[b] = s[b];
+        }
+    } else {
+        // IQ blocks can have a stride of 2 mod 4. A 4-byte cp.async or
+        // vector load is invalid for every other block in that layout.
+        static_assert(sizeof(block_q_t) % 2 == 0, "GGUF blocks require a halfword stride");
+        auto *dst16 = reinterpret_cast<uint16_t *>(dst);
+        auto *src16 = reinterpret_cast<const uint16_t *>(s);
+        for (int i = lane; i < nbytes / 2; i += nlanes) {
+            dst16[i] = src16[i];
         }
     }
 }
@@ -543,6 +553,72 @@ static int gguf_gemm_device_cc() {
     return cc;
 }
 
+// Lossless dense IQ3_S layout. Odd weights in [-15,15] are stored as
+// unsigned nibbles. Each 32-element group fits one aligned 128-bit load.
+struct alignas(16) Iq3Tile {
+    float d;
+    uint8_t scale[8];
+    uint4 groups[8];
+};
+static_assert(sizeof(Iq3Tile) == 144);
+
+__device__ __forceinline__ int odd_bytes(uint32_t nibbles) {
+    // Bias each byte by 128 before subtracting 15, then flip its sign bit.
+    return ((nibbles & 0x0f0f0f0fu) * 2 + 0x71717171u) ^ 0x80808080u;
+}
+
+__global__ void iq3_tile_gemv(const Iq3Tile* __restrict__ w,
+                              const block_q8_1* __restrict__ x,
+                              float* __restrict__ out, int n, int k, int padded) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n) return;
+    x += size_t(blockIdx.y) * (padded / 32);
+    w += size_t(row) * (k / 256);
+    float acc = 0;
+    for (int i = threadIdx.x; i < k / 32; i += 32) {
+        const Iq3Tile& b = w[i / 8];
+        const uint4 qs = b.groups[i % 8];
+        const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};
+        const auto* q = reinterpret_cast<const int*>(x[i].qs);
+        int dot = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            dot = ggml_cuda_dp4a(odd_bytes(words[j]), q[j], dot);
+            dot = ggml_cuda_dp4a(odd_bytes(words[j] >> 4), q[4+j], dot);
+        }
+        acc += dot * ((b.d * b.scale[i % 8]) * __low2float(x[i].ds));
+    }
+    acc = warp_reduce_sum(acc);
+    if (threadIdx.x == 0) out[size_t(blockIdx.y) * n + row] = acc;
+}
+
+__global__ void pack_iq3_tiles(const block_iq3_s* src, Iq3Tile* dst, size_t blocks) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t i = index / 8;
+    if (i >= blocks) return;
+    const int g = index % 8;
+    const auto& b = src[i];
+    if (g == 0) dst[i].d = __half2float(b.d);
+    dst[i].scale[g] = 2 * ((b.scales[g/2] >> (4*(g&1))) & 15) + 1;
+    uint32_t words[4] = {};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int code = b.qs[8*g+j] | (((b.qh[g] >> j) & 1) << 8);
+        const int signs = b.signs[4*g+j/2] >> (4*(j&1));
+        const uint32_t q = iq_signed4(iq3s_grid_cu[code], signs);
+        // Convert signed odd bytes to four independent indices (v+15)/2.
+        const uint32_t ids = (((q ^ 0x80808080u) - 0x71717171u) >> 1) & 0x0f0f0f0fu;
+        words[j%4] |= ids << (4*(j/4));
+    }
+    dst[i].groups[g] = make_uint4(words[0], words[1], words[2], words[3]);
+}
+
+extern "C" int gguf_pack_iq3_s(const void* w, void* dst, size_t blocks, cudaStream_t stream) {
+    pack_iq3_tiles<<<(blocks+15)/16,128,0,stream>>>(
+        static_cast<const block_iq3_s*>(w), static_cast<Iq3Tile*>(dst), blocks);
+    return cudaGetLastError();
+}
+
 extern "C" void gguf_gemm(
     const float *inputs,
     const void *weights,
@@ -643,6 +719,11 @@ extern "C" void gguf_gemm(
             if (use_prefill_kernel) LAUNCH_GGUF_GEMM_PREFILL(QK_IQ2_S, QI_IQ2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1);
             else LAUNCH_GGUF_GEMM(QK_IQ2_S, QI_IQ2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1);
             break;
+        case 15:
+            iq3_tile_gemv<<<grid_dim, block_dim, 0, stream>>>(
+                static_cast<const Iq3Tile*>(weights), static_cast<const block_q8_1*>(input_q8_1),
+                outputs, size_n, size_k, k_padded);
+            break;
         case 14:
             if (use_prefill_kernel) LAUNCH_GGUF_GEMM_PREFILL(QK_IQ1_M, QI_IQ1_M, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1);
             else LAUNCH_GGUF_GEMM(QK_IQ1_M, QI_IQ1_M, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1);
@@ -651,4 +732,241 @@ extern "C" void gguf_gemm(
             break;
     }
     cudaFreeAsync(input_q8_1, stream);
+}
+// Expand eight adjacent weights per lane for coalesced 128-bit stores.
+// GGUF superblocks can be only two-byte aligned.
+template<int Type>
+__device__ __forceinline__ void gguf_unpack8(
+    const void *weights, size_t block, int lane, float (&v)[8]) {
+    const int group = lane / 4;
+    const int part = lane % 4;
+    if constexpr (Type == 15) {
+        const auto& b = static_cast<const Iq3Tile*>(weights)[block];
+        const auto* qs = reinterpret_cast<const uint32_t*>(&b.groups[group]);
+        const float d = b.d * b.scale[group];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int word = odd_bytes(qs[2*(part%2)+j] >> (4*(part/2)));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[4*j+i] = d * int8_t(word >> (8*i));
+        }
+    } else if constexpr (Type == 1 || Type == 4) {
+        using Block = typename std::conditional<Type == 1, block_q4_K, block_q5_K>::type;
+        const auto &b = static_cast<const Block *>(weights)[block];
+        uint8_t scale, min;
+        get_scale_min_k4(group, b.scales, scale, min);
+        const float d = __low2float(b.dm) * scale;
+        const float offset = __high2float(b.dm) * min;
+        const int base = (group / 2) * 32 + part * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int q = (b.qs[base + i] >> (4 * (group & 1))) & 15;
+            if constexpr (Type == 4) q |= ((b.qh[part * 8 + i] >> group) & 1) << 4;
+            v[i] = d * q - offset;
+        }
+    } else {
+        float d;
+        uint32_t lo, hi, signs;
+        if constexpr (Type == 12) {
+            const auto &b = static_cast<const block_iq3_s *>(weights)[block];
+            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+            const unsigned high = b.qh[group] >> (2 * part);
+            lo = iq3s_grid_cu[(pair & 255) | ((high & 1) << 8)];
+            hi = iq3s_grid_cu[(pair >> 8) | ((high & 2) << 7)];
+            signs = b.signs[lane];
+            d = __half2float(b.d) * (2 * ((b.scales[group/2] >> (4 * (group & 1))) & 15) + 1);
+        } else if constexpr (Type == 8) {
+            const auto &b = static_cast<const block_iq3_xxs *>(weights)[block];
+            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+            lo = iq3xxs_grid_cu[pair & 255];
+            hi = iq3xxs_grid_cu[pair >> 8];
+            const uint32_t aux = get_int_from_uint8(b.qs + 64, group);
+            signs = ksigns_iq2xs_cu[(aux >> (7 * part)) & 127];
+            d = __half2float(b.d) * (0.25f + (aux >> 28) * 0.5f);
+        } else {
+            static_assert(Type == 13);
+            const auto &b = static_cast<const block_iq2_s *>(weights)[block];
+            const uint64_t grid = iq2s_grid_cu[b.qs[lane] | ((b.qh[group] << (8 - 2 * part)) & 768)];
+            lo = grid;
+            hi = grid >> 32;
+            signs = b.qs[32 + lane];
+            d = __half2float(b.d) * (0.125f + 0.25f * ((b.scales[group] >> (4 * (part/2))) & 15));
+        }
+        int32_t a = iq_signed4(lo, signs);
+        int32_t b = iq_signed4(hi, signs >> 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = d * int8_t(a >> (8 * i));
+            v[4+i] = d * int8_t(b >> (8 * i));
+        }
+    }
+}
+
+template<int Type>
+__global__ void gguf_unpack_f16(const void *weights, uint4 *out, size_t blocks) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i / 32 >= blocks) return;
+    float v[8];
+    gguf_unpack8<Type>(weights, i / 32, i % 32, v);
+    uint4 result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        reinterpret_cast<half2 *>(&result)[j] = __floats2half2_rn(v[2*j], v[2*j+1]);
+    out[i] = result;
+}
+
+extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t elements,
+                                     int type, cudaStream_t stream) {
+    const size_t blocks = elements / 256;
+    if (elements % 256 || !blocks) return cudaErrorInvalidValue;
+    const size_t grid = (blocks + 3) / 4;
+    switch (type) {
+#define UNPACK(t) case t: gguf_unpack_f16<t><<<grid, 128, 0, stream>>>(weights, static_cast<uint4 *>(output), blocks); break
+        UNPACK(1);
+        UNPACK(4);
+        UNPACK(8);
+        UNPACK(12);
+        UNPACK(13);
+        UNPACK(15);
+#undef UNPACK
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
+// Optional E4M3 prefill. Both scales stay on device. Weight bounds come from
+// the superblock scales so a full intermediate half matrix is never needed.
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+
+namespace {
+template<int Type>
+__global__ void gguf_absmax(const void* data, int count, float* scale) {
+    float peak = 1.e-10f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+        float bound;
+        if constexpr (Type == 0) {
+            const float4 x = static_cast<const float4*>(data)[i];
+            bound = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+        } else if constexpr (Type == 1 || Type == 4) {
+            using B = typename std::conditional<Type == 1, block_q4_K, block_q5_K>::type;
+            float2 dm = __half22float2(static_cast<const B*>(data)[i].dm);
+            bound = 63.f * ((Type == 1 ? 15 : 31) * fabsf(dm.x) + fabsf(dm.y));
+        } else if constexpr (Type == 8) {
+            bound = fabsf(__half2float(static_cast<const block_iq3_xxs*>(data)[i].d)) * (62 * 7.75f);
+        } else if constexpr (Type == 15) {
+            bound = fabsf(static_cast<const Iq3Tile*>(data)[i].d) * (15 * 31);
+        } else if constexpr (Type == 12) {
+            bound = fabsf(__half2float(static_cast<const block_iq3_s*>(data)[i].d)) * (15 * 31);
+        } else {
+            bound = fabsf(__half2float(static_cast<const block_iq2_s*>(data)[i].d)) * (43 * 3.875f);
+        }
+        peak = fmaxf(peak, bound);
+    }
+    peak = warp_reduce_max(peak);
+    if ((threadIdx.x & 31) == 0)
+        atomicMax(reinterpret_cast<unsigned*>(scale), __float_as_uint(peak / 448.f));
+}
+
+template<int Type>
+__global__ void gguf_pack_e4m3(const void* src, uint2* out, int size, const float* scale) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float v[8];
+    if constexpr (Type == 0) {
+        const auto* x = static_cast<const float4*>(src) + 2*i;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float4 a = x[j];
+            v[4*j] = a.x;
+            v[4*j+1] = a.y;
+            v[4*j+2] = a.z;
+            v[4*j+3] = a.w;
+        }
+    } else {
+        gguf_unpack8<Type>(src, i / 32, i % 32, v);
+    }
+    const float mul = 1.f / *scale;
+    uint2 result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 x = make_float2(v[2*j]*mul,v[2*j+1]*mul);
+        reinterpret_cast<uint16_t*>(&result)[j] = __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
+    }
+    out[i] = result;
+}
+
+template<int Type>
+void pack_matrix(const void* data, int elements, void* out, float* scale, cudaStream_t stream) {
+    const int count = Type == 0 ? elements/4 : elements/256;
+    gguf_absmax<Type><<<min(512, (count+255)/256), 256, 0, stream>>>(data, count, scale);
+    gguf_pack_e4m3<Type><<<((elements/8)+127)/128,128,0,stream>>>(
+        data, static_cast<uint2*>(out), elements/8, scale);
+}
+
+struct LtContext {
+    cublasLtHandle_t handle = nullptr;
+    LtContext() { cublasLtCreate(&handle); }
+    ~LtContext() { if (handle) cublasLtDestroy(handle); }
+};
+
+struct MatmulDesc {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t w = nullptr, x = nullptr, y = nullptr;
+    ~MatmulDesc() {
+        if (op) cublasLtMatmulDescDestroy(op);
+        if (w) cublasLtMatrixLayoutDestroy(w);
+        if (x) cublasLtMatrixLayoutDestroy(x);
+        if (y) cublasLtMatrixLayoutDestroy(y);
+    }
+};
+}
+
+extern "C" int gguf_prefill_fp8(
+    const float* x, const void* w, float* y, int m, int n, int k, int type,
+    uint8_t* tmp, size_t workspace_bytes, cudaStream_t stream) {
+    thread_local LtContext lt;
+    if (!lt.handle) return 1;
+    // Scratch is provided by the caller and follows the lifetime of this stream.
+    void *w8 = tmp, *x8 = tmp + size_t(n)*k;
+    auto* scales = reinterpret_cast<float*>(tmp + (size_t(m)+n)*k);
+    auto* workspace = reinterpret_cast<uint8_t*>(scales) + 256;
+    // Both scalar pointers must be 16-byte aligned for cuBLASLt.
+    float* sx = scales + 4;
+    MatmulDesc desc;
+    cublasOperation_t trans = CUBLAS_OP_T;
+    if (cublasLtMatmulDescCreate(&desc.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scales, sizeof(scales)) ||
+        cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx, sizeof(sx)) ||
+        cublasLtMatrixLayoutCreate(&desc.w, CUDA_R_8F_E4M3, k, n, k) ||
+        cublasLtMatrixLayoutCreate(&desc.x, CUDA_R_8F_E4M3, k, m, k) ||
+        cublasLtMatrixLayoutCreate(&desc.y, CUDA_R_32F, n, m, n)) return 1;
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref)) return 1;
+    cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace_bytes,sizeof(workspace_bytes));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int count = 0;
+    auto err = cublasLtMatmulAlgoGetHeuristic(lt.handle,desc.op,desc.w,desc.x,desc.y,desc.y,pref,1,&heur,&count);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (err || !count) return 1;
+    if (cudaMemsetAsync(scales, 0, sizeof(float)*8, stream)) return 2;
+    pack_matrix<0>(x,m*k,x8,sx,stream);
+    switch (type) {
+#define PACK(t) case t: pack_matrix<t>(w,n*k,w8,scales,stream); break
+        PACK(1);
+        PACK(4);
+        PACK(8);
+        PACK(12);
+        PACK(13);
+        PACK(15);
+#undef PACK
+        default: return 1;
+    }
+    const float alpha=1.f, beta=0.f;
+    if (cudaGetLastError() != cudaSuccess) return 2;
+    const auto status = cublasLtMatmul(lt.handle, desc.op, &alpha, w8, desc.w, x8, desc.x,
+        &beta, y, desc.y, y, desc.y, &heur.algo, workspace, workspace_bytes, stream);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED) return 1;
+    return status == CUBLAS_STATUS_SUCCESS ? 0 : 2;
 }

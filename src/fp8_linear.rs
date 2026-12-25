@@ -94,12 +94,8 @@ pub fn fp8_matmul_with_input_scale(
         input.contiguous()?
     };
 
-    // Qwen3.8 and other compressed-tensors channel-wise FP8 checkpoints use
-    // [N, 1] scales with block geometry [1, K].  The generic CUDA fallback
-    // switches to WMMA for M > 32, where dequantized weights are rounded to
-    // BF16/F16 in shared memory before the FP32 MMA.  Use the FP32
-    // dequantizing channel-wise kernel instead; this is the reference path
-    // for this format and rounds only at the output.
+    // A single scale per output row can be factored out of the dot product.
+    // Keep the scale in FP32 up to the final output conversion.
     #[cfg(feature = "cuda")]
     {
         let (n, k_w) = weight.dims2()?;
@@ -171,10 +167,8 @@ pub fn fp8_matmul_with_input_scale(
 
 /// FP8 W8A16 matrix multiplication for one scale per output channel.
 ///
-/// This deliberately uses the FP32 dequantizing CUDA kernel for every M,
-/// including large prefill matrices.  The regular fallback's WMMA path
-/// stores dequantized weights in the output dtype before the MMA, which is
-/// materially less accurate for BF16 channel-wise scales.
+/// Both GEMV and WMMA accumulate unscaled E4M3 products in FP32, then
+/// apply the scale once per output element.
 #[cfg(feature = "cuda")]
 fn fp8_matmul_channelwise(
     input: &Tensor,
@@ -1493,6 +1487,55 @@ fn ue8m0_decode_matches_multirow_matmul() -> Result<()> {
                 .to_vec2::<f32>()?
         );
         assert_eq!(before, x.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn channelwise_fp8_matches_scaled_dot_product() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let sm = cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
+    // Exact E4M3 values keep the dot product representable in FP32, including
+    // cancellation. Non-dyadic scales expose rounding before accumulation.
+    let values = [
+        (0x38u8, 1.),
+        (0xb8, -1.),
+        (0x30, 0.5),
+        (0x44, 3.),
+        (1, 1. / 512.),
+    ];
+    for (m, n, k) in [(1, 131, 384), (4, 15, 132), (7, 9, 47), (69, 71, 192)] {
+        let ix = |i: usize| (i * 7 + i / 83) % values.len();
+        let raw = (0..n * k).map(|i| values[ix(i)].0).collect::<Vec<_>>();
+        let w = Tensor::from_raw_buffer(&raw, DType::F8E4M3, &[n, k], &dev)?;
+        let scales = (0..n).map(|j| (j + 1) as f32 / 137.).collect::<Vec<_>>();
+        let scale = Tensor::from_slice(&scales, (n, 1), &dev)?;
+        let x = (0..m * k).map(|i| (i % 19) as f32 - 8.).collect::<Vec<_>>();
+        let input = Tensor::from_slice(&x, (m, k), &dev)?;
+        let mut reference = Vec::new();
+        for row in x.chunks_exact(k) {
+            for (j, s) in scales.iter().enumerate() {
+                let dot: f32 = row
+                    .iter()
+                    .enumerate()
+                    .map(|(c, a)| a * values[ix(j * k + c)].1)
+                    .sum();
+                reference.push(dot * s);
+            }
+        }
+        let expected = Tensor::from_vec(reference, (m, n), &dev)?;
+        for dtype in [DType::F16, DType::BF16] {
+            if dtype == DType::BF16 && sm < 80 {
+                continue;
+            }
+            let got = fp8_matmul(&input.to_dtype(dtype)?, &w, &scale, None, &[1, k], m > 1)?;
+            let expected = expected.to_dtype(dtype)?.to_dtype(DType::F32)?;
+            assert_eq!(
+                got.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                expected.to_vec2::<f32>()?
+            );
+        }
     }
     Ok(())
 }

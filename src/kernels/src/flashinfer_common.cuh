@@ -76,7 +76,8 @@ static inline bool ValidatePrefillPlanInfoBounds(
 template <bool use_custom_mask, bool use_sliding_window, bool use_logits_soft_cap, bool use_alibi>
 using DefaultAttentionAlias =
     DefaultAttention<use_custom_mask, use_sliding_window, use_logits_soft_cap, use_alibi>;
-using DefaultDecodeAttention = DefaultAttentionAlias<false, false, false, false>;
+// A negative window_left resolves to the full KV length in DefaultAttention.
+using DefaultDecodeAttention = DefaultAttentionAlias<false, true, false, false>;
 #else // SM_90_PASS defined (Hopper FA3 path)
 template <bool use_custom_mask, bool use_sliding_window, bool use_logits_soft_cap, bool use_alibi>
 using DefaultAttentionAlias = DefaultAttention<use_logits_soft_cap>;

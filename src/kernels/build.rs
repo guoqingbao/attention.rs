@@ -41,6 +41,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/moe_w2_pack.cu");
     println!("cargo:rerun-if-changed=src/moe_gemm_wmma.cu");
     println!("cargo:rerun-if-changed=src/moe_gemm_gguf.cu");
+    println!("cargo:rerun-if-changed=src/gguf/gguf.cuh");
     println!("cargo:rerun-if-changed=src/gguf_gemm.cu");
     println!("cargo:rerun-if-changed=src/gguf_gemm_multi.cu");
     println!("cargo:rerun-if-changed=src/moe_gguf_small_m.cu");
@@ -382,6 +383,7 @@ fn main() -> Result<()> {
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cublasLt");
 
     Ok(())
 }

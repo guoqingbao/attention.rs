@@ -1121,6 +1121,9 @@ impl PagedAttention {
                         16
                     };
 
+                    // The paged cache window includes the current token.
+                    // FlashInfer's inclusive left distance counts only earlier keys.
+                    let window_left = self.sliding_window.map(|n| n.saturating_sub(1) as i32);
                     if input_metadata.is_prefill {
                         let plan_info = fm.prefill_plan_info.as_ref().ok_or_else(|| {
                             candle_core::Error::msg(
@@ -1143,7 +1146,7 @@ impl PagedAttention {
                             key_value_heads,
                             head_size,
                             self.scale as f32,
-                            Some(self.sliding_window.unwrap_or(0) as i32),
+                            window_left,
                             Some(softcapping.unwrap_or(0.0f64) as f32),
                             plan_info,
                             fm.use_cuda_graph,
@@ -1170,7 +1173,7 @@ impl PagedAttention {
                             self.scale as f32,
                             plan_info,
                             fm.use_cuda_graph,
-                            Some(self.sliding_window.unwrap_or(0) as i32),
+                            window_left,
                             Some(softcapping.unwrap_or(0.0f64) as f32),
                         );
                     }
