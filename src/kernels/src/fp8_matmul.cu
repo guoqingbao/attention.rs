@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -166,7 +167,7 @@ __global__ void fp8_matmul_kernel(const T *__restrict__ input,
 
 #define BK 32 
 
-template <typename T, typename ScaleT, int BM, int BN, int WMMA_M, int WMMA_N, int WMMA_K, bool AlignedUE8M0 = false>
+template <typename T, typename ScaleT, int BM, int BN, int WMMA_M, int WMMA_N, int WMMA_K, bool AlignedUE8M0 = false, bool Channelwise = false>
 __global__ void fp8_wmma_matmul(
     const T *__restrict__ input,
     const uint8_t *__restrict__ weight,
@@ -242,11 +243,13 @@ __global__ void fp8_wmma_matmul(
 
     // Loop over K in chunks of BK
     for (int k_step = 0; k_step < K; k_step += BK) {
-#ifndef NO_BF16_KERNEL
-        if constexpr (AlignedUE8M0) {
-            // Both tiles fit within a single 128 x 128 scale block.
-            const float scale = attention_rs::e8m0::read_scale(
-                weight_scale, (bx * BN / 128) * scale_row_stride + k_step / 128);
+        if constexpr (AlignedUE8M0 || Channelwise) {
+            float scale = 1.f;
+            if constexpr (AlignedUE8M0) {
+                // Both tiles fit within a single 128 x 128 scale block.
+                scale = attention_rs::e8m0::read_scale(
+                    weight_scale, (bx * BN / 128) * scale_row_stride + k_step / 128);
+            }
             #pragma unroll
             for (int i = tid; i < BM * BK / 8; i += 128) {
                 int row = i / (BK / 8), col = (i * 8) % BK;
@@ -258,17 +261,28 @@ __global__ void fp8_wmma_matmul(
             #pragma unroll
             for (int i = tid; i < BN * BK / 4; i += 128) {
                 int row = i / (BK / 4), col = (i * 4) % BK;
-                auto src = weight + size_t(bx * BN + row) * K + k_step + col;
-                uint32_t packed = *reinterpret_cast<const uint32_t*>(src);
+                int gn = bx * BN + row;
+                uint32_t packed = 0;
+                if (gn < N) {
+                    auto src = weight + size_t(gn) * K + k_step + col;
+                    packed = *reinterpret_cast<const uint32_t*>(src);
+                }
                 float2 a = vllm::fp8::fp8_pair_to_float2(packed);
                 float2 b = vllm::fp8::fp8_pair_to_float2(packed >> 16);
-                auto dst = reinterpret_cast<__nv_bfloat162*>(&s_b[row][col]);
-                dst[0] = __floats2bfloat162_rn(a.x * scale, a.y * scale);
-                dst[1] = __floats2bfloat162_rn(b.x * scale, b.y * scale);
-            }
-        } else
+                if constexpr (std::is_same_v<T, half>) {
+                    auto dst = reinterpret_cast<half2*>(&s_b[row][col]);
+                    dst[0] = __floats2half2_rn(a.x, a.y);
+                    dst[1] = __floats2half2_rn(b.x, b.y);
+                }
+#ifndef NO_BF16_KERNEL
+                else {
+                    auto dst = reinterpret_cast<__nv_bfloat162*>(&s_b[row][col]);
+                    dst[0] = __floats2bfloat162_rn(a.x * scale, a.y * scale);
+                    dst[1] = __floats2bfloat162_rn(b.x * scale, b.y * scale);
+                }
 #endif
-        {
+            }
+        } else {
         // Cooperative Load A -> Smem ---
         #pragma unroll
         for(int i=0; i < (BM * BK) / 128; ++i) {
@@ -396,30 +410,69 @@ __global__ void fp8_wmma_matmul(
             
         if (global_r < M && global_c < N) {
              float val = s_out[r][c];
+             if constexpr (Channelwise) val *= weight_scale[global_c];
              vllm::from_float(output[global_r * N + global_c], val);
         }
     }
 }
 
-// Channel-wise compressed-tensors FP8 uses one F32 scale for every output
-// row: scale[n] applies to all K values of weight[n, :].  The WMMA path above
-// first converts each dequantized weight to T in shared memory.  That is a
-// precision loss for this format (especially when T is BF16), and it is
-// needlessly repeated for every K tile.  Keep this path on the FP32
-// dequantizing kernel, whose accumulator already stays in FP32, and only
-// round once when writing the requested output dtype.
+// E4M3 values are exactly representable in both half and bfloat16. Apply the
+// channel scale to the FP32 dot product once, before rounding the output.
+template <typename T, bool Vectorized>
+__global__ void fp8_channel_gemv(const T* __restrict__ input,
+                                 const uint8_t* __restrict__ weight,
+                                 const float* __restrict__ scales,
+                                 T* __restrict__ output, int n, int k) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  if (row >= n) return;
+  const int lane = threadIdx.x % 32;
+  input += size_t(blockIdx.y) * k;
+  weight += size_t(row) * k;
+  float sum = 0.f;
+  if constexpr (Vectorized) {
+    for (int col = lane * 4; col < k; col += 128) {
+      uint32_t bits = *reinterpret_cast<const uint32_t*>(weight + col);
+      uint2 x = *reinterpret_cast<const uint2*>(input + col);
+      float2 a = vllm::fp8::fp8_pair_to_float2(bits);
+      float2 b = vllm::fp8::fp8_pair_to_float2(bits >> 16);
+      const auto* v = reinterpret_cast<const T*>(&x);
+      sum = fmaf(float(v[0]), a.x, sum);
+      sum = fmaf(float(v[1]), a.y, sum);
+      sum = fmaf(float(v[2]), b.x, sum);
+      sum = fmaf(float(v[3]), b.y, sum);
+    }
+  } else {
+    for (int col = lane; col < k; col += 32)
+      sum = fmaf(float(input[col]), vllm::fp8::dispatch_fp8_to_float(weight[col]), sum);
+  }
+  #pragma unroll
+  for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+  if (!lane) vllm::from_float(output[size_t(blockIdx.y) * n + row], sum * scales[row]);
+}
+
 template <typename T>
 static void fp8_matmul_channelwise_impl(
     const T *input, const uint8_t *weight, const float *weight_scale,
     T *output, int M, int N, int K, cudaStream_t stream) {
-  constexpr int BM = 8;
-  constexpr int BN = 64;
-  constexpr int BK_S = 32;
-  dim3 block(BN, BM);
-  dim3 grid(CEILDIV(N, BN), CEILDIV(M, BM));
-  fp8_matmul_kernel<T, float, BM, BN, BK_S>
-      <<<grid, block, 0, stream>>>(input, weight, weight_scale, output, M, N, K,
-                                   1, 1, K);
+  if (M > 4 && K % BK == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(weight) % 4 == 0) {
+    dim3 grid(CEILDIV(N, 64), CEILDIV(M, 64));
+    fp8_wmma_matmul<T, float, 64, 64, 16, 16, 16, false, true>
+        <<<grid, 128, 0, stream>>>(input, weight, weight_scale, output, M, N, K, 1, 1, K);
+    return;
+  }
+  // Keep grid.y within the CUDA limit even for long unaligned inputs.
+  for (int start = 0; start < M; start += 65535) {
+    dim3 grid(CEILDIV(N, 4), std::min(M - start, 65535));
+    auto x = input + size_t(start) * K;
+    auto y = output + size_t(start) * N;
+    if (K % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(weight) % 4 == 0) {
+      fp8_channel_gemv<T, true><<<grid, 128, 0, stream>>>(x, weight, weight_scale, y, N, K);
+    } else {
+      fp8_channel_gemv<T, false><<<grid, 128, 0, stream>>>(x, weight, weight_scale, y, N, K);
+    }
+  }
 }
 
 extern "C" void fp8_matmul_f16_channelwise(
