@@ -42,6 +42,24 @@
 // We undef FLASH_HDIM before each include and rename via preprocessor
 
 // ============================================================================
+// Uncompressed prefill reads exactly FLASH_HDIM elements per head.
+#define FLASH_HDIM 64
+#define flash_prefill_paged flash_prefill_paged_64
+#include "flash_prefill_paged.cuh"
+#undef flash_prefill_paged
+#undef FLASH_HDIM
+#undef HDIM
+#undef HDIM_PAD
+#undef BR
+#undef BC
+#undef PAD_KV
+#undef PAD_P
+#undef N_TILES_PER_WARP
+#undef TILE_CHUNKS
+#undef LOAD_KV_TILE_BF16
+#undef PREFILL_USE_DYNAMIC_SMEM
+
+// ============================================================================
 // HDIM=128 variants
 // ============================================================================
 #define FLASH_HDIM 128
@@ -429,7 +447,9 @@ extern "C" void call_flash_prefill_paged(
                 block_tables, block_table_stride, cu_seqlens_q, context_lens, \
                 num_q_heads, num_kv_heads, head_dim, cache_block_size, \
                 sliding_window, causal, inv_sqrt_d, softcap)
-        if (head_dim <= 128) {
+        if (head_dim == 64) {
+            LAUNCH_PREFILL(64, 128, 0);
+        } else if (head_dim <= 128) {
             LAUNCH_PREFILL(128, 128, 0);
         } else if (head_dim <= 256) {
             unsigned int smem = (32*264 + 2*32*264 + 32*264) * 2 + 32*40*2 + 32*2*4;
@@ -458,7 +478,9 @@ extern "C" void call_flash_prefill_paged(
                 block_tables, block_table_stride, cu_seqlens_q, context_lens, \
                 num_q_heads, num_kv_heads, head_dim, cache_block_size, \
                 sliding_window, causal, inv_sqrt_d, softcap)
-        if (head_dim <= 128) {
+        if (head_dim == 64) {
+            LAUNCH_PREFILL(64, 128, 0);
+        } else if (head_dim <= 128) {
             LAUNCH_PREFILL(128, 128, 0);
         } else if (head_dim <= 256) {
             unsigned int smem = (32*264 + 2*32*264 + 32*264) * 2 + 32*40*2 + 32*2*4;
