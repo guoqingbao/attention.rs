@@ -4080,6 +4080,41 @@ fn sparse_attention_skips_holes_and_partial_warps() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn tiled_sparse_attention_matches_scalar_online_updates() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let q = Tensor::rand(-1f32, 1., (2, 3, 512), &dev)?.to_dtype(DType::BF16)?;
+    // Starting one BF16 into the allocation forces the scalar fallback.
+    let shifted = Tensor::rand(-2f32, 2., 1 + 41 * 512, &dev)?
+        .to_dtype(DType::BF16)?
+        .narrow(0, 1, 41 * 512)?
+        .reshape((41, 512))?;
+    let aligned = Tensor::from_vec(
+        shifted.flatten_all()?.to_vec1::<half::bf16>()?,
+        (41, 512),
+        &dev,
+    )?;
+    let sink = Tensor::from_vec(vec![-0.25f32, 0., 1.5], 3, &dev)?;
+    let indices: Vec<_> = (0..2 * 103)
+        .map(|i| {
+            if i % 7 == 0 || (32..64).contains(&i) {
+                u32::MAX
+            } else {
+                (i * 23) % 43
+            }
+        })
+        .collect();
+    let indices = Tensor::from_vec(indices, (2, 103), &dev)?;
+    let run = |kv| {
+        sparse_attention(&q, kv, &sink, &indices, 2, 3, 512, 41, 103, 0.125)?
+            .flatten_all()?
+            .to_vec1::<half::bf16>()
+    };
+    assert_eq!(run(&aligned)?, run(&shifted)?);
+    Ok(())
+}
+
 /// Apply DeepSeek V4's clipped SwiGLU, route weighting and W2 FP8 activation QAT.
 #[cfg(feature = "cuda")]
 pub fn routed_swiglu(gate_up: &Tensor, routes: &Tensor, limit: f32) -> Result<Tensor> {

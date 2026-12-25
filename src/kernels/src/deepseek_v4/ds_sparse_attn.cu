@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -125,6 +126,95 @@ __global__ void ds_sparse_attn_kernel(
     out[out_base + tid * dims_per_thread + i] = __float2bfloat16(acc[i] * inv_sum);
 }
 
+// Each warp computes a different gathered row. Stage the values alongside
+// the scores so all threads can apply the online updates in index order.
+// The eight warp reductions reproduce the scalar kernel's summation tree.
+__global__ void ds_sparse_attn_pairs(
+    const __nv_bfloat162 *__restrict__ q,
+    const __nv_bfloat162 *__restrict__ kv,
+    const float *__restrict__ sink, const int *__restrict__ indices,
+    __nv_bfloat162 *__restrict__ out, int kv_len, int topk, float scale) {
+  constexpr int warps = kSparseThreads / 32;
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const size_t base = (size_t(blockIdx.x) * gridDim.y + blockIdx.y) * kSparseThreads;
+  indices += size_t(blockIdx.x) * topk;
+  __shared__ __nv_bfloat162 values[32][kSparseThreads];
+  __shared__ float scores[32], corrections[32], probabilities[32], weights[32];
+  float2 query[warps];
+  #pragma unroll
+  for (int i = 0; i < warps; ++i)
+    query[i] = __bfloat1622float2(q[base + i * 32 + lane]);
+
+  float maximum = -INFINITY;
+  float sum = 0.0f;
+  float2 acc = {0.0f, 0.0f};
+  for (int start = 0; start < topk; start += 32) {
+    int idx = start + lane < topk ? indices[start + lane] : -1;
+    unsigned valid = __ballot_sync(0xffffffff, idx >= 0 && idx < kv_len);
+    if (!valid) continue;
+    #pragma unroll 1
+    for (int offset = 0; offset < 32; offset += warps) {
+      int r = offset + warp;
+      int row = __shfl_sync(0xffffffff, idx, offset + warp);
+      if (valid & (1u << r)) {
+        float score = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < warps; ++i) {
+          int col = i * 32 + lane;
+          auto pair = kv[size_t(row) * kSparseThreads + col];
+          values[r][col] = pair;
+          float2 key = __bfloat1622float2(pair);
+          float part = query[i].x * key.x + query[i].y * key.y;
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1)
+            part += __shfl_down_sync(0xffffffff, part, off);
+          score += part;
+        }
+        if (lane == 0) scores[r] = score * scale;
+      }
+    }
+    __syncthreads();
+
+    // Prefix maxima give each lane the same rescaling factors as an
+    // in-order online softmax. Invalid rows contribute no updates.
+    if (warp == 0) {
+      bool active = valid & (1u << lane);
+      float score = active ? scores[lane] : -INFINITY;
+      float next = fmaxf(maximum, score);
+      #pragma unroll
+      for (int step = 1; step < 32; step *= 2)
+        next = fmaxf(next, __shfl_up_sync(0xffffffff, next, step));
+      float prev = __shfl_up_sync(0xffffffff, next, 1);
+      float prob = active ? expf(score - next) : 0.0f;
+      probabilities[lane] = prob;
+      corrections[lane] = active ? expf((lane ? prev : maximum) - next) : 1.0f;
+      weights[lane] = ds_sparse_round_bf16(prob);
+      scores[lane] = next;
+    }
+    __syncthreads();
+    maximum = scores[31];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+      if (!(valid & (1u << r))) continue;
+      float2 value = __bfloat1622float2(values[r][tid]);
+      float correction = corrections[r];
+      sum = sum * correction + probabilities[r];
+      acc.x = fmaf(weights[r], value.x, acc.x * correction);
+      acc.y = fmaf(weights[r], value.y, acc.y * correction);
+    }
+    __syncthreads();
+  }
+  float s = sink[blockIdx.y];
+  float next = fmaxf(maximum, s);
+  float correction = expf(maximum - next);
+  sum = sum * correction + expf(s - next);
+  float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+  out[base + tid] = __floats2bfloat162_rn(
+      acc.x * correction * inverse, acc.y * correction * inverse);
+}
+
 extern "C" int ds_sparse_attn_dispatch(
     const void* q, const void* kv, const void* attn_sink,
     const int* topk_idxs, void* out,
@@ -138,6 +228,13 @@ extern "C" int ds_sparse_attn_dispatch(
     return (int)cudaErrorInvalidValue;
   }
   dim3 grid(seq_len, num_heads);
+  if (head_dim == 2 * kSparseThreads &&
+      ((uintptr_t(q) | uintptr_t(kv) | uintptr_t(out)) % alignof(__nv_bfloat162)) == 0) {
+    ds_sparse_attn_pairs<<<grid, kSparseThreads, 0, stream>>>(
+        (const __nv_bfloat162*)q, (const __nv_bfloat162*)kv, (const float*)attn_sink,
+        topk_idxs, (__nv_bfloat162*)out, kv_len, topk, softmax_scale);
+    return (int)cudaGetLastError();
+  }
   ds_sparse_attn_kernel<<<grid, kSparseThreads, 0, stream>>>(
       (const __nv_bfloat16*)q, (const __nv_bfloat16*)kv, (const float*)attn_sink,
       topk_idxs, (__nv_bfloat16*)out, num_heads, head_dim, kv_len, topk, softmax_scale);
