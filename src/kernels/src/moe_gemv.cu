@@ -937,3 +937,46 @@ extern "C" void moe_gemv_wna16(
   }
 #endif
 }
+
+// Adjacent threads own adjacent channels. Reduce in routing order and
+// convert only the final result, including when the collective needs FP32.
+template<class In, class Out, int Routes = 0>
+__global__ void sum_expert_rows(const In* in, Out* out, int width, int count, int topk) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int routes = Routes ? Routes : topk;
+    const size_t base = (size_t)(i / width) * (routes - 1) * width + i;
+    float sum = 0.f;
+    for (int j = 0; j < routes; ++j)
+        sum += float(in[base + (size_t)j * width]);
+    out[i] = Out(sum);
+}
+
+template<class In, class Out>
+static void launch_expert_sum(const In* input, Out* output, int width, int count,
+                              int topk, cudaStream_t stream) {
+    const int blocks = 1 + (count - 1) / 128;
+    if (topk == 8)
+        sum_expert_rows<In, Out, 8><<<blocks, 128, 0, stream>>>(input, output, width, count, topk);
+    else
+        sum_expert_rows<<<blocks, 128, 0, stream>>>(input, output, width, count, topk);
+}
+
+extern "C" int moe_sum_experts(const void* input, void* output, int width, int count,
+                               int topk, int bf16, int fp32_out, cudaStream_t stream) {
+    if (bf16) {
+#ifndef NO_BF16_KERNEL
+        auto src = static_cast<const nv_bfloat16*>(input);
+        if (fp32_out)
+            launch_expert_sum(src, static_cast<float*>(output), width, count, topk, stream);
+        else
+            launch_expert_sum(src, static_cast<nv_bfloat16*>(output), width, count, topk, stream);
+#else
+        return cudaErrorNotSupported;
+#endif
+    } else {
+        launch_expert_sum(static_cast<const float*>(input), static_cast<float*>(output),
+                          width, count, topk, stream);
+    }
+    return cudaGetLastError();
+}

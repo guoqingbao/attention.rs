@@ -90,17 +90,32 @@ static __device__ __forceinline__ float ds_sigmoid(float x) {
   return 1.0f / (1.0f + expf(-x));
 }
 
-// TileLang AllReduce<..., 4, 1> and AllReduce<..., 16, 4> both use an
-// XOR-butterfly: pair lanes (0,2)/(1,3), then combine those pairs.  Preserve
-// that F32 order instead of a sequential four-value accumulation.
-static __device__ __forceinline__ float ds_tl_sum4(
-    float v0, float v1, float v2, float v3) {
-  return __fadd_rn(__fadd_rn(v0, v2), __fadd_rn(v1, v3));
+static __device__ __forceinline__ float ds_hc_sum4(float v, int stride) {
+  v = __fadd_rn(v, __shfl_xor_sync(0xffff, v, 2 * stride));
+  return __fadd_rn(v, __shfl_xor_sync(0xffff, v, stride));
 }
 
-static __device__ __forceinline__ float ds_tl_max4(
-    float v0, float v1, float v2, float v3) {
-  return fmaxf(fmaxf(v0, v2), fmaxf(v1, v3));
+// One half warp owns the 4x4 combination matrix. The two XOR steps
+// preserve the reference reduction tree across rows and columns.
+static __device__ __forceinline__ void ds_hc_gates(
+    int tid, const float *mix, const float *scale, const float *base,
+    float *pre, float *post, float *comb, int iterations, float eps) {
+  if (tid >= 16) return;
+  if (tid < 4) {
+    pre[tid] = ds_sigmoid(mix[tid] * scale[0] + base[tid]) + eps;
+    post[tid] = 2.0f * ds_sigmoid(mix[tid + 4] * scale[1] + base[tid + 4]);
+  }
+  float v = mix[tid + 8] * scale[2] + base[tid + 8];
+  float maximum = fmaxf(v, __shfl_xor_sync(0xffff, v, 2));
+  maximum = fmaxf(maximum, __shfl_xor_sync(0xffff, maximum, 1));
+  v = expf(v - maximum);
+  v = v / ds_hc_sum4(v, 1) + eps;
+  v /= ds_hc_sum4(v, 4) + eps;
+  for (int i = 1; i < iterations; ++i) {
+    v /= ds_hc_sum4(v, 1) + eps;
+    v /= ds_hc_sum4(v, 4) + eps;
+  }
+  comb[tid] = v;
 }
 
 // ============ Kernels ============
@@ -302,100 +317,8 @@ __global__ void ds_hc_pre_from_mixes_kernel(
 
   __shared__ float pre_shared[hc];
 
-  if (threadIdx.x == 0) {
-    float comb_frag[hc * hc];
-    const float* mix = mixes + token * mix_hc;
-
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      pre_shared[j] = ds_sigmoid(mix[j] * hc_scale[0] + hc_base[j]) + eps;
-      post[token * hc + j] = 2.0f * ds_sigmoid(mix[j + hc] * hc_scale[1] + hc_base[j + hc]);
-    }
-
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        int offset = j * hc + k + hc * 2;
-        comb_frag[j * hc + k] = mix[offset] * hc_scale[2] + hc_base[offset];
-      }
-    }
-
-    // Numerically stable exp + sinkhorn
-    float row_sum[hc], col_sum[hc], row_max[hc];
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      row_max[j] = ds_tl_max4(
-          comb_frag[j * hc], comb_frag[j * hc + 1],
-          comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        float v = expf(comb_frag[j * hc + k] - row_max[j]);
-        comb_frag[j * hc + k] = v;
-      }
-      row_sum[j] = ds_tl_sum4(
-          comb_frag[j * hc], comb_frag[j * hc + 1],
-          comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb_frag[j * hc + k] = comb_frag[j * hc + k] / row_sum[j] + eps;
-    }
-
-    // Column normalization
-    #pragma unroll
-    for (int k = 0; k < hc; ++k) {
-      col_sum[k] = ds_tl_sum4(
-          comb_frag[k], comb_frag[hc + k],
-          comb_frag[2 * hc + k], comb_frag[3 * hc + k]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb_frag[j * hc + k] = comb_frag[j * hc + k] / (col_sum[k] + eps);
-    }
-
-    // Remaining sinkhorn iterations
-    for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
-      #pragma unroll
-      for (int j = 0; j < hc; ++j) {
-        row_sum[j] = ds_tl_sum4(
-            comb_frag[j * hc], comb_frag[j * hc + 1],
-            comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-      }
-      #pragma unroll
-      for (int j = 0; j < hc; ++j) {
-        #pragma unroll
-        for (int k = 0; k < hc; ++k)
-          comb_frag[j * hc + k] = comb_frag[j * hc + k] / (row_sum[j] + eps);
-      }
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        col_sum[k] = ds_tl_sum4(
-            comb_frag[k], comb_frag[hc + k],
-            comb_frag[2 * hc + k], comb_frag[3 * hc + k]);
-      }
-      #pragma unroll
-      for (int j = 0; j < hc; ++j) {
-        #pragma unroll
-        for (int k = 0; k < hc; ++k)
-          comb_frag[j * hc + k] = comb_frag[j * hc + k] / (col_sum[k] + eps);
-      }
-    }
-
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb[token * hc * hc + j * hc + k] = comb_frag[j * hc + k];
-    }
-  }
+  ds_hc_gates(threadIdx.x, mixes + token * mix_hc, hc_scale, hc_base, pre_shared,
+              post + token * hc, comb + token * hc * hc, sinkhorn_iters, eps);
   __syncthreads();
 
   for (int dim_idx = threadIdx.x; dim_idx < dim; dim_idx += blockDim.x) {
@@ -432,88 +355,8 @@ __global__ void ds_hc_pre_norm_from_mixes_kernel(
   const int tid = threadIdx.x + threadIdx.y * blockDim.x;
   const int n_threads = blockDim.x * blockDim.y;
 
-  // Sinkhorn + gating on a single thread; remaining threads wait.
-  if (tid == 0) {
-    float comb_frag[hc * hc];
-    const float *mix = mixes + token * mix_hc;
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      pre_shared[j] = ds_sigmoid(mix[j] * hc_scale[0] + hc_base[j]) + hc_eps;
-      post[token * hc + j] = 2.0f * ds_sigmoid(mix[j + hc] * hc_scale[1] + hc_base[j + hc]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j)
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        int off = j * hc + k + hc * 2;
-        comb_frag[j * hc + k] = mix[off] * hc_scale[2] + hc_base[off];
-      }
-
-    float row_sum[hc], col_sum[hc], row_max[hc];
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      row_max[j] = ds_tl_max4(
-          comb_frag[j * hc], comb_frag[j * hc + 1],
-          comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j) {
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        float v = expf(comb_frag[j * hc + k] - row_max[j]);
-        comb_frag[j * hc + k] = v;
-      }
-      row_sum[j] = ds_tl_sum4(
-          comb_frag[j * hc], comb_frag[j * hc + 1],
-          comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j)
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb_frag[j * hc + k] = comb_frag[j * hc + k] / row_sum[j] + hc_eps;
-    #pragma unroll
-    for (int k = 0; k < hc; ++k) {
-      col_sum[k] = ds_tl_sum4(
-          comb_frag[k], comb_frag[hc + k],
-          comb_frag[2 * hc + k], comb_frag[3 * hc + k]);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j)
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb_frag[j * hc + k] = comb_frag[j * hc + k] / (col_sum[k] + hc_eps);
-
-    for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
-      #pragma unroll
-      for (int j = 0; j < hc; ++j) {
-        row_sum[j] = ds_tl_sum4(
-            comb_frag[j * hc], comb_frag[j * hc + 1],
-            comb_frag[j * hc + 2], comb_frag[j * hc + 3]);
-      }
-      #pragma unroll
-      for (int j = 0; j < hc; ++j)
-        #pragma unroll
-        for (int k = 0; k < hc; ++k)
-          comb_frag[j * hc + k] = comb_frag[j * hc + k] / (row_sum[j] + hc_eps);
-      #pragma unroll
-      for (int k = 0; k < hc; ++k) {
-        col_sum[k] = ds_tl_sum4(
-            comb_frag[k], comb_frag[hc + k],
-            comb_frag[2 * hc + k], comb_frag[3 * hc + k]);
-      }
-      #pragma unroll
-      for (int j = 0; j < hc; ++j)
-        #pragma unroll
-        for (int k = 0; k < hc; ++k)
-          comb_frag[j * hc + k] = comb_frag[j * hc + k] / (col_sum[k] + hc_eps);
-    }
-    #pragma unroll
-    for (int j = 0; j < hc; ++j)
-      #pragma unroll
-      for (int k = 0; k < hc; ++k)
-        comb[token * hc * hc + j * hc + k] = comb_frag[j * hc + k];
-  }
+  ds_hc_gates(tid, mixes + token * mix_hc, hc_scale, hc_base, pre_shared,
+              post + token * hc, comb + token * hc * hc, sinkhorn_iters, hc_eps);
   __syncthreads();
 
   // HC pre weighted sum -> BF16 boundary (kept in shared for fused RMS).

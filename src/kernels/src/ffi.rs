@@ -1,6 +1,17 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
+    pub fn moe_sum_experts(
+        input: *const c_void,
+        output: *mut c_void,
+        width: c_int,
+        count: c_int,
+        topk: c_int,
+        bf16: c_int,
+        fp32_out: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn call_reshape_and_cache(
         key: *const c_void,
         value: *const c_void,
@@ -816,6 +827,15 @@ extern "C" {
         topk: i32,
         stream: i64,
     );
+
+    pub fn greedy_argmax_f32(
+        logits: *const f32,
+        scratch: *mut c_void,
+        tokens: *mut u32,
+        batch: c_int,
+        vocab: c_int,
+        stream: i64,
+    ) -> c_int;
 
     pub fn sampling_f32(
         logits_d: *const f32,
@@ -4078,6 +4098,7 @@ extern "C" {
         attn_sink: *const c_void,
         topk_idxs: *const c_int,
         out: *mut c_void,
+        scores: *mut f32,
         seq_len: c_int,
         num_heads: c_int,
         head_dim: c_int,
@@ -4314,6 +4335,37 @@ extern "C" {
         dst: *mut c_void,
         bytes: usize,
         dst_byte_offset: usize,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn ds_score_route(
+        logits: *const c_void,
+        bias: *const c_void,
+        weights: *mut c_void,
+        indices: *mut c_void,
+        tokens: c_int,
+        experts: c_int,
+        topk: c_int,
+        scale: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn ds_clipped_swiglu(
+        gate: *const c_void,
+        up: *const c_void,
+        output: *mut c_void,
+        count: c_int,
+        limit: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn ds_routed_swiglu(
+        gate_up: *const c_void,
+        routes: *const c_void,
+        output: *mut c_void,
+        rows: c_int,
+        width: c_int,
+        limit: f32,
         stream: i64,
     ) -> c_int;
 
@@ -4653,6 +4705,27 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_shared_decode(
+        x: *const c_void,
+        gate: *const c_void,
+        up: *const c_void,
+        down: *const c_void,
+        router: *const c_void,
+        mid: *mut c_void,
+        output: *mut c_void,
+        hidden: c_int,
+        intermediate: c_int,
+        stream: i64,
+    ) -> c_int;
+    pub fn qwen4_hc_decode(
+        normed: *const c_void,
+        packed: *const c_void,
+        up: *const c_void,
+        down: *mut c_void,
+        inject: *mut c_void,
+        mixed: *mut c_void,
+        stream: i64,
+    ) -> c_int;
     pub fn qwen4_hc_group_norm(
         input: *const c_void,
         weight: *const c_void,

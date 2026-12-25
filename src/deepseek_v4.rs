@@ -1488,7 +1488,8 @@ pub fn fp8_act_quant_nope_bf16(
             );
         }
         let seq_len = elems / (local_heads * head_dim);
-        let output = Tensor::zeros(x.shape(), DType::BF16, x.device())?;
+        // The kernel writes every non-rotary value and the copy below fills the tail.
+        let output = unsafe { Tensor::empty_(x.shape(), DType::BF16, x.device()) }?;
         // Preserve the rotary tail when this helper is used on attention
         // tensors.  MoE passes rotary_dim=0, so that hot path has no copy.
         if rotary_dim != 0 {
@@ -1625,7 +1626,7 @@ pub fn indexer_scores_decode_into(
 ///
 /// q: [1, local_heads*head_dim] BF16
 /// kv: [compressed_len, head_dim] BF16
-/// weights: [local_heads, head_dim] BF16
+/// weights: [local_heads] BF16
 /// Returns: [compressed_len] F32 scores
 pub fn indexer_scores_decode(
     q: &Tensor,
@@ -2741,6 +2742,20 @@ pub fn sparse_attention_into_with_sm120_layout(
             }
         }
 
+        // Small grids benefit from splitting QK across keys. Bound the
+        // stream-ordered workspace to 2 MiB and keep prefill allocation-free.
+        let scores = if head_dim == 512
+            && seq_len.saturating_mul(num_heads) <= 128
+            && (64..=4096).contains(&topk)
+        {
+            Some(unsafe { Tensor::empty_((seq_len, num_heads, topk), DType::F32, q.device())? })
+        } else {
+            None
+        };
+        let scratch = match &scores {
+            Some(t) => get_cuda_mut_ptr(t)?.cast::<f32>(),
+            None => std::ptr::null_mut(),
+        };
         let ret = unsafe {
             kernels::ffi::ds_sparse_attn_dispatch(
                 get_cuda_ptr(q)?,
@@ -2748,6 +2763,7 @@ pub fn sparse_attention_into_with_sm120_layout(
                 get_cuda_ptr(attn_sink)? as *const core::ffi::c_void,
                 get_cuda_ptr(topk_idxs)? as *const i32,
                 get_cuda_mut_ptr(out)?,
+                scratch,
                 seq_len as i32,
                 num_heads as i32,
                 head_dim as i32,
@@ -4050,4 +4066,357 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn sparse_attention_skips_holes_and_partial_warps() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let q = Tensor::zeros((2, 2, 512), DType::BF16, &dev)?;
+    let kv = Tensor::from_vec(vec![1f32, 2., 4.], (3, 1), &dev)?
+        .broadcast_as((3, 512))?
+        .contiguous()?
+        .to_dtype(DType::BF16)?;
+    let sink = Tensor::zeros(2, DType::F32, &dev)?;
+    let mut ids = vec![u32::MAX; 2 * 67];
+    ids[0] = 0;
+    ids[31] = 3; // out of bounds
+    ids[32] = 1;
+    ids[66] = 2;
+    let ids = Tensor::from_vec(ids, (2, 67), &dev)?;
+    let out = sparse_attention(&q, &kv, &sink, &ids, 2, 2, 512, 3, 67, 1.)?;
+    let rows = out
+        .to_dtype(DType::F32)?
+        .flatten_from(1)?
+        .to_vec2::<f32>()?;
+    // Uniform weights on three selected values and a zero-valued sink.
+    assert!(rows[0].iter().all(|&x| x == 1.75));
+    assert!(rows[1].iter().all(|&x| x == 0.));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn tiled_sparse_attention_matches_scalar_online_updates() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let q = Tensor::rand(-1f32, 1., (2, 3, 512), &dev)?.to_dtype(DType::BF16)?;
+    // Starting one BF16 into the allocation forces the scalar fallback.
+    let shifted = Tensor::rand(-2f32, 2., 1 + 41 * 512, &dev)?
+        .to_dtype(DType::BF16)?
+        .narrow(0, 1, 41 * 512)?
+        .reshape((41, 512))?;
+    let aligned = Tensor::from_vec(
+        shifted.flatten_all()?.to_vec1::<half::bf16>()?,
+        (41, 512),
+        &dev,
+    )?;
+    let sink = Tensor::from_vec(vec![-0.25f32, 0., 1.5], 3, &dev)?;
+    let indices: Vec<_> = (0..2 * 103)
+        .map(|i| {
+            if i % 7 == 0 || (32..64).contains(&i) {
+                u32::MAX
+            } else {
+                (i * 23) % 43
+            }
+        })
+        .collect();
+    let indices = Tensor::from_vec(indices, (2, 103), &dev)?;
+    let run = |kv| {
+        sparse_attention(&q, kv, &sink, &indices, 2, 3, 512, 41, 103, 0.125)?
+            .flatten_all()?
+            .to_vec1::<half::bf16>()
+    };
+    assert_eq!(run(&aligned)?, run(&shifted)?);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn decode_indexer_preserves_score_order() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let values = |n: usize, step: f32| -> Vec<_> {
+        (0..n)
+            .map(|i| half::bf16::from_f32((i as f32 * step).sin()))
+            .collect()
+    };
+    for (heads, dim) in [
+        (1, 128),
+        (17, 128),
+        (32, 128),
+        (64, 128),
+        (65, 128),
+        (8, 64),
+    ] {
+        let q = values(heads * dim, 0.031);
+        let kv = values(13 * dim, 0.019);
+        let weights = values(heads, 0.11);
+        let expected: Vec<_> = kv
+            .chunks_exact(dim)
+            .map(|k| {
+                q.chunks_exact(dim)
+                    .zip(&weights)
+                    .fold(0f32, |sum, (head, w)| {
+                        let dot = head
+                            .iter()
+                            .zip(k)
+                            .fold(0f32, |a, (x, y)| x.to_f32().mul_add(y.to_f32(), a));
+                        dot.max(0.).mul_add(w.to_f32(), sum)
+                    })
+                    * 0.125
+            })
+            .collect();
+        let scores = indexer_scores_decode(
+            &Tensor::from_vec(q, (1, heads * dim), &dev)?,
+            &Tensor::from_vec(kv, (13, dim), &dev)?,
+            &Tensor::from_vec(weights, heads, &dev)?,
+            heads,
+            dim,
+            13,
+            0.125,
+        )?;
+        assert_eq!(scores.to_vec1::<f32>()?, expected);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn hc_gates_match_row_and_column_normalization() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::ones((1, 4, 32), DType::BF16, &dev)?;
+    let mix = Tensor::zeros((1, 24), DType::F32, &dev)?;
+    let scale = Tensor::ones(3, DType::F32, &dev)?;
+    let mut base = vec![0f32; 8];
+    let logits: Vec<_> = (0..16).map(|i| ((i * 7) % 11) as f32 - 5.).collect();
+    base.extend_from_slice(&logits);
+    let base = Tensor::from_vec(base, 24, &dev)?;
+    let eps = 1e-6;
+    for iterations in [1, 20] {
+        let (_, post, comb) = hc_pre_from_mixes(&x, &mix, &scale, &base, 4, 32, iterations, eps)?;
+        assert_eq!(post.flatten_all()?.to_vec1::<f32>()?, vec![1.; 4]);
+        let mut expected: Vec<_> = logits.iter().map(|v| v.exp()).collect();
+        for iteration in 0..iterations {
+            for row in expected.chunks_exact_mut(4) {
+                let sum = row.iter().sum::<f32>();
+                for x in row {
+                    *x = if iteration == 0 {
+                        *x / sum + eps
+                    } else {
+                        *x / (sum + eps)
+                    };
+                }
+            }
+            for column in 0..4 {
+                let sum = expected[column..].iter().step_by(4).sum::<f32>();
+                for x in expected[column..].iter_mut().step_by(4) {
+                    *x /= sum + eps;
+                }
+            }
+        }
+        for (actual, expected) in comb.flatten_all()?.to_vec1::<f32>()?.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
+/// Apply DeepSeek V4's clipped SwiGLU, route weighting and W2 FP8 activation QAT.
+#[cfg(feature = "cuda")]
+pub fn routed_swiglu(gate_up: &Tensor, routes: &Tensor, limit: f32) -> Result<Tensor> {
+    let (tokens, topk, packed) = gate_up.dims3()?;
+    if packed % 256 != 0
+        || gate_up.elem_count() == 0
+        || gate_up.elem_count() > i32::MAX as usize
+        || gate_up.dtype() != DType::BF16
+        || routes.dtype() != DType::F32
+        || routes.dims() != [tokens, topk]
+        || !routes.device().same_device(gate_up.device())
+        || !gate_up.is_contiguous()
+        || !routes.is_contiguous()
+        || !limit.is_finite()
+        || limit <= 0.
+    {
+        candle_core::bail!("invalid DeepSeek V4 routed SwiGLU layout or clipping limit");
+    }
+    let width = packed / 2;
+    let stream = get_cuda_stream(gate_up.device())?;
+    // Every warp initializes a complete 128-element activation block.
+    let out = unsafe { Tensor::empty_((tokens, topk, width), DType::BF16, gate_up.device()) }?;
+    let status = unsafe {
+        kernels::ffi::ds_routed_swiglu(
+            get_cuda_ptr(gate_up)?,
+            get_cuda_ptr(routes)?,
+            get_cuda_mut_ptr(&out)?,
+            (tokens * topk) as i32,
+            width as i32,
+            limit,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 routed SwiGLU CUDA error: {status}");
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn routed_swiglu_matches_quantized_candle() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::rand(-16f32, 16., (4, 6, 2048), &dev)?.to_dtype(DType::BF16)?;
+    let x = x.narrow(0, 1, 3)?;
+    let weights = Tensor::from_vec([0f32, 0.15, 0.33, 0.7, 0.05, 1.].repeat(3), (3, 6), &dev)?;
+    let xf = x.to_dtype(DType::F32)?;
+    let g = xf.narrow(2, 0, 1024)?.minimum(10f32)?;
+    let u = xf.narrow(2, 1024, 1024)?.clamp(-10f32, 10f32)?;
+    let weighted = (candle_nn::ops::silu(&g)? * u)?.broadcast_mul(&weights.unsqueeze(2)?)?;
+    let expected = fp8_act_quant_nope_bf16(&weighted.to_dtype(DType::BF16)?, 1, 1024, 0, 128)?;
+    let got = routed_swiglu(&x, &weights, 10.)?;
+    let diff = (expected.to_dtype(DType::F32)? - got.to_dtype(DType::F32)?)?;
+    assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    assert!(routed_swiglu(&x, &weights, -1.).is_err());
+    Ok(())
+}
+
+/// Decode score routing with selection-only bias and FP32 normalization.
+/// Return None when the expert dimension needs a multi-block sort.
+#[cfg(feature = "cuda")]
+pub fn score_route(
+    logits: &Tensor,
+    bias: Option<&Tensor>,
+    topk: usize,
+    scale: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, experts) = logits.dims2()?;
+    if experts > 1024 || topk > 32 {
+        return Ok(None);
+    }
+    if tokens == 0
+        || topk == 0
+        || topk > experts
+        || logits.elem_count() > i32::MAX as usize
+        || logits.dtype() != DType::F32
+        || !logits.is_contiguous()
+        || bias.is_some_and(|b| {
+            b.dims() != [experts]
+                || b.dtype() != DType::F32
+                || !b.is_contiguous()
+                || !b.device().same_device(logits.device())
+        })
+    {
+        candle_core::bail!("invalid DeepSeek V4 score routing layout");
+    }
+    let stream = get_cuda_stream(logits.device())?;
+    let bias = bias
+        .map(get_cuda_ptr)
+        .transpose()?
+        .unwrap_or(std::ptr::null());
+    // The first topk lanes initialize one complete row of both outputs.
+    let weights = unsafe { Tensor::empty_((tokens, topk), DType::F32, logits.device())? };
+    let ids = unsafe { Tensor::empty_((tokens, topk), DType::U32, logits.device())? };
+    let status = unsafe {
+        kernels::ffi::ds_score_route(
+            get_cuda_ptr(logits)?,
+            bias,
+            get_cuda_mut_ptr(&weights)?,
+            get_cuda_mut_ptr(&ids)?,
+            tokens as i32,
+            experts as i32,
+            topk as i32,
+            scale,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 score routing CUDA error: {status}");
+    }
+    Ok(Some((weights, ids)))
+}
+
+/// Asymmetric clipping and SiLU in FP32 with one final BF16 rounding.
+#[cfg(feature = "cuda")]
+pub fn clipped_swiglu(gate: &Tensor, up: &Tensor, limit: f32) -> Result<Tensor> {
+    let count = gate.elem_count();
+    if count == 0
+        || count > i32::MAX as usize
+        || up.dims() != gate.dims()
+        || !gate.device().same_device(up.device())
+        || !limit.is_finite()
+        || limit <= 0.
+        || [gate, up]
+            .iter()
+            .any(|t| t.dtype() != DType::BF16 || !t.is_contiguous())
+    {
+        candle_core::bail!("invalid DeepSeek V4 clipped SwiGLU layout or limit");
+    }
+    let stream = get_cuda_stream(gate.device())?;
+    // Each output has exactly one writer.
+    let out = unsafe { Tensor::empty_(gate.shape(), DType::BF16, gate.device())? };
+    let status = unsafe {
+        kernels::ffi::ds_clipped_swiglu(
+            get_cuda_ptr(gate)?,
+            get_cuda_ptr(up)?,
+            get_cuda_mut_ptr(&out)?,
+            count as i32,
+            limit,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 clipped SwiGLU CUDA error: {status}");
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn clipped_swiglu_matches_shared_expert() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::rand(-20f32, 20., (3, 513), &dev)?.to_dtype(DType::BF16)?;
+    let gate = x.narrow(0, 1, 2)?;
+    let up = x.narrow(0, 0, 2)?;
+    let g = gate.to_dtype(DType::F32)?.minimum(10f32)?;
+    let u = up.to_dtype(DType::F32)?.clamp(-10f32, 10f32)?;
+    let expected = (candle_nn::ops::silu(&g)? * u)?.to_dtype(DType::BF16)?;
+    let got = clipped_swiglu(&gate, &up, 10.)?;
+    assert_eq!(
+        expected.to_vec2::<half::bf16>()?,
+        got.to_vec2::<half::bf16>()?
+    );
+    assert!(clipped_swiglu(&gate, &x, 10.).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn score_route_matches_decode_sort_and_weights() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for n in [7, 128, 256] {
+        let x = Tensor::from_vec(
+            (0..3 * n).map(|i| ((i * 43) % 17) as f32 - 8.).collect(),
+            (3, n),
+            &dev,
+        )?;
+        let bias = Tensor::rand(-1f32, 1., n, &dev)?;
+        let pos = x.maximum(0f32)?;
+        let tail = (x.minimum(&x.neg()?)?.exp()? + 1.)?.log()?;
+        let scores = (pos + tail)?.sqrt()?;
+        for b in [Some(&bias), None] {
+            let choices = match b {
+                Some(b) => scores.broadcast_add(b)?,
+                None => scores.clone(),
+            };
+            let ids = choices
+                .arg_sort_last_dim(false)?
+                .narrow(1, 0, 6)?
+                .contiguous()?;
+            let selected = scores.gather(&ids, 1)?;
+            let expected = (selected.broadcast_div(&selected.sum_keepdim(1)?)? * 1.5)?;
+            let (weights, got) = score_route(&x, b, 6, 1.5)?.unwrap();
+            assert_eq!(got.to_vec2::<u32>()?, ids.to_vec2::<u32>()?);
+            assert_eq!(weights.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        }
+        assert!(score_route(&x, None, 0, 1.).is_err());
+    }
+    Ok(())
 }

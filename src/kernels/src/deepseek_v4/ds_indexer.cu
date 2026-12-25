@@ -50,40 +50,36 @@ cudaError_t ds_ensure_bf16_scratch(
 
 }  // namespace
 
-__global__ void ds_hadamard_rotate_bf16_serial_kernel(
+// A warp owns a 128-element transform. Preserve the butterfly order and
+// round once before FP4 quantization, including for exact midpoint ties.
+__global__ void ds_hadamard_rotate_bf16_kernel(
     const __nv_bfloat16 *__restrict__ x,
-    __nv_bfloat16 *__restrict__ out,
-    int rows,
-    int groups,
-    int dim) {
-  int linear = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = rows * groups;
-  if (linear >= total || dim <= 0 || dim > 1024) return;
-
-  int row = linear / groups;
-  int group = linear - row * groups;
-  int base = row * groups * dim + group * dim;
-  float values[1024];
-  float scale = rsqrtf((float)dim);
-
-  for (int idx = 0; idx < dim; ++idx) {
-    values[idx] = __bfloat162float(x[base + idx]) * scale;
-  }
-
-  for (int stride = 1; stride < dim; stride <<= 1) {
-    for (int idx = 0; idx < dim; ++idx) {
-      if ((idx & stride) == 0) {
-        int other = idx | stride;
-        float a = values[idx];
-        float b = values[other];
-        values[idx] = a + b;
-        values[other] = a - b;
-      }
+    __nv_bfloat16 *__restrict__ out, int row_groups) {
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  if (row >= row_groups) return;
+  const int lane = threadIdx.x % 32;
+  const size_t base = size_t(row) * 128 + lane;
+  float v[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float val = __bfloat162float(x[base + 32 * i]) * rsqrtf(128.0f);
+    #pragma unroll
+    for (int stride = 1; stride < 32; stride *= 2) {
+      float other = __shfl_xor_sync(0xffffffff, val, stride);
+      val = (lane & stride) ? other - val : val + other;
     }
+    v[i] = val;
   }
-
-  for (int idx = 0; idx < dim; ++idx) {
-    out[base + idx] = __float2bfloat16(values[idx]);
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    float a = v[2 * i], b = v[2 * i + 1];
+    v[2 * i] = a + b;
+    v[2 * i + 1] = a - b;
+  }
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    out[base + 32 * i] = __float2bfloat16(v[i] + v[i + 2]);
+    out[base + 32 * (i + 2)] = __float2bfloat16(v[i] - v[i + 2]);
   }
 }
 
@@ -420,48 +416,34 @@ __global__ void ds_indexer_topk_prefill_bitonic_kernel(
   }
 }
 
-__global__ void ds_indexer_scores_decode_kernel(
+// One block per compressed position. Parallelize independent heads while
+// preserving both FP32 accumulation orders used to break close top-k ties.
+// The odd shared stride lets lanes read the same dimension across heads.
+__global__ void ds_indexer_scores_heads_kernel(
     const __nv_bfloat16 *__restrict__ q,
     const __nv_bfloat16 *__restrict__ kv,
     const __nv_bfloat16 *__restrict__ weights,
-    float *__restrict__ scores,
-    int local_heads,
-    int head_dim,
-    int compressed_len,
-    float score_scale) {
-  int compressed = blockIdx.x;
-  int tid = threadIdx.x;
-  if (compressed >= compressed_len) return;
-
-  extern __shared__ float scratch[];
-  float acc = 0.0f;
-  for (int head = 0; head < local_heads; ++head) {
-    float partial = 0.0f;
-    for (int dim = tid; dim < head_dim; dim += blockDim.x) {
-      float qv = __bfloat162float(q[head * head_dim + dim]);
-      float kvv = __bfloat162float(kv[compressed * head_dim + dim]);
-      partial += qv * kvv;
-    }
-    scratch[tid] = partial;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-      if (tid < stride) {
-        scratch[tid] += scratch[tid + stride];
-      }
-      __syncthreads();
-    }
-
-    if (tid == 0) {
-      float dot = scratch[0];
-      float weight = __bfloat162float(weights[head]);
-      acc += fmaxf(dot, 0.0f) * weight;
-    }
-    __syncthreads();
+    float *__restrict__ scores, int heads, float scale) {
+  extern __shared__ float query[][129];
+  __shared__ float key[128], dots[64];
+  const int tid = threadIdx.x;
+  key[tid] = __bfloat162float(kv[size_t(blockIdx.x) * 128 + tid]);
+  for (int h = 0; h < heads; ++h)
+    query[h][tid] = __bfloat162float(q[h * 128 + tid]);
+  __syncthreads();
+  if (tid < heads) {
+    float dot = 0.0f;
+    #pragma unroll 8
+    for (int i = 0; i < 128; ++i)
+      dot += query[tid][i] * key[i];
+    dots[tid] = fmaxf(dot, 0.0f);
   }
-
+  __syncthreads();
   if (tid == 0) {
-    scores[compressed] = acc * score_scale;
+    float acc = 0.0f;
+    for (int h = 0; h < heads; ++h)
+      acc += dots[h] * __bfloat162float(weights[h]);
+    scores[blockIdx.x] = acc * scale;
   }
 }
 
@@ -771,9 +753,10 @@ cudaError_t ds_hadamard_fp4_quant_bf16(
 
   constexpr int threads = 256;
   int row_groups = rows * groups;
-  int rotate_blocks = (row_groups + threads - 1) / threads;
-  ds_hadamard_rotate_bf16_serial_kernel<<<rotate_blocks, threads, 0, stream>>>(
-      x, slot.rotated, rows, groups, dim);
+  constexpr int warps = threads / 32;
+  int rotate_blocks = (row_groups + warps - 1) / warps;
+  ds_hadamard_rotate_bf16_kernel<<<rotate_blocks, threads, 0, stream>>>(
+      x, slot.rotated, row_groups);
   err = cudaGetLastError();
   if (err != cudaSuccess) return err;
 
@@ -853,6 +836,12 @@ cudaError_t ds_indexer_scores_decode(
   }
 
   constexpr int threads = 256;
+  if (head_dim == 128 && local_heads <= 64) {
+    size_t bytes = local_heads * 129 * sizeof(float);
+    ds_indexer_scores_heads_kernel<<<compressed_len, 128, bytes, stream>>>(
+        q, kv, weights, scores, local_heads, score_scale);
+    return cudaGetLastError();
+  }
   int blocks = (compressed_len + threads - 1) / threads;
   ds_indexer_scores_decode_serial_kernel<<<blocks, threads, 0, stream>>>(
       q, kv, weights, scores, local_heads, head_dim, compressed_len, score_scale);

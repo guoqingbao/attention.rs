@@ -9,6 +9,99 @@ use candle_core::{Result, Tensor};
 #[cfg(feature = "cuda")]
 use kernels::ffi;
 
+/// Sum already weighted expert rows [tokens, topk, hidden] in routing order.
+pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
+    sum_experts_impl(rows, rows.dtype())
+}
+
+/// Preserve FP32 through the route reduction and subsequent collective.
+pub fn sum_experts_f32(rows: &Tensor) -> Result<Tensor> {
+    sum_experts_impl(rows, candle_core::DType::F32)
+}
+
+fn sum_experts_impl(rows: &Tensor, dtype: candle_core::DType) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::{DType, Storage};
+        let (tokens, topk, width) = rows.dims3()?;
+        let count = tokens.saturating_mul(width);
+        if rows.device().is_cuda()
+            && rows.is_contiguous()
+            && (1..=32).contains(&topk)
+            && (1..=i32::MAX as usize).contains(&count)
+            && matches!(rows.dtype(), DType::F32 | DType::BF16)
+        {
+            let ptr = |t: &Tensor| -> Result<*const core::ffi::c_void> {
+                let (storage, layout) = t.storage_and_layout();
+                let Storage::Cuda(c) = &*storage else {
+                    candle_core::bail!("expected CUDA storage")
+                };
+                let offset = layout.start_offset();
+                Ok(match t.dtype() {
+                    DType::F32 => *c.as_cuda_slice::<f32>()?.slice(offset..).device_ptr(),
+                    DType::BF16 => *c
+                        .as_cuda_slice::<half::bf16>()?
+                        .slice(offset..)
+                        .device_ptr(),
+                    _ => unreachable!(),
+                } as *const core::ffi::c_void)
+            };
+            // Every channel is written once, with FP32 accumulation for both types.
+            let out = unsafe { Tensor::empty_((tokens, width), dtype, rows.device()) }?;
+            let rc = unsafe {
+                ffi::moe_sum_experts(
+                    ptr(rows)?,
+                    ptr(&out)?.cast_mut(),
+                    width as i32,
+                    count as i32,
+                    topk as i32,
+                    (rows.dtype() == DType::BF16) as i32,
+                    (dtype == DType::F32) as i32,
+                    *rows.device().as_cuda_device()?.cu_stream() as i64,
+                )
+            };
+            if rc != 0 {
+                candle_core::bail!("CUDA expert reduction failed: {rc}");
+            }
+            return Ok(out);
+        }
+    }
+    rows.to_dtype(dtype)?.sum(candle_core::D::Minus2)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn expert_sum_matches_strided_reduction() -> Result<()> {
+    use candle_core::{DType, Device};
+    let dev = Device::new_cuda(0)?;
+    for dtype in [DType::BF16, DType::F32] {
+        if dtype == DType::BF16
+            && crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
+        {
+            continue;
+        }
+        for (tokens, topk, width) in [(1, 8, 2048), (17, 8, 131), (3, 6, 128)] {
+            let rows = Tensor::rand(-1f32, 1., (tokens + 1, topk, width), &dev)?
+                .to_dtype(dtype)?
+                .narrow(0, 1, tokens)?;
+            let fp32 = sum_experts_f32(&rows)?;
+            assert_eq!(
+                fp32.to_vec2::<f32>()?,
+                rows.to_dtype(DType::F32)?.sum(1)?.to_vec2::<f32>()?
+            );
+            let diff = (sum_experts(&rows)? - rows.sum(1)?)?;
+            assert_eq!(
+                diff.to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?,
+                0.
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(all(feature = "cuda", feature = "cutlass"), test))]
 fn pad_to(val: usize, align: usize) -> usize {
     (val + align - 1) / align * align
@@ -3500,6 +3593,32 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn gguf_single_token_routing_is_order_independent() -> candle_core::Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{DType, Device, Tensor};
+
+        let dev = Device::new_cuda(0)?;
+        let experts = Tensor::from_slice(&[3u32, 7, 1, 0, 4, 6, 5, 2], (1, 8), &dev)?;
+        let slots = Tensor::arange(0u32, 8, &dev)?;
+        let (sorted, perm) = experts.flatten_all()?.sort_last_dim(true)?;
+        for (down, ty) in [(false, GgmlDType::Q4K), (true, GgmlDType::Q5K)] {
+            let w = Tensor::rand(-0.1f32, 0.1, (8, 64, 512), &dev)?;
+            let w = QTensor::quantize_on_device(&w, ty, &dev)?;
+            let x = Tensor::rand(-1f32, 1., (if down { 8 } else { 1 }, 512), &dev)?;
+            let scales = down
+                .then(|| Tensor::rand(0.05f32, 0.7, (1, 8), &dev))
+                .transpose()?;
+            let run = |ids, indices| {
+                super::moe_gemm_gguf(&x, &w, &scales, indices, ids, 8, false, DType::BF16)
+            };
+            let delta = (run(&experts, &slots)? - run(&sorted, &perm)?)?;
+            assert_eq!(delta.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn gguf_indexed_prefill_crosses_grid_y_limit() -> candle_core::Result<()> {
         use candle_core::quantized::{ggml_file::qtensor_from_ggml, GgmlDType};
         use candle_core::{DType, Device, Tensor};
@@ -3852,4 +3971,61 @@ pub fn moe_gemm_w2(
         is_prefill,
     );
     candle_core::bail!("moe_gemm_w2 requires cuda feature")
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn grouped_mxfp4_matches_indexed_with_partial_tiles() -> candle_core::Result<()> {
+    use candle_core::IndexOp;
+    use candle_core::{DType, Device, Tensor};
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let (m, k, n, e) = (71, 96, 72, 3);
+    let ids = Tensor::from_vec([0u32, 2].repeat(m), (m, 2), &dev)?;
+    let w = Tensor::from_vec(
+        (0..e * n * k / 2).map(|i| (i * 11) as u8).collect(),
+        (e, n, k / 2),
+        &dev,
+    )?;
+    let scales = Tensor::from_vec(
+        (0..e * n * k / 32).map(|i| 124 + (i % 4) as u8).collect(),
+        (e, n, k / 32),
+        &dev,
+    )?;
+    // Powers of two commute with the indexed path’s earlier output rounding.
+    let routes = Tensor::from_vec([0.25f32, 0.5].repeat(m), (m, 2), &dev)?;
+    for dtype in [DType::BF16, DType::F16] {
+        let bias = Tensor::ones((e, n), dtype, &dev)?;
+        for routed in [true, false] {
+            let x = Tensor::from_vec(
+                (0..m * 2 * k).map(|i| (i % 7) as f32 - 3.).collect(),
+                (m, 2, k),
+                &dev,
+            )?
+            .to_dtype(dtype)?;
+            let x = if routed {
+                x
+            } else {
+                x.i((.., 0, ..))?.contiguous()?
+            };
+            let run = |prefill| {
+                moe_gemm_mxfp4(
+                    &x,
+                    &w,
+                    &scales,
+                    routed.then_some(&bias),
+                    &ids,
+                    prefill,
+                    Some(&routes),
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+            };
+            assert_eq!(run(true)?, run(false)?);
+        }
+    }
+    Ok(())
 }

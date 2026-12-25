@@ -216,7 +216,9 @@ pub fn hc_read_grouped(
     let code = dtype_code(dtype)?;
     let stream = get_cuda_stream(device)?;
     let hidden = width / hc;
-    let normed = Tensor::zeros((tokens, width), dtype, device)?;
+    // Each checked launch writes its full output on this stream before
+    // it is consumed. Avoid recording redundant memset nodes in the graph.
+    let normed = unsafe { Tensor::empty_((tokens, width), dtype, device) }?;
     let check = |rc: i32| -> Result<()> {
         if rc != 0 {
             candle_core::bail!("Qwen4 grouped hyper-connection CUDA error: {rc}");
@@ -236,20 +238,40 @@ pub fn hc_read_grouped(
             stream,
         ))?;
     }
-    let packed = normed.matmul(&packed_down.t()?)?;
-    let down = Tensor::zeros((tokens, rank), dtype, device)?;
+    let down = unsafe { Tensor::empty_((tokens, rank), dtype, device) }?;
     let inject = (down_rows != rank)
-        .then(|| Tensor::zeros((tokens, hc), dtype, device))
+        .then(|| unsafe { Tensor::empty_((tokens, hc), dtype, device) })
         .transpose()?;
+    let mixed = unsafe { Tensor::empty_((tokens, hidden), dtype, device) }?;
+    let inject_ptr = inject
+        .as_ref()
+        .map(get_cuda_ptr_mut)
+        .transpose()?
+        .unwrap_or(std::ptr::null_mut());
+    if (tokens, hc, hidden, rank) == (1, 4, 2048, 256)
+        && dtype == DType::BF16
+        && packed_down.layout().start_offset() % 8 == 0
+        && up.layout().start_offset() % 8 == 0
+    {
+        unsafe {
+            check(ffi::qwen4_hc_decode(
+                get_cuda_ptr(&normed)?,
+                get_cuda_ptr(packed_down)?,
+                get_cuda_ptr(up)?,
+                get_cuda_ptr_mut(&down)?,
+                inject_ptr,
+                get_cuda_ptr_mut(&mixed)?,
+                stream,
+            ))?;
+        }
+        return Ok((mixed, inject));
+    }
+    let packed = normed.matmul(&packed_down.t()?)?;
     unsafe {
         check(ffi::qwen4_hc_activate(
             get_cuda_ptr(&packed)?,
             get_cuda_ptr_mut(&down)?,
-            inject
-                .as_ref()
-                .map(get_cuda_ptr_mut)
-                .transpose()?
-                .unwrap_or(std::ptr::null_mut()),
+            inject_ptr,
             tokens as i32,
             hc as i32,
             rank as i32,
@@ -258,7 +280,6 @@ pub fn hc_read_grouped(
         ))?;
     }
     let logits = down.matmul(&up.t()?)?;
-    let mixed = Tensor::zeros((tokens, hidden), dtype, device)?;
     unsafe {
         check(ffi::qwen4_hc_mix(
             get_cuda_ptr(&normed)?,
@@ -1649,7 +1670,7 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
         let norm = Tensor::rand(-0.25f32, 0.25, width, &dev)?.to_dtype(dtype)?;
         let down = Tensor::rand(-0.01f32, 0.01, (rank + hc, width), &dev)?.to_dtype(dtype)?;
         let up = Tensor::rand(-0.1f32, 0.1, (width, rank), &dev)?.to_dtype(dtype)?;
-        for (tokens, combine) in [(1, true), (9, true), (3, false)] {
+        for (tokens, combine) in [(1, true), (1, false), (9, true), (3, false)] {
             let x = Tensor::rand(-2f32, 2., (tokens, width), &dev)?.to_dtype(dtype)?;
             let packed = down.narrow(0, 0, if combine { rank + hc } else { rank })?;
             let (mixed, gates) = hc_read_grouped(&x, &norm, &packed, &up, hc, 1e-6)?;
@@ -1687,6 +1708,96 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
                 assert!(gates.is_none());
             }
         }
+    }
+    Ok(())
+}
+
+/// Return None when the CUDA vectorized path cannot handle this layout.
+/// A selected kernel's launch errors are propagated to the caller.
+#[cfg(feature = "cuda")]
+pub fn try_shared_decode(
+    x: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    router: &Tensor,
+) -> Result<Option<Tensor>> {
+    let device = x.device();
+    let [1, hidden] = *x.dims() else {
+        return Ok(None);
+    };
+    let intermediate = gate.dim(0)?;
+    if !device.is_cuda()
+        || [hidden, intermediate]
+            .iter()
+            .any(|&n| n == 0 || n % 8 != 0 || n > i32::MAX as usize / 2)
+        || gate.dims() != [intermediate, hidden]
+        || up.dims() != gate.dims()
+        || down.dims() != [hidden, intermediate]
+        || router.dims() != [1, hidden]
+        || [x, gate, up, down, router].iter().any(|t| {
+            t.dtype() != DType::BF16
+                || !device.same_device(t.device())
+                || !t.is_contiguous()
+                || t.layout().start_offset() % 8 != 0
+        })
+    {
+        return Ok(None);
+    }
+    let stream = get_cuda_stream(device)?;
+    // Both kernels fully initialize their output before any consumer runs.
+    let mid = unsafe { Tensor::empty_(intermediate + 1, DType::BF16, device) }?;
+    let out = unsafe { Tensor::empty_((1, hidden), DType::BF16, device) }?;
+    let rc = unsafe {
+        crate::kernels::ffi::qwen4_shared_decode(
+            get_cuda_ptr(x)?,
+            get_cuda_ptr(gate)?,
+            get_cuda_ptr(up)?,
+            get_cuda_ptr(down)?,
+            get_cuda_ptr(router)?,
+            get_cuda_ptr_mut(&mid)?,
+            get_cuda_ptr_mut(&out)?,
+            hidden as i32,
+            intermediate as i32,
+            stream,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("Qwen4 shared expert CUDA error: {rc}");
+    }
+    Ok(Some(out))
+}
+
+#[cfg(all(feature = "cuda", test))]
+#[test]
+fn shared_decode_matches_bf16_mlp() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let weight = |n, k| Tensor::rand(-0.05f32, 0.05, (n, k), &dev)?.to_dtype(DType::BF16);
+    for (h, n) in [
+        (2048, 512),
+        (1536, 384),
+        (776, 200),
+        (2048, 256),
+        (1024, 512),
+    ] {
+        let gate = weight(n, h)?;
+        let up = weight(n, h)?;
+        let down = weight(h, n)?;
+        let router = weight(1, h)?;
+        let x = Tensor::rand(-1f32, 1., (1, h), &dev)?.to_dtype(DType::BF16)?;
+        let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
+        let y = mid
+            .matmul(&down.t()?)?
+            .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
+        let out = try_shared_decode(&x, &gate, &up, &down, &router)?.unwrap();
+        let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
+        assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
+        assert!(try_shared_decode(&x, &gate, &up, &gate, &router)?.is_none());
+        assert!(try_shared_decode(&x.repeat((2, 1))?, &gate, &up, &down, &router)?.is_none());
+        assert!(try_shared_decode(&x.to_dtype(DType::F16)?, &gate, &up, &down, &router)?.is_none());
     }
     Ok(())
 }

@@ -199,6 +199,44 @@ __global__ void hc_group_norm(const T* input, const T* weight, T* out,
     }
 }
 
+// 2048-wide Qwen4 branches. Retain inputs and weights across the reduction.
+// The first warp folds the eight partial rows in the same order as the
+// generic shared-memory tree, saving three block-wide barriers.
+template <typename T>
+__global__ void hc_norm_2048(const T* __restrict__ input, const T* __restrict__ weight,
+                            T* __restrict__ out, int hc, float eps) {
+    const int lane = threadIdx.x;
+    const size_t base = (size_t)blockIdx.x * 2048 + lane;
+    const int w = (blockIdx.x % hc) * 2048 + lane;
+    float x[8], scale[8], s[4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x[i] = hc_to_f32(input[base + 256 * i]);
+        scale[i] = 1.f + hc_to_f32(weight[w + 256 * i]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        s[i] = __fmul_rn(x[i], x[i]) + __fmul_rn(x[i+4], x[i+4]);
+    __shared__ float buf[256];
+    buf[lane] = (s[0] + s[2]) + (s[1] + s[3]);
+    __syncthreads();
+    if (lane < 32) {
+        float a[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a[i] = buf[lane + i * 32] + buf[lane + i * 32 + 128];
+        float sum = (a[0] + a[2]) + (a[1] + a[3]);
+        #pragma unroll
+        for (int step = 16; step; step >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, step);
+        if (lane == 0) buf[0] = sqrtf(__fmul_rn(sum, 1.f / 2048) + eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        hc_from_f32((x[i] / buf[0]) * scale[i], out + base + i * 256);
+}
+
 // The last hc rows of the packed down projection produce the write gates.
 template <typename T>
 __global__ void hc_activate(const T* packed, T* down, T* inject, int tokens,
@@ -366,6 +404,11 @@ extern "C" int qwen4_hc_group_norm(const void* input, const void* weight, void* 
     int tokens, int hc, int hidden, float eps, int dtype, cudaStream_t stream) {
     auto launch = [&](auto value) {
         using T = decltype(value);
+        if (hidden == 2048) {
+            hc_norm_2048<<<tokens * hc, 256, 0, stream>>>(static_cast<const T*>(input),
+                static_cast<const T*>(weight), static_cast<T*>(out), hc, eps);
+            return;
+        }
         hc_group_norm<<<tokens * hc, 256, 0, stream>>>(static_cast<const T*>(input),
             static_cast<const T*>(weight), static_cast<T*>(out), hc, hidden, eps);
     };
@@ -488,4 +531,126 @@ extern "C" int qwen4_ple_conv_update_slots(
             kernel_size, dilation, state_len);
     }
     return (int)cudaGetLastError();
+}
+
+// Single-token Qwen4 shared expert. One block owns both rows of a
+// gate/up pair, with an extra block for the scalar shared-expert gate.
+namespace {
+using BF = __nv_bfloat16;
+
+template<int Width, int Threads>
+__device__ __forceinline__ float shared_dot(const BF* x, const BF* w, int lane, int width = Width) {
+    float sum = 0.f;
+    #pragma unroll
+    for (int k = 0; k < width; k += Threads * 8) {
+        const int off = k + lane * 8;
+        if constexpr (Width == 0) { if (off >= width) break; }
+        const uint4 a = *reinterpret_cast<const uint4*>(x + off);
+        const uint4 b = *reinterpret_cast<const uint4*>(w + off);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            sum += hc_to_f32(reinterpret_cast<const BF*>(&a)[j])
+                 * hc_to_f32(reinterpret_cast<const BF*>(&b)[j]);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, step);
+    return sum;
+}
+
+template<int Hidden>
+__global__ void shared_gate_up(const BF* input, const BF* gate, const BF* up,
+                               const BF* router, BF* mid, int hidden, int intermediate) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const BF* weight = row == intermediate ? router : (tid < 64 ? gate : up) + size_t(row) * hidden;
+    const float dot = shared_dot<Hidden, 64>(input, weight, tid % 64, Hidden ? Hidden : hidden);
+    __shared__ float sums[4];
+    if (tid % 32 == 0) sums[tid / 32] = dot;
+    __syncthreads();
+    if (!tid) {
+        const float g = hc_to_f32(__float2bfloat16(sums[0] + sums[1]));
+        if (row == intermediate) {
+            mid[row] = __float2bfloat16(1.f / (1.f + expf(-g)));
+        } else {
+            const float u = hc_to_f32(__float2bfloat16(sums[2] + sums[3]));
+            const BF silu = __float2bfloat16(g / (1.f + expf(-g)));
+            mid[row] = __float2bfloat16(hc_to_f32(silu) * u);
+        }
+    }
+}
+
+template<int Intermediate>
+__global__ void shared_down(const BF* mid, const BF* weight, BF* output, int intermediate) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    const float dot = shared_dot<Intermediate, 32>(mid, weight + size_t(row) * intermediate,
+        threadIdx.x % 32, Intermediate ? Intermediate : intermediate);
+    if (threadIdx.x % 32 == 0)
+        output[row] = __float2bfloat16(hc_to_f32(__float2bfloat16(dot)) * hc_to_f32(mid[intermediate]));
+}
+} // namespace
+
+extern "C" int qwen4_shared_decode(const BF* input, const BF* gate, const BF* up,
+    const BF* down, const BF* router, BF* mid, BF* output,
+    int hidden, int intermediate, cudaStream_t stream) {
+    // Keep the common widths unrolled. All other aligned widths use
+    // the same vector loads with a guarded final iteration.
+    if (hidden == 2048)
+        shared_gate_up<2048><<<intermediate + 1, 128, 0, stream>>>(input, gate, up, router, mid, hidden, intermediate);
+    else
+        shared_gate_up<0><<<intermediate + 1, 128, 0, stream>>>(input, gate, up, router, mid, hidden, intermediate);
+    if (intermediate == 512)
+        shared_down<512><<<hidden / 4, 128, 0, stream>>>(mid, down, output, intermediate);
+    else
+        shared_down<0><<<hidden / 4, 128, 0, stream>>>(mid, down, output, intermediate);
+    return cudaGetLastError();
+}
+
+// Decode for four 2048-wide residual streams and a rank-256 mixer.
+// Retain BF16 boundaries after projections, sigmoid, product and branch sum.
+namespace {
+__global__ void hc_down_decode(const BF* normed, const BF* packed, BF* down, BF* inject) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    float value = shared_dot<8192, 256>(normed, packed + row * 8192, tid);
+    __shared__ float partial[8];
+    if (tid % 32 == 0) partial[tid / 32] = value;
+    __syncthreads();
+    if (tid < 32) {
+        value = tid < 8 ? partial[tid] : 0.f;
+        #pragma unroll
+        for (int i = 4; i; i >>= 1) value += __shfl_down_sync(0xffffffff, value, i);
+        if (!tid) {
+            float x = hc_to_f32(__float2bfloat16(value)) * .25f;
+            float denom = 1.f + expf(-x);
+            if (row < 256) down[row] = __float2bfloat16(x / denom);
+            else inject[row - 256] = __float2bfloat16(2.f / denom);
+        }
+    }
+}
+
+// Each warp owns one output feature across all four branches.
+__global__ void hc_up_decode(const BF* normed, const BF* down, const BF* up, BF* mixed) {
+    const int col = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    float sum = 0.f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const int row = h * 2048 + col;
+        float dot = shared_dot<256, 32>(down, up + row * 256, lane);
+        if (!lane) {
+            float logit = hc_to_f32(__float2bfloat16(dot));
+            BF gate = __float2bfloat16(1.f / (1.f + expf(-logit)));
+            sum += hc_to_f32(__float2bfloat16(hc_to_f32(normed[row]) * hc_to_f32(gate)));
+        }
+    }
+    if (!lane) mixed[col] = __float2bfloat16(hc_to_f32(__float2bfloat16(sum)) * .25f);
+}
+} // namespace
+
+extern "C" int qwen4_hc_decode(const BF* normed, const BF* packed, const BF* up,
+    BF* down, BF* inject, BF* mixed, cudaStream_t stream) {
+    hc_down_decode<<<inject ? 260 : 256, 256, 0, stream>>>(normed, packed, down, inject);
+    hc_up_decode<<<512, 128, 0, stream>>>(normed, down, up, mixed);
+    return cudaGetLastError();
 }

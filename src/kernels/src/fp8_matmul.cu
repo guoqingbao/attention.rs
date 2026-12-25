@@ -166,7 +166,7 @@ __global__ void fp8_matmul_kernel(const T *__restrict__ input,
 
 #define BK 32 
 
-template <typename T, typename ScaleT, int BM, int BN, int WMMA_M, int WMMA_N, int WMMA_K>
+template <typename T, typename ScaleT, int BM, int BN, int WMMA_M, int WMMA_N, int WMMA_K, bool AlignedUE8M0 = false>
 __global__ void fp8_wmma_matmul(
     const T *__restrict__ input,
     const uint8_t *__restrict__ weight,
@@ -242,6 +242,33 @@ __global__ void fp8_wmma_matmul(
 
     // Loop over K in chunks of BK
     for (int k_step = 0; k_step < K; k_step += BK) {
+#ifndef NO_BF16_KERNEL
+        if constexpr (AlignedUE8M0) {
+            // Both tiles fit within a single 128 x 128 scale block.
+            const float scale = attention_rs::e8m0::read_scale(
+                weight_scale, (bx * BN / 128) * scale_row_stride + k_step / 128);
+            #pragma unroll
+            for (int i = tid; i < BM * BK / 8; i += 128) {
+                int row = i / (BK / 8), col = (i * 8) % BK;
+                int gr = by * BM + row;
+                auto src = input + size_t(gr) * K + k_step + col;
+                *reinterpret_cast<uint4*>(&s_a[row][col]) =
+                    gr < M ? *reinterpret_cast<const uint4*>(src) : uint4{};
+            }
+            #pragma unroll
+            for (int i = tid; i < BN * BK / 4; i += 128) {
+                int row = i / (BK / 4), col = (i * 4) % BK;
+                auto src = weight + size_t(bx * BN + row) * K + k_step + col;
+                uint32_t packed = *reinterpret_cast<const uint32_t*>(src);
+                float2 a = vllm::fp8::fp8_pair_to_float2(packed);
+                float2 b = vllm::fp8::fp8_pair_to_float2(packed >> 16);
+                auto dst = reinterpret_cast<__nv_bfloat162*>(&s_b[row][col]);
+                dst[0] = __floats2bfloat162_rn(a.x * scale, a.y * scale);
+                dst[1] = __floats2bfloat162_rn(b.x * scale, b.y * scale);
+            }
+        } else
+#endif
+        {
         // Cooperative Load A -> Smem ---
         #pragma unroll
         for(int i=0; i < (BM * BK) / 128; ++i) {
@@ -321,6 +348,7 @@ __global__ void fp8_wmma_matmul(
              vllm::from_float(s_b[n_rel][k_rel], val);
         }
         
+        }
         __syncthreads();
 
         fragment<matrix_a, WMMA_M, WMMA_N, WMMA_K, T, row_major> a_frag;
@@ -448,6 +476,36 @@ extern "C" void fp8_matmul_f16(const __half *input, const uint8_t *weight,
   }
 }
 
+#ifndef NO_BF16_KERNEL
+// One warp per output channel. A warp consumes an entire 128-column
+// scale block in one iteration, with coalesced E4M3 and BF16 loads.
+__global__ void fp8_gemv_ue8m0(const __nv_bfloat16* __restrict__ input,
+                               const uint8_t* __restrict__ weight,
+                               const uint8_t* __restrict__ scales,
+                               __nv_bfloat16* __restrict__ output,
+                               int n, int k, int stride) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  if (row >= n) return;
+  const int lane = threadIdx.x % 32;
+  float sum = 0.f;
+  for (int col = lane * 4; col < k; col += 128) {
+    uint32_t bits = *reinterpret_cast<const uint32_t*>(weight + size_t(row) * k + col);
+    uint2 x = *reinterpret_cast<const uint2*>(input + col);
+    const float scale = attention_rs::e8m0::read_scale(scales, (row / 128) * stride + col / 128);
+    float2 a = vllm::fp8::fp8_pair_to_float2(bits);
+    float2 b = vllm::fp8::fp8_pair_to_float2(bits >> 16);
+    const auto* v = reinterpret_cast<const __nv_bfloat16*>(&x);
+    sum = fmaf(__bfloat162float(v[0]), a.x * scale, sum);
+    sum = fmaf(__bfloat162float(v[1]), a.y * scale, sum);
+    sum = fmaf(__bfloat162float(v[2]), b.x * scale, sum);
+    sum = fmaf(__bfloat162float(v[3]), b.y * scale, sum);
+  }
+  #pragma unroll
+  for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+  if (!lane) output[row] = __float2bfloat16(sum);
+}
+#endif
+
 extern "C" void fp8_matmul_bf16(const __nv_bfloat16 *input, const uint8_t *weight,
                         const void *weight_scale, __nv_bfloat16 *output, int M,
                         int N, int K, int scale_row_stride, int block_size_y,
@@ -456,6 +514,13 @@ extern "C" void fp8_matmul_bf16(const __nv_bfloat16 *input, const uint8_t *weigh
 #ifndef NO_BF16_KERNEL
   if (scale_dtype == 1) { // e8m0
     const uint8_t* ws = reinterpret_cast<const uint8_t*>(weight_scale);
+    if (M == 1 && block_size_x == 128 && block_size_y == 128 && K % 128 == 0 &&
+        reinterpret_cast<uintptr_t>(input) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(weight) % 4 == 0) {
+      fp8_gemv_ue8m0<<<CEILDIV(N, 4), 128, 0, stream>>>(
+          input, weight, ws, output, N, K, scale_row_stride);
+      return;
+    }
     if (M <= 32) {
       constexpr int BM = 8;
       constexpr int BN = 64;
@@ -470,6 +535,14 @@ extern "C" void fp8_matmul_bf16(const __nv_bfloat16 *input, const uint8_t *weigh
       constexpr int BLOCK_N = 64;
       dim3 block(128, 1);
       dim3 grid(CEILDIV(N, BLOCK_N), CEILDIV(M, BLOCK_M));
+      if (block_size_x == 128 && block_size_y == 128 && K % BK == 0 &&
+          N % BLOCK_N == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(weight) % 4 == 0) {
+        fp8_wmma_matmul<__nv_bfloat16, uint8_t, BLOCK_M, BLOCK_N, 16, 16, 16, true>
+            <<<grid, block, 0, stream>>>(input, weight, ws, output, M, N, K,
+                                        scale_row_stride, block_size_y, block_size_x);
+        return;
+      }
       fp8_wmma_matmul<__nv_bfloat16, uint8_t, BLOCK_M, BLOCK_N, 16, 16, 16>
        <<<grid, block, 0, stream>>>(input, weight, ws, output, M, N, K,
                                     scale_row_stride, block_size_y, block_size_x);

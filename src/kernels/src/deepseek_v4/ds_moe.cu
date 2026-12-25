@@ -128,3 +128,56 @@ cudaError_t ds_v4_hash_gate(
 }
 
 }  // extern "C"
+
+// Match the descending bitonic network used by decode, including strict
+// comparisons for ties. The correction bias only participates in the sort.
+__global__ void ds_score_route_kernel(
+    const float *logits, const float *bias, float *weights, unsigned *indices,
+    int experts, int topk, float scale) {
+  extern __shared__ float storage[];
+  float *scores = storage;
+  float *choices = scores + blockDim.x;
+  auto *order = reinterpret_cast<unsigned *>(choices + blockDim.x);
+  const unsigned i = threadIdx.x;
+  if (i < experts) {
+    float x = logits[blockIdx.x * experts + i];
+    float score = sqrtf(fmaxf(x, 0.f) + logf(1.f + expf(-fabsf(x))));
+    scores[i] = score;
+    choices[i] = bias ? score + bias[i] : score;
+  }
+  order[i] = i;
+  __syncthreads();
+  for (unsigned size = 2; size <= blockDim.x; size <<= 1) {
+    for (unsigned step = size / 2; step; step >>= 1) {
+      const unsigned j = i ^ step;
+      if (i < j) {
+        unsigned a = order[i], b = order[j];
+        const bool swap = (i & size)
+            ? b >= experts || (a < experts && choices[a] > choices[b])
+            : a >= experts || (b < experts && choices[a] < choices[b]);
+        if (swap) {
+          order[i] = b;
+          order[j] = a;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  if (i < topk) {
+    float sum = 0.f;
+    for (int r = 0; r < topk; ++r) sum += scores[order[r]];
+    int dst = blockIdx.x * topk + i;
+    indices[dst] = order[i];
+    weights[dst] = (scores[order[i]] / sum) * scale;
+  }
+}
+
+extern "C" int ds_score_route(const float *logits, const float *bias,
+    float *weights, unsigned *indices, int tokens, int experts, int topk,
+    float scale, cudaStream_t stream) {
+  unsigned threads = 1;
+  while (threads < experts) threads *= 2;
+  ds_score_route_kernel<<<tokens, threads, threads * (2 * sizeof(float) + sizeof(unsigned)), stream>>>(
+      logits, bias, weights, indices, experts, topk, scale);
+  return cudaGetLastError();
+}
