@@ -1,9 +1,5 @@
-//! IQ GGUF dense GEMM.
-//!
-//! Candle already has llama.cpp MMQ/MMVQ for Q2_K–Q8_0. IQ types currently
-//! dequantize to F32 and run dense GEMM, which is both slower and a different
-//! numeric contract than Q8_1 `vec_dot`. This module keeps IQ weights packed
-//! and calls the native `gguf_gemm` kernel.
+//! CUDA dense matmul for GGUF weights. Small batches use packed Q8_1 dot
+//! products. Large prompts can unpack one matrix at a time for tensor cores.
 use candle_core::quantized::{GgmlDType, QTensor};
 #[cfg(feature = "cuda")]
 use candle_core::DType;
@@ -78,11 +74,28 @@ pub fn gguf_iq_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
     gguf_matmul(input, weight)
 }
 
+/// GGUF formats with a vectorized half-precision unpacker for large batches.
+pub fn has_gguf_prefill(dtype: GgmlDType) -> bool {
+    matches!(
+        dtype,
+        GgmlDType::IQ3_S | GgmlDType::IQ2_S | GgmlDType::IQ3_XXS | GgmlDType::Q4K | GgmlDType::Q5K
+    )
+}
+
 /// F32 activations `[..., K]` × packed GGUF weight `[N, K]` → F32 `[..., N]`.
 ///
-/// Supports the plain K-quants and IQ types. Activations must be F32; the
-/// kernel quantizes them to Q8_1 internally.
+/// Uses packed dot products with Q8_1 activations.
 pub fn gguf_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
+    gguf_matmul_impl(input, weight, false)
+}
+
+/// Unpack one matrix at a time for tensor cores with FP32 accumulation.
+/// Use the packed path for short prompts and formats without an unpacker.
+pub fn gguf_prefill(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
+    gguf_matmul_impl(input, weight, true)
+}
+
+fn gguf_matmul_impl(input: &Tensor, weight: &QTensor, prefill: bool) -> Result<Tensor> {
     if !is_native_gguf_dtype(weight.dtype()) {
         candle_core::bail!(
             "gguf_matmul only supports native GGUF dtypes, got {:?}",
@@ -91,6 +104,9 @@ pub fn gguf_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
     }
     #[cfg(feature = "cuda")]
     {
+        if input.dtype() != DType::F32 || !input.device().same_device(&weight.device()) {
+            candle_core::bail!("GGUF matmul needs F32 activations on the weight device");
+        }
         let (size_n, size_k) = weight.shape().dims2()?;
         let op = GgufIqMatMul {
             weight_ptr: weight.device_ptr()? as u64,
@@ -98,12 +114,19 @@ pub fn gguf_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
             size_k,
             dtype: gguf_dtype_code(weight.dtype())?,
         };
-        input.apply_op1_no_bwd(&op)
+        if size_k == 0 || size_n == 0 || input.elem_count() == 0 {
+            candle_core::bail!("empty GGUF matmul");
+        }
+        if prefill && has_gguf_prefill(weight.dtype()) && input.elem_count() / size_k > 32 {
+            input.to_dtype(DType::F16)?.apply_op1_no_bwd(&op)
+        } else {
+            input.apply_op1_no_bwd(&op)
+        }
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = input;
-        let _ = weight;
+        let _ = (weight, prefill);
         candle_core::bail!("gguf_iq_matmul is only implemented on CUDA")
     }
 }
@@ -118,6 +141,82 @@ struct GgufIqMatMul {
 
 #[cfg(feature = "cuda")]
 impl GgufIqMatMul {
+    // Keep only one expanded matrix alive for the duration of its GEMM.
+    // Accumulating directly into F32 avoids a separate half-to-float pass.
+    fn prefill(
+        &self,
+        x: &candle_core::CudaStorage,
+        layout: &candle_core::Layout,
+        m: usize,
+        shape: candle_core::Shape,
+    ) -> Result<(candle_core::CudaStorage, candle_core::Shape)> {
+        use candle_core::backend::BackendStorage;
+        use candle_core::cuda_backend::{
+            cudarc::{
+                cublas::{self, sys, CudaBlas},
+                driver::DevicePtr,
+            },
+            WrapErr,
+        };
+        use std::cell::RefCell;
+        let dev = x.device();
+        let (n, k) = (self.size_n, self.size_k);
+        let src = x.as_cuda_slice::<half::f16>()?;
+        let src = src.slice(layout.start_offset()..layout.start_offset() + m * k);
+        let w = unsafe { dev.alloc::<half::f16>(n * k) }.w()?;
+        let out = unsafe { dev.alloc::<f32>(m * n) }.w()?;
+        let status = unsafe {
+            crate::kernels::ffi::gguf_unpack_f16_cuda(
+                self.weight_ptr as *const _,
+                *w.device_ptr() as *mut _,
+                n * k,
+                self.dtype,
+                *dev.cu_stream() as i64,
+            )
+        };
+        if status != 0 {
+            candle_core::bail!("GGUF prefill unpack failed with CUDA error {status}");
+        }
+        thread_local! {
+            static BLAS: RefCell<Option<(candle_core::cuda_backend::DeviceId, CudaBlas)>> = const {RefCell::new(None)};
+        }
+        BLAS.with(|slot| -> Result<()> {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().map(|v| v.0) != Some(dev.id()) {
+                *slot = Some((dev.id(), CudaBlas::new(dev.cuda_device()).w()?));
+            }
+            let blas = &slot.as_ref().unwrap().1;
+            unsafe {
+                cublas::result::gemm_ex(
+                    *blas.handle(),
+                    sys::cublasOperation_t::CUBLAS_OP_T,
+                    sys::cublasOperation_t::CUBLAS_OP_N,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &1f32 as *const f32 as *const _,
+                    *w.device_ptr() as *const _,
+                    sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    *src.device_ptr() as *const _,
+                    sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    &0f32 as *const f32 as *const _,
+                    *out.device_ptr() as *mut _,
+                    sys::cudaDataType_t::CUDA_R_32F,
+                    n as i32,
+                    sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+            }
+            .w()
+        })?;
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            shape,
+        ))
+    }
+
     fn launch(
         &self,
         x: &candle_core::CudaStorage,
@@ -129,12 +228,6 @@ impl GgufIqMatMul {
         use candle_core::cuda_backend::WrapErr;
         use candle_core::CudaStorage;
 
-        if x.dtype() != DType::F32 {
-            candle_core::bail!(
-                "gguf_iq_matmul requires F32 activations, got {:?}",
-                x.dtype()
-            );
-        }
         if !x_l.is_contiguous() {
             candle_core::bail!("gguf_iq_matmul requires contiguous activations: {x_l:?}");
         }
@@ -154,6 +247,9 @@ impl GgufIqMatMul {
         *output_dims.last_mut().unwrap() = self.size_n;
         let output_shape = candle_core::Shape::from(output_dims);
 
+        if x.dtype() == DType::F16 {
+            return self.prefill(x, x_l, size_m, output_shape);
+        }
         let input = x.as_cuda_slice::<f32>()?;
         let input = input.slice(x_l.start_offset()..x_l.start_offset() + x_l.shape().elem_count());
         let dev = x.device().clone();

@@ -1,6 +1,6 @@
 #![cfg(feature = "cuda")]
 
-use attention_rs::gguf_linear::gguf_matmul;
+use attention_rs::gguf_linear::gguf_prefill;
 use candle_core::{
     quantized::{ggml_file::qtensor_from_ggml, GgmlDType},
     Device, Result, Tensor,
@@ -15,17 +15,46 @@ fn packed_iq_matches_dequantized_dot_products() -> Result<()> {
     let mut state = 193u32;
     for ty in [GgmlDType::IQ2_S, GgmlDType::IQ3_S, GgmlDType::IQ3_XXS] {
         let mut bytes = vec![0u8; rows * cols / 256 * ty.type_size()];
+        let mut expected_iq3s = Vec::new();
         for block in bytes.chunks_exact_mut(ty.type_size()) {
             block[..2].copy_from_slice(&half::f16::from_f32(1.0 / 1024.0).to_le_bytes());
             for b in &mut block[2..] {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                 *b = (state >> 24) as u8;
             }
+            if ty == GgmlDType::IQ3_S {
+                // Fixed GGUF codewords exercise both index halves and all byte
+                // positions without depending on the CUDA dequantizer's table.
+                const CODES: [(usize, [i32; 4]); 6] = [
+                    (4, [15, 1, 1, 1]),
+                    (70, [15, 13, 7, 1]),
+                    (255, [1, 5, 9, 5]),
+                    (256, [7, 5, 9, 5]),
+                    (480, [1, 5, 1, 15]),
+                    (511, [1, 1, 15, 15]),
+                ];
+                block[66..74].fill(0);
+                for i in 0..64 {
+                    let (code, values) = CODES[block[2 + i] as usize % CODES.len()];
+                    block[2 + i] = code as u8;
+                    block[66 + i / 8] |= ((code >> 8) as u8) << (i % 8);
+                    let scale = (block[106 + i / 16] >> (4 * ((i / 8) % 2))) & 15;
+                    for (j, v) in values.into_iter().enumerate() {
+                        let sign = (block[74 + i / 2] >> (4 * (i % 2) + j)) & 1;
+                        let v = if sign == 1 { -v } else { v };
+                        expected_iq3s.push(v as f32 * (2 * scale + 1) as f32 / 1024.);
+                    }
+                }
+            }
         }
         let shape = vec![rows, cols];
         let weight = qtensor_from_ggml(ty, &bytes, shape, &dev)?;
-        let reference = weight.dequantize(&dev)?.to_device(&Device::Cpu)?;
-        for batch in [1, 8, 17] {
+        let reference = if ty == GgmlDType::IQ3_S {
+            Tensor::from_vec(expected_iq3s, (rows, cols), &Device::Cpu)?
+        } else {
+            weight.dequantize(&dev)?.to_device(&Device::Cpu)?
+        };
+        for batch in [1, 8, 17, 65] {
             // Make Q8_1 activation quantization exact, with a scale of 1/128.
             let x = (0..batch * cols)
                 .map(|i| {
@@ -38,7 +67,7 @@ fn packed_iq_matches_dequantized_dot_products() -> Result<()> {
                 .collect::<Vec<_>>();
             let x = Tensor::from_vec(x, (batch, cols), &Device::Cpu)?;
             let expected = x.matmul(&reference.t()?)?;
-            let actual = gguf_matmul(&x.to_device(&dev)?, &weight)?.to_device(&Device::Cpu)?;
+            let actual = gguf_prefill(&x.to_device(&dev)?, &weight)?.to_device(&Device::Cpu)?;
             let err = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert!(err < 0.001, "{ty:?} batch {batch} max error {err}");
         }

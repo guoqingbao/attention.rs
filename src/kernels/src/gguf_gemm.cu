@@ -1,3 +1,4 @@
+#include <type_traits>
 /*
  * Native GGUF GEMM for Q/K/IQ weight blocks.
  *
@@ -660,4 +661,93 @@ extern "C" void gguf_gemm(
             break;
     }
     cudaFreeAsync(input_q8_1, stream);
+}
+// Expand eight adjacent weights per lane for coalesced 128-bit stores.
+// GGUF superblocks can be only two-byte aligned.
+template<int Type>
+__device__ __forceinline__ void gguf_unpack8(
+    const void *weights, size_t block, int lane, float (&v)[8]) {
+    const int group = lane / 4;
+    const int part = lane % 4;
+    if constexpr (Type == 1 || Type == 4) {
+        using Block = typename std::conditional<Type == 1, block_q4_K, block_q5_K>::type;
+        const auto &b = static_cast<const Block *>(weights)[block];
+        uint8_t scale, min;
+        get_scale_min_k4(group, b.scales, scale, min);
+        const float d = __low2float(b.dm) * scale;
+        const float offset = __high2float(b.dm) * min;
+        const int base = (group / 2) * 32 + part * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int q = (b.qs[base + i] >> (4 * (group & 1))) & 15;
+            if constexpr (Type == 4) q |= ((b.qh[part * 8 + i] >> group) & 1) << 4;
+            v[i] = d * q - offset;
+        }
+    } else {
+        float d;
+        uint32_t lo, hi, signs;
+        if constexpr (Type == 12) {
+            const auto &b = static_cast<const block_iq3_s *>(weights)[block];
+            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+            const unsigned high = b.qh[group] >> (2 * part);
+            lo = iq3s_grid_cu[(pair & 255) | ((high & 1) << 8)];
+            hi = iq3s_grid_cu[(pair >> 8) | ((high & 2) << 7)];
+            signs = b.signs[lane];
+            d = __half2float(b.d) * (2 * ((b.scales[group/2] >> (4 * (group & 1))) & 15) + 1);
+        } else if constexpr (Type == 8) {
+            const auto &b = static_cast<const block_iq3_xxs *>(weights)[block];
+            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+            lo = iq3xxs_grid_cu[pair & 255];
+            hi = iq3xxs_grid_cu[pair >> 8];
+            const uint32_t aux = get_int_from_uint8(b.qs + 64, group);
+            signs = ksigns_iq2xs_cu[(aux >> (7 * part)) & 127];
+            d = __half2float(b.d) * (0.25f + (aux >> 28) * 0.5f);
+        } else {
+            static_assert(Type == 13);
+            const auto &b = static_cast<const block_iq2_s *>(weights)[block];
+            const uint64_t grid = iq2s_grid_cu[b.qs[lane] | ((b.qh[group] << (8 - 2 * part)) & 768)];
+            lo = grid;
+            hi = grid >> 32;
+            signs = b.qs[32 + lane];
+            d = __half2float(b.d) * (0.125f + 0.25f * ((b.scales[group] >> (4 * (part/2))) & 15));
+        }
+        int32_t a = iq_signed4(lo, signs);
+        int32_t b = iq_signed4(hi, signs >> 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = d * int8_t(a >> (8 * i));
+            v[4+i] = d * int8_t(b >> (8 * i));
+        }
+    }
+}
+
+template<int Type>
+__global__ void gguf_unpack_f16(const void *weights, uint4 *out, size_t blocks) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i / 32 >= blocks) return;
+    float v[8];
+    gguf_unpack8<Type>(weights, i / 32, i % 32, v);
+    uint4 result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        reinterpret_cast<half2 *>(&result)[j] = __floats2half2_rn(v[2*j], v[2*j+1]);
+    out[i] = result;
+}
+
+extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t elements,
+                                     int type, cudaStream_t stream) {
+    const size_t blocks = elements / 256;
+    if (elements % 256 || !blocks) return cudaErrorInvalidValue;
+    const size_t grid = (blocks + 3) / 4;
+    switch (type) {
+#define UNPACK(t) case t: gguf_unpack_f16<t><<<grid, 128, 0, stream>>>(weights, static_cast<uint4 *>(output), blocks); break
+        UNPACK(1);
+        UNPACK(4);
+        UNPACK(8);
+        UNPACK(12);
+        UNPACK(13);
+#undef UNPACK
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
 }

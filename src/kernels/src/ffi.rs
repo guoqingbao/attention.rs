@@ -558,6 +558,14 @@ extern "C" {
         stream: i64,
     );
 
+    pub fn gguf_unpack_f16_cuda(
+        weights: *const c_void,
+        output: *mut c_void,
+        elements: usize,
+        dtype: i32,
+        stream: i64,
+    ) -> c_int;
+
     // Dense GEMM for ordinary GGUF tensors. The weights remain in their
     // original Q/K/IQ block format; only the activation is quantized to Q8_1.
     pub fn gguf_gemm(
