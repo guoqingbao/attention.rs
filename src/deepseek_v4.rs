@@ -4277,3 +4277,146 @@ fn routed_swiglu_matches_quantized_candle() -> Result<()> {
     assert!(routed_swiglu(&x, &weights, -1.).is_err());
     Ok(())
 }
+
+/// Decode score routing with selection-only bias and FP32 normalization.
+/// Return None when the expert dimension needs a multi-block sort.
+#[cfg(feature = "cuda")]
+pub fn score_route(
+    logits: &Tensor,
+    bias: Option<&Tensor>,
+    topk: usize,
+    scale: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, experts) = logits.dims2()?;
+    if experts > 1024 || topk > 32 {
+        return Ok(None);
+    }
+    if tokens == 0
+        || topk == 0
+        || topk > experts
+        || logits.elem_count() > i32::MAX as usize
+        || logits.dtype() != DType::F32
+        || !logits.is_contiguous()
+        || bias.is_some_and(|b| {
+            b.dims() != [experts]
+                || b.dtype() != DType::F32
+                || !b.is_contiguous()
+                || !b.device().same_device(logits.device())
+        })
+    {
+        candle_core::bail!("invalid DeepSeek V4 score routing layout");
+    }
+    let stream = get_cuda_stream(logits.device())?;
+    let bias = bias
+        .map(get_cuda_ptr)
+        .transpose()?
+        .unwrap_or(std::ptr::null());
+    // The first topk lanes initialize one complete row of both outputs.
+    let weights = unsafe { Tensor::empty_((tokens, topk), DType::F32, logits.device())? };
+    let ids = unsafe { Tensor::empty_((tokens, topk), DType::U32, logits.device())? };
+    let status = unsafe {
+        kernels::ffi::ds_score_route(
+            get_cuda_ptr(logits)?,
+            bias,
+            get_cuda_mut_ptr(&weights)?,
+            get_cuda_mut_ptr(&ids)?,
+            tokens as i32,
+            experts as i32,
+            topk as i32,
+            scale,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 score routing CUDA error: {status}");
+    }
+    Ok(Some((weights, ids)))
+}
+
+/// Asymmetric clipping and SiLU in FP32 with one final BF16 rounding.
+#[cfg(feature = "cuda")]
+pub fn clipped_swiglu(gate: &Tensor, up: &Tensor, limit: f32) -> Result<Tensor> {
+    let count = gate.elem_count();
+    if count == 0
+        || count > i32::MAX as usize
+        || up.dims() != gate.dims()
+        || !gate.device().same_device(up.device())
+        || !limit.is_finite()
+        || limit <= 0.
+        || [gate, up]
+            .iter()
+            .any(|t| t.dtype() != DType::BF16 || !t.is_contiguous())
+    {
+        candle_core::bail!("invalid DeepSeek V4 clipped SwiGLU layout or limit");
+    }
+    let stream = get_cuda_stream(gate.device())?;
+    // Each output has exactly one writer.
+    let out = unsafe { Tensor::empty_(gate.shape(), DType::BF16, gate.device())? };
+    let status = unsafe {
+        kernels::ffi::ds_clipped_swiglu(
+            get_cuda_ptr(gate)?,
+            get_cuda_ptr(up)?,
+            get_cuda_mut_ptr(&out)?,
+            count as i32,
+            limit,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("DeepSeek V4 clipped SwiGLU CUDA error: {status}");
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn clipped_swiglu_matches_shared_expert() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::rand(-20f32, 20., (3, 513), &dev)?.to_dtype(DType::BF16)?;
+    let gate = x.narrow(0, 1, 2)?;
+    let up = x.narrow(0, 0, 2)?;
+    let g = gate.to_dtype(DType::F32)?.minimum(10f32)?;
+    let u = up.to_dtype(DType::F32)?.clamp(-10f32, 10f32)?;
+    let expected = (candle_nn::ops::silu(&g)? * u)?.to_dtype(DType::BF16)?;
+    let got = clipped_swiglu(&gate, &up, 10.)?;
+    assert_eq!(
+        expected.to_vec2::<half::bf16>()?,
+        got.to_vec2::<half::bf16>()?
+    );
+    assert!(clipped_swiglu(&gate, &x, 10.).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn score_route_matches_decode_sort_and_weights() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for n in [7, 128, 256] {
+        let x = Tensor::from_vec(
+            (0..3 * n).map(|i| ((i * 43) % 17) as f32 - 8.).collect(),
+            (3, n),
+            &dev,
+        )?;
+        let bias = Tensor::rand(-1f32, 1., n, &dev)?;
+        let pos = x.maximum(0f32)?;
+        let tail = (x.minimum(&x.neg()?)?.exp()? + 1.)?.log()?;
+        let scores = (pos + tail)?.sqrt()?;
+        for b in [Some(&bias), None] {
+            let choices = match b {
+                Some(b) => scores.broadcast_add(b)?,
+                None => scores.clone(),
+            };
+            let ids = choices
+                .arg_sort_last_dim(false)?
+                .narrow(1, 0, 6)?
+                .contiguous()?;
+            let selected = scores.gather(&ids, 1)?;
+            let expected = (selected.broadcast_div(&selected.sum_keepdim(1)?)? * 1.5)?;
+            let (weights, got) = score_route(&x, b, 6, 1.5)?.unwrap();
+            assert_eq!(got.to_vec2::<u32>()?, ids.to_vec2::<u32>()?);
+            assert_eq!(weights.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        }
+        assert!(score_route(&x, None, 0, 1.).is_err());
+    }
+    Ok(())
+}

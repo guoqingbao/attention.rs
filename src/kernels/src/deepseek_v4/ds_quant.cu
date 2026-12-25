@@ -305,3 +305,20 @@ extern "C" int ds_routed_swiglu(const __nv_bfloat16* gate_up, const float* route
       gate_up, routes, output, width / 128, limit);
   return cudaGetLastError();
 }
+
+// Shared experts leave activation quantization to the down projection.
+__global__ void ds_clipped_swiglu_kernel(const __nv_bfloat16 *gate,
+    const __nv_bfloat16 *up, __nv_bfloat16 *out, int count, float limit) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    float g = fminf(__bfloat162float(gate[i]), limit);
+    float u = fminf(fmaxf(__bfloat162float(up[i]), -limit), limit);
+    out[i] = __float2bfloat16((g / (1.f + expf(-g))) * u);
+  }
+}
+
+extern "C" int ds_clipped_swiglu(const __nv_bfloat16 *gate,
+    const __nv_bfloat16 *up, __nv_bfloat16 *out, int count, float limit, cudaStream_t stream) {
+  ds_clipped_swiglu_kernel<<<(count + 127u) / 128, 128, 0, stream>>>(gate, up, out, count, limit);
+  return cudaGetLastError();
+}

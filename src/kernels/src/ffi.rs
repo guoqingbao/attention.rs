@@ -4336,6 +4336,27 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn ds_score_route(
+        logits: *const c_void,
+        bias: *const c_void,
+        weights: *mut c_void,
+        indices: *mut c_void,
+        tokens: c_int,
+        experts: c_int,
+        topk: c_int,
+        scale: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn ds_clipped_swiglu(
+        gate: *const c_void,
+        up: *const c_void,
+        output: *mut c_void,
+        count: c_int,
+        limit: f32,
+        stream: i64,
+    ) -> c_int;
+
     pub fn ds_routed_swiglu(
         gate_up: *const c_void,
         routes: *const c_void,
