@@ -1,6 +1,30 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
+    pub fn ihc_decode(
+        x: *const c_void,
+        weight: *const f32,
+        scale: *const f32,
+        bias: *const f32,
+        coeff: *mut f32,
+        out: *mut c_void,
+        streams: c_int,
+        width: c_int,
+        rows: c_int,
+        eps: f32,
+        floor: f32,
+        magnitude: f32,
+        stream: i64,
+    ) -> c_int;
+    pub fn ihc_merge(
+        x: *const c_void,
+        coeff: *const f32,
+        branch: *const c_void,
+        out: *mut c_void,
+        streams: c_int,
+        width: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn bf16_matvec_f32(
         x: *const c_void,
         weight: *const c_void,
