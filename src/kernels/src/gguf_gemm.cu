@@ -72,12 +72,18 @@ static __device__ __forceinline__ void gguf_copy_block_async(
         for (int b = 16 * nvec + lane; b < nbytes; b += nlanes) {
             dst[b] = s[b];
         }
-    } else {
+    } else if (((uintptr_t)src & 3) == 0) {
         constexpr int n4 = nbytes / 4;
         for (int v = lane; v < n4; v += nlanes) {
             gguf_cp_async_4(dst + 4 * v, s + 4 * v);
         }
         for (int b = 4 * n4 + lane; b < nbytes; b += nlanes) {
+            dst[b] = s[b];
+        }
+    } else {
+        // IQ blocks can have a stride of 2 mod 4. A 4-byte cp.async or
+        // vector load is invalid for every other block in that layout.
+        for (int b = lane; b < nbytes; b += nlanes) {
             dst[b] = s[b];
         }
     }
