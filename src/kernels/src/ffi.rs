@@ -558,6 +558,13 @@ extern "C" {
         stream: i64,
     );
 
+    pub fn gguf_pack_iq3_s(
+        weights: *const c_void,
+        output: *mut c_void,
+        blocks: usize,
+        stream: i64,
+    ) -> c_int;
+
     pub fn gguf_prefill_fp8(
         input: *const f32,
         weights: *const c_void,

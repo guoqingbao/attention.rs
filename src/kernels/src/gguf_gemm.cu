@@ -553,6 +553,72 @@ static int gguf_gemm_device_cc() {
     return cc;
 }
 
+// Lossless dense IQ3_S layout. Odd weights in [-15,15] are stored as
+// unsigned nibbles. Each 32-element group fits one aligned 128-bit load.
+struct alignas(16) Iq3Tile {
+    float d;
+    uint8_t scale[8];
+    uint4 groups[8];
+};
+static_assert(sizeof(Iq3Tile) == 144);
+
+__device__ __forceinline__ int odd_bytes(uint32_t nibbles) {
+    // Bias each byte by 128 before subtracting 15, then flip its sign bit.
+    return ((nibbles & 0x0f0f0f0fu) * 2 + 0x71717171u) ^ 0x80808080u;
+}
+
+__global__ void iq3_tile_gemv(const Iq3Tile* __restrict__ w,
+                              const block_q8_1* __restrict__ x,
+                              float* __restrict__ out, int n, int k, int padded) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n) return;
+    x += size_t(blockIdx.y) * (padded / 32);
+    w += size_t(row) * (k / 256);
+    float acc = 0;
+    for (int i = threadIdx.x; i < k / 32; i += 32) {
+        const Iq3Tile& b = w[i / 8];
+        const uint4 qs = b.groups[i % 8];
+        const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};
+        const auto* q = reinterpret_cast<const int*>(x[i].qs);
+        int dot = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            dot = ggml_cuda_dp4a(odd_bytes(words[j]), q[j], dot);
+            dot = ggml_cuda_dp4a(odd_bytes(words[j] >> 4), q[4+j], dot);
+        }
+        acc += dot * ((b.d * b.scale[i % 8]) * __low2float(x[i].ds));
+    }
+    acc = warp_reduce_sum(acc);
+    if (threadIdx.x == 0) out[size_t(blockIdx.y) * n + row] = acc;
+}
+
+__global__ void pack_iq3_tiles(const block_iq3_s* src, Iq3Tile* dst, size_t blocks) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t i = index / 8;
+    if (i >= blocks) return;
+    const int g = index % 8;
+    const auto& b = src[i];
+    if (g == 0) dst[i].d = __half2float(b.d);
+    dst[i].scale[g] = 2 * ((b.scales[g/2] >> (4*(g&1))) & 15) + 1;
+    uint32_t words[4] = {};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int code = b.qs[8*g+j] | (((b.qh[g] >> j) & 1) << 8);
+        const int signs = b.signs[4*g+j/2] >> (4*(j&1));
+        const uint32_t q = iq_signed4(iq3s_grid_cu[code], signs);
+        // Convert signed odd bytes to four independent indices (v+15)/2.
+        const uint32_t ids = (((q ^ 0x80808080u) - 0x71717171u) >> 1) & 0x0f0f0f0fu;
+        words[j%4] |= ids << (4*(j/4));
+    }
+    dst[i].groups[g] = make_uint4(words[0], words[1], words[2], words[3]);
+}
+
+extern "C" int gguf_pack_iq3_s(const void* w, void* dst, size_t blocks, cudaStream_t stream) {
+    pack_iq3_tiles<<<(blocks+15)/16,128,0,stream>>>(
+        static_cast<const block_iq3_s*>(w), static_cast<Iq3Tile*>(dst), blocks);
+    return cudaGetLastError();
+}
+
 extern "C" void gguf_gemm(
     const float *inputs,
     const void *weights,
@@ -653,6 +719,11 @@ extern "C" void gguf_gemm(
             if (use_prefill_kernel) LAUNCH_GGUF_GEMM_PREFILL(QK_IQ2_S, QI_IQ2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1);
             else LAUNCH_GGUF_GEMM(QK_IQ2_S, QI_IQ2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1);
             break;
+        case 15:
+            iq3_tile_gemv<<<grid_dim, block_dim, 0, stream>>>(
+                static_cast<const Iq3Tile*>(weights), static_cast<const block_q8_1*>(input_q8_1),
+                outputs, size_n, size_k, k_padded);
+            break;
         case 14:
             if (use_prefill_kernel) LAUNCH_GGUF_GEMM_PREFILL(QK_IQ1_M, QI_IQ1_M, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1);
             else LAUNCH_GGUF_GEMM(QK_IQ1_M, QI_IQ1_M, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1);
@@ -669,7 +740,17 @@ __device__ __forceinline__ void gguf_unpack8(
     const void *weights, size_t block, int lane, float (&v)[8]) {
     const int group = lane / 4;
     const int part = lane % 4;
-    if constexpr (Type == 1 || Type == 4) {
+    if constexpr (Type == 15) {
+        const auto& b = static_cast<const Iq3Tile*>(weights)[block];
+        const auto* qs = reinterpret_cast<const uint32_t*>(&b.groups[group]);
+        const float d = b.d * b.scale[group];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int word = odd_bytes(qs[2*(part%2)+j] >> (4*(part/2)));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[4*j+i] = d * int8_t(word >> (8*i));
+        }
+    } else if constexpr (Type == 1 || Type == 4) {
         using Block = typename std::conditional<Type == 1, block_q4_K, block_q5_K>::type;
         const auto &b = static_cast<const Block *>(weights)[block];
         uint8_t scale, min;
@@ -746,6 +827,7 @@ extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t el
         UNPACK(8);
         UNPACK(12);
         UNPACK(13);
+        UNPACK(15);
 #undef UNPACK
         default: return cudaErrorInvalidValue;
     }
@@ -772,6 +854,8 @@ __global__ void gguf_absmax(const void* data, int count, float* scale) {
             bound = 63.f * ((Type == 1 ? 15 : 31) * fabsf(dm.x) + fabsf(dm.y));
         } else if constexpr (Type == 8) {
             bound = fabsf(__half2float(static_cast<const block_iq3_xxs*>(data)[i].d)) * (62 * 7.75f);
+        } else if constexpr (Type == 15) {
+            bound = fabsf(static_cast<const Iq3Tile*>(data)[i].d) * (15 * 31);
         } else if constexpr (Type == 12) {
             bound = fabsf(__half2float(static_cast<const block_iq3_s*>(data)[i].d)) * (15 * 31);
         } else {
@@ -875,6 +959,7 @@ extern "C" int gguf_prefill_fp8(
         PACK(8);
         PACK(12);
         PACK(13);
+        PACK(15);
 #undef PACK
         default: return 1;
     }

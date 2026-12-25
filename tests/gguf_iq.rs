@@ -68,6 +68,14 @@ fn packed_iq_matches_dequantized_dot_products() -> Result<()> {
             let x = Tensor::from_vec(x, (batch, cols), &Device::Cpu)?;
             let expected = x.matmul(&reference.t()?)?;
             let actual = gguf_prefill(&x.to_device(&dev)?, &weight)?.to_device(&Device::Cpu)?;
+            if ty == GgmlDType::IQ3_S {
+                let tiles = attention_rs::gguf_linear::Iq3Tiles::new(&weight)?;
+                let tiled = tiles
+                    .forward(&x.to_device(&dev)?, true, false)?
+                    .to_device(&Device::Cpu)?;
+                let err = (&actual - tiled)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(err < 0.0001, "tile mismatch at {batch}: {err}");
+            }
             let err = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert!(err < 0.001, "{ty:?} batch {batch} max error {err}");
         }
@@ -91,11 +99,46 @@ fn optional_fp8_prefill_handles_zero_scale_and_odd_batch() -> Result<()> {
     assert!(try_gguf_fp8_prefill(&short, &weight)?.is_none());
     let x = Tensor::ones((155, k), DType::F32, &dev)?;
     if let Some(y) = try_gguf_fp8_prefill(&x, &weight)? {
+        let tiles = attention_rs::gguf_linear::Iq3Tiles::new(&weight)?;
+        let tiled = tiles.forward(&x, true, true)?;
+        let diff = (&y - tiled)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(diff, 0.);
         let expected = gguf_prefill(&x, &weight)?;
         let err = (&expected - y)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(err < 0.05 * expected.abs()?.max_all()?.to_scalar::<f32>()?);
         let zero = try_gguf_fp8_prefill(&x.zeros_like()?, &weight)?.unwrap();
         assert_eq!(zero.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn k_quant_prefill_preserves_scales_minima_and_high_bits() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for ty in [GgmlDType::Q4K, GgmlDType::Q5K] {
+        let mut bytes = vec![0u8; ty.type_size()];
+        bytes[..2].copy_from_slice(&half::f16::from_f32(1.0 / 256.).to_le_bytes());
+        bytes[2..4].copy_from_slice(&half::f16::from_f32(1.0 / 128.).to_le_bytes());
+        // All eight 6-bit scales and minima are 63.
+        bytes[4..16].fill(0xff);
+        if ty == GgmlDType::Q5K {
+            bytes[16..48].fill(0x55);
+        }
+        bytes[ty.type_size() - 128..].fill(0x37);
+        let w = qtensor_from_ggml(ty, &bytes, vec![1, 256], &dev)?;
+        // The identity matrix exposes every unpacked weight separately.
+        let x = Tensor::eye(256, candle_core::DType::F32, &dev)?;
+        let y = gguf_prefill(&x, &w)?.flatten_all()?.to_vec1::<f32>()?;
+        for (i, v) in y.iter().enumerate() {
+            let q = if i % 64 >= 32 {
+                3
+            } else if ty == GgmlDType::Q5K {
+                23
+            } else {
+                7
+            };
+            assert_eq!(*v, (q - 2) as f32 * 63. / 256.);
+        }
     }
     Ok(())
 }
