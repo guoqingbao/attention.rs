@@ -51,6 +51,8 @@ pub mod norm;
 pub mod nvfp4_linear;
 pub mod ops;
 pub mod qwen4;
+#[cfg(feature = "cuda")]
+pub mod lora_fused;
 pub mod silu_and_mul;
 pub mod swiglu;
 
