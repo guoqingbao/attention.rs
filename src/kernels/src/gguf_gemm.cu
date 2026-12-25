@@ -83,8 +83,11 @@ static __device__ __forceinline__ void gguf_copy_block_async(
     } else {
         // IQ blocks can have a stride of 2 mod 4. A 4-byte cp.async or
         // vector load is invalid for every other block in that layout.
-        for (int b = lane; b < nbytes; b += nlanes) {
-            dst[b] = s[b];
+        static_assert(sizeof(block_q_t) % 2 == 0, "GGUF blocks require a halfword stride");
+        auto *dst16 = reinterpret_cast<uint16_t *>(dst);
+        auto *src16 = reinterpret_cast<const uint16_t *>(s);
+        for (int i = lane; i < nbytes / 2; i += nlanes) {
+            dst16[i] = src16[i];
         }
     }
 }

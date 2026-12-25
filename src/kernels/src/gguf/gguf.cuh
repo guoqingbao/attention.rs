@@ -2405,24 +2405,39 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_full(
     return (float)sum * __half2float(bq->d) * __low2float(bq8_1->ds);
 }
 
+// Expand four sign bits into independent byte masks. The IQ codebooks
+// store positive magnitudes, so adding one to a complemented byte cannot
+// carry into its neighbor.
+static __device__ __forceinline__ int iq_signed4(uint32_t magnitudes, uint32_t signs) {
+    const uint32_t bits = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return (int)((magnitudes ^ (bits * 255u)) + bits);
+}
+
+static __device__ __forceinline__ int iq_dot8(
+    uint32_t lo, uint32_t hi, uint8_t signs, const int8_t *q8, int sum) {
+    sum = ggml_cuda_dp4a(iq_signed4(lo, signs), get_int_from_int8_aligned(q8, 0), sum);
+    return ggml_cuda_dp4a(iq_signed4(hi, signs >> 4), get_int_from_int8_aligned(q8, 1), sum);
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
     const block_iq2_s* bq = (const block_iq2_s*)vbq;
     const int8_t* q8 = bq8_1[iqs].qs;
-    float sum = 0.0f;
-    for (int l = 0; l < 4; ++l) {
-        const uint64_t grid_value = iq2s_grid_cu[
-            bq->qs[4 * iqs + l] | ((bq->qh[iqs] << (8 - 2 * l)) & 0x300)];
-        const uint8_t* grid = (const uint8_t*)&grid_value;
-        const uint8_t signs = bq->qs[QK_IQ2_S / 8 + 4 * iqs + l];
-        const float d = __half2float(bq->d) *
-            (0.5f + (float)((bq->scales[iqs] >> (4 * (l / 2))) & 0xf)) * 0.25f;
-        for (int j = 0; j < 8; ++j) {
-            const float sign = signs & kmask_iq2xs_cu[j] ? -1.0f : 1.0f;
-            sum += d * (float)grid[j] * sign * (float)q8[8 * l + j];
+    int sum = 0;
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        int dot = 0;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int l = 2 * part + i;
+            const int idx = 4 * iqs + l;
+            const uint64_t grid = iq2s_grid_cu[
+                bq->qs[idx] | ((bq->qh[iqs] << (8 - 2 * l)) & 0x300)];
+            dot = iq_dot8(grid, grid >> 32, bq->qs[QK_IQ2_S / 8 + idx], q8 + 8 * l, dot);
         }
+        sum += dot * (1 + 2 * ((bq->scales[iqs] >> (4 * part)) & 15));
     }
-    return sum * __low2float(bq8_1[iqs].ds);
+    return sum * (0.125f * __half2float(bq->d) * __low2float(bq8_1[iqs].ds));
 }
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
@@ -2431,24 +2446,15 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     const int8_t* q8 = bq8_1[iqs].qs;
     const float d = __half2float(bq->d) *
         (0.5f + (float)((bq->scales[iqs / 2] >> (4 * (iqs % 2))) & 0xf)) * 0.5f;
-    float sum = 0.0f;
+    int sum = 0;
     const uint8_t* qs = bq->qs + 8 * iqs;
+    #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t grid1_value = iq3xs_grid_cu[
-            qs[2 * l] | ((bq->qh[iqs] << (8 - 2 * l)) & 256)];
-        const uint32_t grid2_value = iq3xs_grid_cu[
-            qs[2 * l + 1] | ((bq->qh[iqs] << (7 - 2 * l)) & 256)];
-        const uint8_t* grid1 = (const uint8_t*)&grid1_value;
-        const uint8_t* grid2 = (const uint8_t*)&grid2_value;
-        const uint8_t signs = bq->signs[4 * iqs + l];
-        for (int j = 0; j < 4; ++j) {
-            const float s0 = signs & kmask_iq2xs_cu[j] ? -1.0f : 1.0f;
-            const float s1 = signs & kmask_iq2xs_cu[j + 4] ? -1.0f : 1.0f;
-            sum += d * (float)grid1[j] * s0 * (float)q8[8 * l + j];
-            sum += d * (float)grid2[j] * s1 * (float)q8[8 * l + 4 + j];
-        }
+        const uint32_t lo = iq3xs_grid_cu[qs[2 * l] | ((bq->qh[iqs] << (8 - 2 * l)) & 256)];
+        const uint32_t hi = iq3xs_grid_cu[qs[2 * l + 1] | ((bq->qh[iqs] << (7 - 2 * l)) & 256)];
+        sum = iq_dot8(lo, hi, bq->signs[4 * iqs + l], q8 + 8 * l, sum);
     }
-    return sum * __low2float(bq8_1[iqs].ds);
+    return sum * (d * __low2float(bq8_1[iqs].ds));
 }
 
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
@@ -2586,30 +2592,16 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const uint32_t aux32 = gas[0] | (gas[1] << 8) | (gas[2] << 16) | (gas[3] << 24);
     const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
 
-    float sum = 0.0f;
-    const float d8 = __low2float(bq8_1[iqs].ds);
+    int sum = 0;
     const int8_t * q8 = bq8_1[iqs].qs;
-
+    #pragma unroll
     for (int il = 0; il < 4; il++) {
-        const uint32_t grid1 = iq3xxs_grid_cu[q3[2*il]];
-        const uint32_t grid2 = iq3xxs_grid_cu[q3[2*il + 1]];
-        const uint8_t * g1 = (const uint8_t *)&grid1;
-        const uint8_t * g2 = (const uint8_t *)&grid2;
+        const uint32_t lo = iq3xxs_grid_cu[q3[2*il]];
+        const uint32_t hi = iq3xxs_grid_cu[q3[2*il + 1]];
         const uint8_t signs = ksigns_iq2xs_cu[(aux32 >> (7*il)) & 0x7F];
-
-        for (int j = 0; j < 4; j++) {
-            float v1 = db * (float)g1[j];
-            if (signs & kmask_iq2xs_cu[j]) v1 = -v1;
-            sum += v1 * (float)q8[8*il + j] * d8;
-        }
-        for (int j = 0; j < 4; j++) {
-            float v2 = db * (float)g2[j];
-            if (signs & kmask_iq2xs_cu[4+j]) v2 = -v2;
-            sum += v2 * (float)q8[8*il + 4 + j] * d8;
-        }
+        sum = iq_dot8(lo, hi, signs, q8 + 8*il, sum);
     }
-
-    return sum;
+    return sum * (db * __low2float(bq8_1[iqs].ds));
 }
 
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
