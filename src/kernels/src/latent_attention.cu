@@ -139,7 +139,8 @@ template <class T> __global__ void latent(Params a) {
         __syncthreads();
 #pragma unroll
         for (int h = w; h < M; h += 4) {
-            const float z = s.scores[h][lane], old = s.maximum[h];
+            const float z = s.scores[h][lane];
+            const float old = __shfl_sync(~0u, lane == 0 ? s.maximum[h] : 0.f, 0);
             float mx = fmaxf(z, old);
 #pragma unroll
             for (int i = 16; i; i /= 2)
