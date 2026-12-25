@@ -133,11 +133,15 @@ pub fn add_workspace_offset(
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
+    #[cfg(feature = "flashinfer")]
+    use candle_core::cuda_backend::cudarc::driver::result::event;
 
     /// Page-locked host buffer for FlashInfer scheduler operations.
     pub struct PinnedHostBuffer {
         ptr: *mut std::ffi::c_void,
         size: usize,
+        #[cfg(feature = "flashinfer")]
+        upload: Option<PlanUpload>,
     }
 
     impl PinnedHostBuffer {
@@ -157,7 +161,12 @@ mod cuda {
             if ptr.is_null() {
                 candle_core::bail!("cuMemAllocHost_v2 returned null pointer");
             }
-            Ok(Self { ptr, size })
+            Ok(Self {
+                ptr,
+                size,
+                #[cfg(feature = "flashinfer")]
+                upload: None,
+            })
         }
 
         pub fn as_ptr(&self) -> *mut std::ffi::c_void {
@@ -169,8 +178,107 @@ mod cuda {
         }
     }
 
+    // FlashInfer copies a plan from pinned host memory asynchronously. A
+    // chunk without sampling can submit the next plan before that copy runs.
+    // Wait only when a planner is about to overwrite the same host buffer.
+    #[cfg(feature = "flashinfer")]
+    struct PlanUpload {
+        event: sys::CUevent,
+        pending: bool,
+    }
+
+    #[cfg(feature = "flashinfer")]
+    impl PlanUpload {
+        fn wait(&mut self) -> Result<()> {
+            if self.pending {
+                // SAFETY: the owning pinned buffer keeps this event live.
+                unsafe { event::synchronize(self.event) }.w()?;
+                self.pending = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// Call after acquiring the eager workspace, before writing a new plan.
+    /// Graph plans have separate storage. Per-layer runs only read device data.
+    #[cfg(feature = "flashinfer")]
+    pub(crate) fn wait_for_prefill_upload() -> Result<()> {
+        WORKSPACE.with_borrow_mut(|ws| {
+            if let Some(upload) = ws.as_mut().and_then(|w| w.pinned_host.upload.as_mut()) {
+                upload.wait()?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "flashinfer")]
+    pub(crate) fn record_prefill_upload(dev: &candle_core::cuda_backend::CudaDevice) -> Result<()> {
+        WORKSPACE.with_borrow_mut(|ws| {
+            let workspace = ws
+                .as_mut()
+                .ok_or_else(|| candle_core::Error::msg("Missing FlashInfer prefill workspace"))?;
+            let slot = &mut workspace.pinned_host.upload;
+            if slot.is_none() {
+                *slot = Some(PlanUpload {
+                    event: event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING).w()?,
+                    pending: false,
+                });
+            }
+            let upload = slot.as_mut().unwrap();
+            // SAFETY: the planner just enqueued the copy on this live stream.
+            unsafe { event::record(upload.event, *dev.cu_stream()) }.w()?;
+            upload.pending = true;
+            Ok(())
+        })
+    }
+
+    #[cfg(all(test, feature = "flashinfer"))]
+    #[test]
+    fn consecutive_prefill_plans_reuse_one_upload_event() -> Result<()> {
+        use candle_core::{DType, Device};
+
+        let dev = Device::new_cuda(0)?;
+        let state = || {
+            WORKSPACE.with_borrow(|ws| {
+                let upload = ws.as_ref()?.pinned_host.upload.as_ref()?;
+                Some((upload.event, upload.pending))
+            })
+        };
+        let mut first = None;
+        for len in [2048u32, 4096, 6144, 8192] {
+            crate::flashinfer::prefill_plan(
+                &dev,
+                &[0, 2048],
+                &[0, len / 64],
+                &[len],
+                2048,
+                1,
+                32,
+                8,
+                128,
+                64,
+                DType::BF16,
+                None,
+                Some(DType::BF16),
+                false,
+            )?;
+            let (event, pending) = state().expect("prefill must record the plan copy");
+            assert!(pending);
+            assert_eq!(*first.get_or_insert(event), event);
+        }
+        wait_for_prefill_upload()?;
+        assert_eq!(state(), first.map(|e| (e, false)));
+        Ok(())
+    }
+
     impl Drop for PinnedHostBuffer {
         fn drop(&mut self) {
+            #[cfg(feature = "flashinfer")]
+            if let Some(mut upload) = self.upload.take() {
+                let _ = upload.wait();
+                // SAFETY: this buffer is the sole owner of the event.
+                let _ = unsafe { event::destroy(upload.event) };
+            }
             if !self.ptr.is_null() {
                 unsafe {
                     let _ = sys::lib().cuMemFreeHost(self.ptr).result();

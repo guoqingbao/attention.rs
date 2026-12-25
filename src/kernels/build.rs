@@ -99,6 +99,9 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/concat_and_cache_mla_kernel.cu");
     println!("cargo:rerun-if-changed=src/mla_paged_attention.cu");
     println!("cargo:rerun-if-changed=src/mla_sparse_attention.cu");
+    println!("cargo:rerun-if-changed=src/latent_attention.cu");
+    println!("cargo:rerun-if-changed=src/ihc.cu");
+    println!("cargo:rerun-if-changed=src/bf16_matvec.cu");
     println!("cargo:rerun-if-changed=src/fast_topk.cu");
     println!("cargo:rerun-if-changed=src/flash/flash_instantiate.cu");
     println!("cargo:rerun-if-changed=src/flash/flash_decode.cu");

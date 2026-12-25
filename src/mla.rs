@@ -16,7 +16,7 @@ use candle_core::{Result, Tensor};
 const WORKSPACE_INT_SIZE: usize = 128 * 1024 * 1024;
 
 #[cfg(feature = "cuda")]
-fn get_cuda_ptr(t: &Tensor) -> Result<*const core::ffi::c_void> {
+pub(crate) fn get_cuda_ptr(t: &Tensor) -> Result<*const core::ffi::c_void> {
     let (s, l) = t.storage_and_layout();
     match (&*s, t.dtype()) {
         (Storage::Cuda(c), DType::U8) => Ok(*c
@@ -444,6 +444,9 @@ pub fn mla_decode_plan(
     let (ws_float_ptr, ws_int_ptr, page_locked_ptr, page_locked_size) =
         get_or_init_workspace(dev, enable_cuda_graph)?;
 
+    if !enable_cuda_graph {
+        crate::workspace::wait_for_prefill_upload()?;
+    }
     let mut plan_info = [0i64; 10];
     unsafe {
         kernels::ffi::flashinfer_mla_decode_plan_wrapper(
@@ -582,6 +585,7 @@ pub fn mla_prefill_plan(
     let (ws_float_ptr, ws_int_ptr, page_locked_ptr, page_locked_size) =
         get_or_init_workspace(dev, false)?;
 
+    crate::workspace::wait_for_prefill_upload()?;
     let mut plan_info = [0i64; 18];
     unsafe {
         kernels::ffi::flashinfer_mla_prefill_plan_wrapper(
@@ -602,6 +606,7 @@ pub fn mla_prefill_plan(
             *dev.cu_stream() as i64,
         );
     }
+    crate::workspace::record_prefill_upload(dev)?;
     Ok(plan_info.to_vec())
 }
 
@@ -878,4 +883,132 @@ pub fn dsa_lightning_indexer_prefill(
     }
 
     Ok(output)
+}
+
+/// Absorbed MLA over contiguous keys or two equal-width cache planes with a
+/// logical-to-physical slot map. Q is [heads, queries, latent + rotary].
+/// Selected indices are local to this sequence. Without indices, attend to
+/// the causal prefix, optionally limited by a sliding window.
+#[cfg(feature = "cuda")]
+pub fn latent_attention(
+    q: &Tensor,
+    keys: &Tensor,
+    paged: Option<(&Tensor, &Tensor)>,
+    sink: &Tensor,
+    latent: usize,
+    scale: f32,
+    start: usize,
+    window: Option<usize>,
+    selected: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
+    let (h, n, d) = q.dims3()?;
+    let (rows, stride) = keys.dims2()?;
+    let (dev, dt) = (q.device(), q.dtype());
+    if !dev.is_cuda()
+        || !matches!(dt, DType::BF16 | DType::F16)
+        || d != 576
+        || latent != 512
+        || h % 16 != 0
+        || crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
+    {
+        return Ok(None);
+    }
+    let check =
+        |x: &Tensor, ty| x.dtype() == ty && dev.same_device(x.device()) && x.is_contiguous();
+    if h == 0
+        || n == 0
+        || rows == 0
+        || rows > i32::MAX as usize
+        || start > i32::MAX as usize
+        || n > i32::MAX as usize - start
+        || h > 16 * 65535
+        || h * n > i32::MAX as usize / d
+        || !check(q, dt)
+        || !check(keys, dt)
+        || !check(sink, DType::F32)
+        || sink.dims() != [h]
+        || window == Some(0)
+        || (selected.is_some() && window.is_some())
+    {
+        candle_core::bail!("Invalid latent attention arguments")
+    }
+    if q.layout().start_offset() % 8 != 0 || keys.layout().start_offset() % 8 != 0 {
+        return Ok(None);
+    }
+    let (values, slots) = if let Some((v, slots)) = paged {
+        if !check(v, dt)
+            || !check(slots, DType::U32)
+            || slots.rank() != 1
+            || slots.elem_count() < start + n
+            || v.dims() != keys.dims()
+            || stride < d / 2
+            || stride > d
+            || stride % 8 != 0
+            || v.layout().start_offset() % 8 != 0
+        {
+            return Ok(None);
+        }
+        (get_cuda_ptr(v)?, get_cuda_ptr(slots)? as *const u32)
+    } else {
+        if stride != d || rows < start + n {
+            candle_core::bail!("Invalid contiguous latent cache")
+        }
+        (std::ptr::null(), std::ptr::null())
+    };
+    let window = window.unwrap_or(0).min(start + n);
+    let (count, ids) = if let Some(ids) = selected {
+        let (batch, k) = ids.dims2()?;
+        if !check(ids, DType::U32) || batch != n || k == 0 || k > i32::MAX as usize / n {
+            candle_core::bail!("Invalid sparse attention indices")
+        }
+        (k, get_cuda_ptr(ids)? as *const u32)
+    } else {
+        (
+            if window == 0 {
+                start + 1
+            } else {
+                window.min(start + 1)
+            },
+            std::ptr::null(),
+        )
+    };
+    // Only split short query batches. Each block must have at least one tile.
+    let splits = (256 / (h / 16 * n)).clamp(1, 32).min(count.div_ceil(32));
+    let scratch = if splits > 1 {
+        Some(unsafe { Tensor::empty_((splits, h, n, latent + 2), DType::F32, dev)? })
+    } else {
+        None
+    };
+    let out = unsafe { Tensor::empty_((h, n, latent), dt, dev)? };
+    let stream = *dev.as_cuda_device()?.cu_stream() as i64;
+    let ret = unsafe {
+        kernels::ffi::latent_attention(
+            get_cuda_ptr(q)?,
+            get_cuda_ptr(keys)?,
+            values,
+            slots,
+            ids,
+            get_cuda_ptr(sink)? as *const f32,
+            get_cuda_ptr(&out)? as *mut _,
+            match scratch.as_ref() {
+                Some(t) => get_cuda_ptr(t)? as *mut f32,
+                None => std::ptr::null_mut(),
+            },
+            h as i32,
+            n as i32,
+            rows as i32,
+            stride as i32,
+            start as i32,
+            count as i32,
+            window as i32,
+            scale,
+            splits as i32,
+            dtype_to_u32(dt) as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("CUDA latent attention error {ret}")
+    }
+    Ok(Some(out))
 }

@@ -7,10 +7,10 @@
  * Copyright (c) 2026, Guoqing Bao.  All rights reserved.
  *
  * @details
- * Instantiates templated paged decode kernels for HDIM 128/256/512.
+ * Instantiates templated paged decode kernels for HDIM 64/128/256/512.
  * F16 always; BF16 only when !NO_BF16_KERNEL (SM80+).
  * Instantiates BF16 paged decode kernels (main + split-K + reduce) for HDIM
- * 128/256/512. Each CTA handles one Q head; GQA kv_head mapping is computed
+ * 64/128/256/512. Each CTA handles one Q head; GQA kv_head mapping is computed
  * inside the kernel. 8 warps split the KV sequence with online softmax and
  * batched (BC=4) score/V accumulation for reduced __expf overhead.
  *
@@ -33,7 +33,7 @@
 #include <cuda_fp8.h>
 
 // ============================================================================
-// HDIM=128, GQA_RATIO=1 (per-Q-head; kv_head computed inside kernel)
+// HDIM=64, GQA_RATIO=1 (per-Q-head; kv_head computed inside kernel)
 // ============================================================================
 #undef FLASH_HDIM
 #undef GQA_RATIO
@@ -43,6 +43,26 @@
 #undef VEC_U32
 #undef NUM_WARPS
 #undef BC
+#define FLASH_HDIM 64
+#define GQA_RATIO 1
+#define flash_decode_paged      flash_decode_paged_64
+#define flash_decode_paged_splitk flash_decode_paged_splitk_64
+#define flash_decode_paged_reduce flash_decode_paged_reduce_64
+#include "flash_decode_paged.cuh"
+#undef flash_decode_paged
+#undef flash_decode_paged_splitk
+#undef flash_decode_paged_reduce
+#undef FLASH_HDIM
+#undef GQA_RATIO
+#undef WARP_SIZE
+#undef HDIM
+#undef VEC_BF16
+#undef VEC_U32
+#undef NUM_WARPS
+#undef BC
+#undef LDG_VEC_DEFINED
+#undef LDG_VEC_LOAD
+
 #define FLASH_HDIM 128
 #define GQA_RATIO 1
 #define flash_decode_paged      flash_decode_paged_128
@@ -137,13 +157,15 @@ extern "C" void call_flash_decode_paged(
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     dim3 grid(num_q_heads, num_seqs);
     if (dtype == 0) {
-        if (head_dim <= 128)      { LAUNCH_DECODE_T(__half, 128); }
+        if (head_dim == 64)       { LAUNCH_DECODE_T(__half, 64); }
+        else if (head_dim <= 128) { LAUNCH_DECODE_T(__half, 128); }
         else if (head_dim <= 256) { LAUNCH_DECODE_T(__half, 256); }
         else                      { LAUNCH_DECODE_T(__half, 512); }
     }
 #ifndef NO_BF16_KERNEL
     else if (dtype == 1) {
-        if (head_dim <= 128)      { LAUNCH_DECODE_T(__nv_bfloat16, 128); }
+        if (head_dim == 64)       { LAUNCH_DECODE_T(__nv_bfloat16, 64); }
+        else if (head_dim <= 128) { LAUNCH_DECODE_T(__nv_bfloat16, 128); }
         else if (head_dim <= 256) { LAUNCH_DECODE_T(__nv_bfloat16, 256); }
         else                      { LAUNCH_DECODE_T(__nv_bfloat16, 512); }
     }
@@ -167,13 +189,15 @@ extern "C" void call_flash_decode_paged_splitk(
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     dim3 grid(num_q_heads, num_splits, num_seqs);
     if (dtype == 0) {
-        if (head_dim <= 128)      { LAUNCH_DECODE_SK_T(__half, 128); }
+        if (head_dim == 64)       { LAUNCH_DECODE_SK_T(__half, 64); }
+        else if (head_dim <= 128) { LAUNCH_DECODE_SK_T(__half, 128); }
         else if (head_dim <= 256) { LAUNCH_DECODE_SK_T(__half, 256); }
         else                      { LAUNCH_DECODE_SK_T(__half, 512); }
     }
 #ifndef NO_BF16_KERNEL
     else if (dtype == 1) {
-        if (head_dim <= 128)      { LAUNCH_DECODE_SK_T(__nv_bfloat16, 128); }
+        if (head_dim == 64)       { LAUNCH_DECODE_SK_T(__nv_bfloat16, 64); }
+        else if (head_dim <= 128) { LAUNCH_DECODE_SK_T(__nv_bfloat16, 128); }
         else if (head_dim <= 256) { LAUNCH_DECODE_SK_T(__nv_bfloat16, 256); }
         else                      { LAUNCH_DECODE_SK_T(__nv_bfloat16, 512); }
     }
@@ -193,7 +217,10 @@ extern "C" void call_flash_decode_paged_reduce(
     dim3 grid(num_q_heads, num_seqs);
 #define LAUNCH_REDUCE(HALF) \
     do { \
-        if (head_dim <= 128) \
+        if (head_dim == 64) \
+            flash_decode_paged_reduce_64<HALF><<<grid, 32, 0, s>>>( \
+                (const float*)workspace, (HALF*)O, num_q_heads, head_dim, num_splits); \
+        else if (head_dim <= 128) \
             flash_decode_paged_reduce_128<HALF><<<grid, 32, 0, s>>>( \
                 (const float*)workspace, (HALF*)O, num_q_heads, head_dim, num_splits); \
         else if (head_dim <= 256) \

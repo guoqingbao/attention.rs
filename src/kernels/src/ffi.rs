@@ -1,6 +1,39 @@
 use core::ffi::{c_int, c_void};
 #[allow(dead_code)]
 extern "C" {
+    pub fn ihc_decode(
+        x: *const c_void,
+        weight: *const f32,
+        scale: *const f32,
+        bias: *const f32,
+        coeff: *mut f32,
+        out: *mut c_void,
+        streams: c_int,
+        width: c_int,
+        rows: c_int,
+        eps: f32,
+        floor: f32,
+        magnitude: f32,
+        stream: i64,
+    ) -> c_int;
+    pub fn ihc_merge(
+        x: *const c_void,
+        coeff: *const f32,
+        branch: *const c_void,
+        out: *mut c_void,
+        streams: c_int,
+        width: c_int,
+        stream: i64,
+    ) -> c_int;
+    pub fn bf16_matvec_f32(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut f32,
+        batch: c_int,
+        rows: c_int,
+        width: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn moe_sum_experts(
         input: *const c_void,
         output: *mut c_void,
@@ -3344,6 +3377,27 @@ extern "C" {
     // Sparse MLA attention (DSA — DeepSeek Sparse Attention)
     // =========================================================================
 
+    pub fn latent_attention(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        slots: *const u32,
+        ids: *const u32,
+        sinks: *const f32,
+        out: *mut c_void,
+        scratch: *mut f32,
+        heads: c_int,
+        tokens: c_int,
+        rows: c_int,
+        stride: c_int,
+        start: c_int,
+        count: c_int,
+        window: c_int,
+        scale: f32,
+        splits: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
     pub fn mla_sparse_attention_prefill(
         out: *mut c_void,
         q_abs: *const c_void,

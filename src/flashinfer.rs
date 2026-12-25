@@ -693,6 +693,9 @@ pub fn decode_plan(
     let sm = cuda_utils::sm_version(dev).unwrap_or(0);
     let (ws_float_ptr, ws_float_size, ws_int_ptr, ws_int_size, page_locked_ptr, page_locked_size) =
         get_plan_workspace(dev, enable_cuda_graph)?;
+    if !enable_cuda_graph {
+        crate::workspace::wait_for_prefill_upload()?;
+    }
 
     let last_len_host = last_len_host
         .ok_or_else(|| candle_core::Error::msg("decode_plan requires last_len_host"))?;
@@ -843,6 +846,9 @@ pub fn prefill_plan(
 
     let (ws_float_ptr, ws_float_size, ws_int_ptr, ws_int_size, page_locked_ptr, page_locked_size) =
         get_plan_workspace(dev, enable_cuda_graph)?;
+    if !enable_cuda_graph {
+        crate::workspace::wait_for_prefill_upload()?;
+    }
 
     let is_fp8 = kv_dtype.map_or(false, |d| d == DType::U8);
     let use_fp8_fa2_plan = is_fp8 && sm >= 90;
@@ -904,6 +910,9 @@ pub fn prefill_plan(
                 *dev.cu_stream() as i64,
             );
         }
+    }
+    if !enable_cuda_graph {
+        crate::workspace::record_prefill_upload(dev)?;
     }
     validate_prefill_plan_info(&plan_info, ws_float_size, ws_int_size)?;
     Ok(plan_info)
@@ -1299,6 +1308,7 @@ impl FlashInferFP8PagedPrefill {
             page_locked_ptr,
             page_locked_size,
         ) = get_plan_workspace(dev, false)?;
+        crate::workspace::wait_for_prefill_upload()?;
 
         unsafe {
             kernels::ffi::flashinfer_prefill_wrapper_fp8(
@@ -1466,6 +1476,7 @@ impl FlashInferRaggedPrefill {
             page_locked_ptr,
             page_locked_size,
         ) = get_plan_workspace(dev, false)?;
+        crate::workspace::wait_for_prefill_upload()?;
         unsafe {
             kernels::ffi::flashinfer_prefill_ragged_wrapper(
                 out_ptr,

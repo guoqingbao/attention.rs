@@ -6,6 +6,17 @@ use candle::cuda_backend::cudarc::driver::DevicePtr;
 #[cfg(feature = "cuda")]
 use std::ffi::c_int;
 
+// The native kernels vectorize over a compile-time width. Rounding the
+// requested width up would cross head and workspace boundaries.
+fn check_native_width(width: usize, kv_dtype: DType) -> Result<()> {
+    if matches!(width, 128 | 256 | 512)
+        || (width == 64 && matches!(kv_dtype, DType::F16 | DType::BF16))
+    {
+        return Ok(());
+    }
+    candle::bail!("Unsupported native flash head width {width} for {kv_dtype:?} KV cache")
+}
+
 #[cfg(feature = "cuda")]
 fn scale_gpu_ptr(scale: Option<&Tensor>) -> Result<*const f32> {
     match scale {
@@ -186,6 +197,7 @@ pub fn flash_prefill(
     cu_seqlens_q: Option<&Tensor>,
     max_seqlen_q: usize,
 ) -> Result<Tensor> {
+    check_native_width(head_dim, key_cache.dtype())?;
     let dev = match query.device() {
         candle::Device::Cuda(d) => d,
         _ => candle::bail!("flash_prefill requires CUDA"),
@@ -337,6 +349,7 @@ pub fn flash_decode(
     v_scale: Option<&Tensor>,
     workspace: Option<&Tensor>,
 ) -> Result<Tensor> {
+    check_native_width(head_dim, key_cache.dtype())?;
     let dev = match query.device() {
         candle::Device::Cuda(d) => d,
         _ => candle::bail!("flash_decode requires CUDA"),

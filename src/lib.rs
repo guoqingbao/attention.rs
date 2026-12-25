@@ -42,6 +42,8 @@ pub mod expert_cache;
 pub mod fp8_linear;
 pub mod gdn;
 pub mod gguf_linear;
+#[cfg(feature = "cuda")]
+pub mod ihc;
 pub mod mamba_cache;
 pub mod mla;
 pub mod mxfp4_linear;
