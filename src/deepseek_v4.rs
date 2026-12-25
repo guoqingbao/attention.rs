@@ -4164,6 +4164,47 @@ fn decode_indexer_preserves_score_order() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn hc_gates_match_row_and_column_normalization() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::ones((1, 4, 32), DType::BF16, &dev)?;
+    let mix = Tensor::zeros((1, 24), DType::F32, &dev)?;
+    let scale = Tensor::ones(3, DType::F32, &dev)?;
+    let mut base = vec![0f32; 8];
+    let logits: Vec<_> = (0..16).map(|i| ((i * 7) % 11) as f32 - 5.).collect();
+    base.extend_from_slice(&logits);
+    let base = Tensor::from_vec(base, 24, &dev)?;
+    let eps = 1e-6;
+    for iterations in [1, 20] {
+        let (_, post, comb) = hc_pre_from_mixes(&x, &mix, &scale, &base, 4, 32, iterations, eps)?;
+        assert_eq!(post.flatten_all()?.to_vec1::<f32>()?, vec![1.; 4]);
+        let mut expected: Vec<_> = logits.iter().map(|v| v.exp()).collect();
+        for iteration in 0..iterations {
+            for row in expected.chunks_exact_mut(4) {
+                let sum = row.iter().sum::<f32>();
+                for x in row {
+                    *x = if iteration == 0 {
+                        *x / sum + eps
+                    } else {
+                        *x / (sum + eps)
+                    };
+                }
+            }
+            for column in 0..4 {
+                let sum = expected[column..].iter().step_by(4).sum::<f32>();
+                for x in expected[column..].iter_mut().step_by(4) {
+                    *x /= sum + eps;
+                }
+            }
+        }
+        for (actual, expected) in comb.flatten_all()?.to_vec1::<f32>()?.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
 /// Apply DeepSeek V4's clipped SwiGLU, route weighting and W2 FP8 activation QAT.
 #[cfg(feature = "cuda")]
 pub fn routed_swiglu(gate_up: &Tensor, routes: &Tensor, limit: f32) -> Result<Tensor> {
