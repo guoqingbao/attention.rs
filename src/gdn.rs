@@ -2,6 +2,9 @@
 // Provides Rust interfaces for GDN CUDA and Metal kernels used in Qwen3.5's linear attention layers.
 
 #[cfg(feature = "cuda")]
+pub mod verify;
+
+#[cfg(feature = "cuda")]
 use candle_core as candle;
 #[cfg(feature = "metal")]
 use candle_core::backend::BackendStorage;
