@@ -23,6 +23,89 @@ fn get_metal_device(t: &Tensor) -> Result<&candle::MetalDevice> {
 pub const SPLIT_K_THRESHOLD: usize = 1024;
 pub const NUM_SPLITS: i32 = 16;
 
+// Called after the indexed path has validated and written GGML Q8_0 pages.
+// A packed batch or a QSA selection must keep its original logical positions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_q8_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    table: &Tensor,
+    lens: &Tensor,
+    cu: Option<&Tensor>,
+    scale: f32,
+    window: Option<usize>,
+    cap: f32,
+    context: usize,
+) -> Result<Option<Tensor>> {
+    let (rows, heads, dim) = q.dims3()?;
+    let (seqs, pages) = table.dims2()?;
+    let (_, block, kv, _) = k.dims4()?;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "metal-paged-bf16")]
+    static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("XINFER_METAL_Q8_FAST").as_deref() != Ok("0"))
+        || block != 32
+        || !matches!(dim, 128 | 256)
+        || rows == 0
+        || heads == 0
+        || kv == 0
+        || heads % kv != 0
+        || !table.is_contiguous()
+        || !lens.is_contiguous()
+        || table.dtype() != DType::U32
+        || lens.dtype() != DType::U32
+        || lens.dims() != [seqs]
+        || context > pages * block
+        || k.layout().start_offset() % 2 != 0
+        || v.layout().start_offset() % 2 != 0
+    {
+        return Ok(None);
+    }
+    if let Some(offsets) = cu {
+        #[cfg(feature = "metal-paged-bf16")]
+        if seqs == 1
+            && offsets.dims() == [2]
+            && offsets.dtype() == DType::U32
+            && rows >= 2
+            && rows <= context
+            && window.is_none()
+            && cap == 0.0
+            && *TILED
+                .get_or_init(|| std::env::var("XINFER_METAL_TILED_PREFILL").as_deref() != Ok("0"))
+        {
+            // Short DFlash blocks and prompt chunks are both causal suffixes.
+            let query = crate::metal_flash_cast_contiguous(q, DType::F16)?;
+            let out = candle_nn::ops::sdpa_paged_causal(&query, k, v, table, context, scale)?;
+            return Ok(Some(out.to_dtype(q.dtype())?));
+        }
+        #[cfg(not(feature = "metal-paged-bf16"))]
+        let _ = offsets;
+    } else if rows == seqs && context >= SPLIT_K_THRESHOLD {
+        let ty = crate::metal_flash_supported_quantized_source_dtype(q.dtype())?;
+        let query = crate::metal_flash_cast_contiguous(q, ty)?;
+        let out = flash_decode_metal(
+            &query,
+            k,
+            v,
+            table,
+            lens,
+            &query.zeros_like()?,
+            context,
+            heads,
+            kv,
+            dim,
+            scale,
+            cap,
+            window,
+            None,
+            None,
+        )?;
+        return Ok(Some(out.to_dtype(q.dtype())?));
+    }
+    Ok(None)
+}
+
 pub fn flash_reshape_and_cache_metal(
     key: &Tensor,
     value: &Tensor,
@@ -332,6 +415,19 @@ pub fn flash_decode_metal(
 
     let use_splitk = max_context_len >= SPLIT_K_THRESHOLD;
 
+    let q8_0 = key_cache.dtype() == DType::U8 && key_cache.dim(3)? > head_dim;
+    if q8_0
+        && (!use_splitk
+            || block_size != 32
+            || !matches!(head_dim, 128 | 256)
+            || !matches!(query.dtype(), DType::BF16 | DType::F16)
+            || k_scale.is_some()
+            || v_scale.is_some()
+            || crate::qwen4::metal::cache_kind(key_cache, value_cache, num_kv_heads, head_dim)?
+                != 3)
+    {
+        candle::bail!("invalid Q8_0 split-K decode arguments");
+    }
     let command_encoder = device.command_encoder()?;
 
     if use_splitk {
@@ -376,6 +472,7 @@ pub fn flash_decode_metal(
             q_stride,
             sw,
             num_splits,
+            q8_0,
         )
         .map_err(|e| candle::Error::Msg(format!("flash_attention_decode_splitk: {e}")))?;
     } else {

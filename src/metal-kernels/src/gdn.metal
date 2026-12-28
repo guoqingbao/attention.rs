@@ -50,6 +50,10 @@ kernel void causal_conv1d_fwd_varlen_kernel(
     constant int& batch_size [[buffer(7)]],
     constant int& d_conv [[buffer(8)]],
     constant bool& activation_silu [[buffer(9)]],
+    constant bool& has_bias [[buffer(10)]],
+    constant uint& tokens [[buffer(11)]],
+    constant uint& capacity [[buffer(12)]],
+    constant bool& has_snapshots [[buffer(13)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     const uint channel_idx = gid.x;
@@ -58,11 +62,15 @@ kernel void causal_conv1d_fwd_varlen_kernel(
         return;
     }
 
-    const uint start = cu_seqlens[seq_idx];
-    const uint end = cu_seqlens[seq_idx + 1];
+    // Verification passes one i64 slot in place of the packed u32 offsets.
+    const bool verify = capacity > 0;
+    const int64_t state_idx = verify ? *reinterpret_cast<const device int64_t*>(cu_seqlens) : int64_t(seq_idx);
+    if (verify && (state_idx < 0 || state_idx >= int64_t(capacity))) return;
+    const uint start = verify ? 0 : cu_seqlens[seq_idx];
+    const uint end = verify ? tokens : cu_seqlens[seq_idx + 1];
     const uint seq_len = end - start;
     const device T* w_ptr = weight + channel_idx * KERNEL_SIZE;
-    device float* state_ptr = conv_state + (seq_idx * d_conv + channel_idx) * (KERNEL_SIZE - 1);
+    device float* state_ptr = conv_state + (uint(state_idx) * d_conv + channel_idx) * (KERNEL_SIZE - 1);
 
     float history[KERNEL_SIZE];
     for (uint i = 0; i < KERNEL_SIZE; ++i) {
@@ -76,7 +84,7 @@ kernel void causal_conv1d_fwd_varlen_kernel(
     for (uint i = 0; i < KERNEL_SIZE; ++i) {
         w_reg[i] = gdn_to_float(w_ptr[i]);
     }
-    const float bias_val = bias != nullptr ? gdn_to_float(bias[channel_idx]) : 0.0f;
+    const float bias_val = has_bias ? gdn_to_float(bias[channel_idx]) : 0.0f;
 
     for (uint t = 0; t < seq_len; ++t) {
         const float x_t = gdn_to_float(x[(start + t) * d_conv + channel_idx]);
@@ -84,7 +92,7 @@ kernel void causal_conv1d_fwd_varlen_kernel(
         for (uint i = 0; i + 1 < KERNEL_SIZE; ++i) {
             sum += history[i] * w_reg[i];
         }
-        if (bias != nullptr) {
+        if (has_bias) {
             sum += bias_val;
         }
         if (activation_silu) {
@@ -99,7 +107,7 @@ kernel void causal_conv1d_fwd_varlen_kernel(
             history[KERNEL_SIZE - 2] = x_t;
         }
 
-        if (state_snapshots != nullptr) {
+        if (has_snapshots) {
             device T* snapshot_ptr = state_snapshots +
                 ((start + t) * d_conv + channel_idx) * (KERNEL_SIZE - 1);
             for (uint i = 0; i + 1 < KERNEL_SIZE; ++i) {
@@ -610,7 +618,7 @@ kernel void gated_delta_rule_recurrence_varlen_kernel(
 }
 
 // GQA variant of varlen recurrence: q/k indexed by num_k_heads, v/g/beta/state/out by num_v_heads
-template <typename T, uint BK>
+template <typename T, uint BK, bool SCAN = false>
 kernel void gated_delta_rule_recurrence_varlen_gqa_kernel(
     const device T* q [[buffer(0)]],
     const device T* k [[buffer(1)]],
@@ -656,12 +664,59 @@ kernel void gated_delta_rule_recurrence_varlen_gqa_kernel(
 
     const uint qk_base = (start * num_k_heads + k_head_idx) * BK;
     const uint head = start * num_v_heads + v_head_idx;
+    if (SCAN) {
+        // One SIMD group owns four value columns. Each lane keeps four rows
+        // of the recurrent state in registers across the whole prompt chunk.
+        // Only the two dot products need cross-lane communication per token.
+        const uint col = tgid.x * 4;
+        device float *mem = state + (uint(slot) * num_v_heads + v_head_idx) * BK * v_dim + col;
+        float4 s[4];
+#pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            s[j] = *reinterpret_cast<device float4 *>(mem + (j * 32 + tid) * v_dim);
+        for (uint t = 0; t < seq_len; ++t) {
+            uint h = head + t * num_v_heads;
+            uint r = qk_base + t * num_k_heads * BK + tid;
+            const float decay = exp(g[h]);
+            float4 pred = 0;
+            float keys[4];
+#pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                keys[j] = gdn_to_float(k[r + j*32]);
+                s[j] *= decay;
+                pred += keys[j] * s[j];
+            }
+            float4 update;
+#pragma unroll
+            for (uint d = 0; d < 4; ++d)
+                update[d] = (gdn_to_float(v[h * v_dim + col + d]) - simd_sum(pred[d])) * beta[h];
+            float4 y = 0;
+#pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                s[j] += keys[j] * update;
+                y += s[j] * (q_scale * gdn_to_float(q[r + j*32]));
+            }
+#pragma unroll
+            for (uint d = 0; d < 4; ++d) {
+                float result = simd_sum(y[d]);
+                if (tid == d) out[h * v_dim + col + d] = gdn_from_float<T>(result);
+            }
+        }
+#pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            *reinterpret_cast<device float4 *>(mem + (j * 32 + tid) * v_dim) = s[j];
+        return;
+    }
     gdn_columns<T, BK, true>(
         q + qk_base, k + qk_base, v + head * v_dim, g + head, beta + head,
         state + (static_cast<uint>(slot) * num_v_heads + v_head_idx) * BK * v_dim,
         out + head * v_dim, state_snapshots ? state_snapshots + head * BK * v_dim : nullptr,
         seq_len, num_k_heads * BK, num_v_heads * v_dim, num_v_heads, v_dim, q_scale, v_idx, tid);
 }
+
+#define INSTANTIATE_SCAN(T) template [[host_name("gdn_scan_" #T "_k128")]] kernel decltype(gated_delta_rule_recurrence_varlen_gqa_kernel<T,128,true>) gated_delta_rule_recurrence_varlen_gqa_kernel<T,128,true>;
+INSTANTIATE_SCAN(float)
+INSTANTIATE_SCAN(bfloat16_t)
 
 template <typename T>
 kernel void mamba_scatter_rows_kernel(
@@ -700,6 +755,10 @@ template [[host_name("gdn_causal_conv1d_fwd_" #type "_k" #ksize)]] \
     constant int& batch_size [[buffer(7)]], \
     constant int& d_conv [[buffer(8)]], \
     constant bool& activation_silu [[buffer(9)]], \
+    constant bool& has_bias [[buffer(10)]], \
+    constant uint& tokens [[buffer(11)]], \
+    constant uint& capacity [[buffer(12)]], \
+    constant bool& has_snapshots [[buffer(13)]], \
     uint2 gid [[thread_position_in_grid]]);
 
 #define INSTANTIATE_CONV_UPDATE(type, ksize) \

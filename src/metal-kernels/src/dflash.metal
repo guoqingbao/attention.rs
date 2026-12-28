@@ -79,12 +79,13 @@ kernel void dflash_topk_select_float(
 
 // Scores and walks the K-way candidate lattice. One threadgroup owns the full
 // path because each selected token is the predecessor for the next position.
-kernel void dflash_select_candidates_float(
+template <typename T>
+kernel void dflash_select_candidates(
     const device float* hidden [[buffer(0)]],
     const device float* unary_logits [[buffer(1)]],
     const device uint* candidate_ids [[buffer(2)]],
-    const device float* predecessor_codebook [[buffer(3)]],
-    const device float* successor_codebook [[buffer(4)]],
+    const device T* predecessor_codebook [[buffer(3)]],
+    const device T* successor_codebook [[buffer(4)]],
     const device uint* anchor_token [[buffer(5)]],
     device uint* selected_tokens [[buffer(6)]],
     constant uint& sequence_len [[buffer(7)]],
@@ -111,12 +112,12 @@ kernel void dflash_select_candidates_float(
             const uint previous = previous_token;
             const uint candidate_token = candidate_ids[position * topk + candidate];
             const device float* h = hidden + position * rank;
-            const device float* p = predecessor_codebook + previous * rank;
-            const device float* s = successor_codebook + candidate_token * rank;
+            const device T* p = predecessor_codebook + previous * rank;
+            const device T* s = successor_codebook + candidate_token * rank;
 
             float dot = 0.0f;
             for (uint r = lane; r < rank; r += lanes_per_candidate) {
-                dot += h[r] * p[r] * s[r];
+                dot += h[r] * static_cast<float>(p[r]) * static_cast<float>(s[r]);
             }
             partial_dots[candidate * lanes_per_candidate + lane] = dot;
         }
@@ -143,6 +144,25 @@ kernel void dflash_select_candidates_float(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+#define INSTANTIATE_DFLASH_SELECTOR(type, name) \
+template [[host_name(name)]] \
+[[kernel]] void dflash_select_candidates<type>( \
+    const device float* hidden [[buffer(0)]], \
+    const device float* unary_logits [[buffer(1)]], \
+    const device uint* candidate_ids [[buffer(2)]], \
+    const device type* predecessor_codebook [[buffer(3)]], \
+    const device type* successor_codebook [[buffer(4)]], \
+    const device uint* anchor_token [[buffer(5)]], \
+    device uint* selected_tokens [[buffer(6)]], \
+    constant uint& sequence_len [[buffer(7)]], \
+    constant uint& rank [[buffer(8)]], \
+    constant uint& topk [[buffer(9)]], \
+    uint tid [[thread_index_in_threadgroup]]);
+
+INSTANTIATE_DFLASH_SELECTOR(float, "dflash_select_candidates_float")
+INSTANTIATE_DFLASH_SELECTOR(half, "dflash_select_candidates_half")
+INSTANTIATE_DFLASH_SELECTOR(bfloat16_t, "dflash_select_candidates_bfloat16_t")
 
 template <typename T>
 kernel void dflash_grouped_conv_kernel(
@@ -201,3 +221,35 @@ template [[host_name(name)]] \
 
 INSTANTIATE_DFLASH_GROUPED_CONV(half, "dflash_grouped_conv_half")
 INSTANTIATE_DFLASH_GROUPED_CONV(bfloat16_t, "dflash_grouped_conv_bfloat16_t")
+
+// The trained drafter consumes exactly eight rows with the default width.
+// A single SIMD group can cover this block without padding it to 32 rows.
+#if defined(__HAVE_BFLOAT__)
+kernel void dflash_bf16_mm8(device const bfloat *w, device const bfloat *x, device bfloat *out,
+                            constant uint &k, constant uint &n, constant uint &m,
+                            uint group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (m != 8) return;
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    simdgroup_float8x8 c1 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    w += group * 16 * k;
+    for (uint base = 0; base < k; base += 32) {
+#pragma unroll
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_bfloat8x8 a, b0, b1;
+            simdgroup_load(a, x + base + j, k);
+            simdgroup_load(b0, w + base + j, k, ulong2(0), true);
+            simdgroup_load(b1, w + base + j + 8 * k, k, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a, b0, c0);
+            simdgroup_multiply_accumulate(c1, a, b1, c1);
+        }
+    }
+    const uint r = ((lane / 4) & 4) + (lane / 2) % 4;
+    const uint c = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    device bfloat *d = out + r * n + group * 16 + c;
+    d[0] = bfloat(c0.thread_elements()[0]);
+    d[1] = bfloat(c0.thread_elements()[1]);
+    d[8] = bfloat(c1.thread_elements()[0]);
+    d[9] = bfloat(c1.thread_elements()[1]);
+}
+#endif

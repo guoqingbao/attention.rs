@@ -155,7 +155,7 @@ pub fn add_rms_norm(
         && same_metal_device(x, residual)
         && residual.dtype() == x.dtype()
     {
-        if let Ok((out, sum)) = rms_norm_metal_impl(x, Some(residual), weight, eps, false) {
+        if let Ok((out, sum)) = rms_norm_metal_impl(x, Some(residual), weight, eps, false, None) {
             return Ok((out, sum));
         }
     }
@@ -210,17 +210,18 @@ pub fn rms_norm_mixed_metal(
     {
         candle_core::bail!("Invalid mixed-precision Metal RMSNorm inputs")
     }
-    let (out, sum) = rms_norm_metal_impl(x, residual, weight, eps, true)?;
+    let (out, sum) = rms_norm_metal_impl(x, residual, weight, eps, true, None)?;
     Ok((out, residual.map(|_| sum)))
 }
 
 #[cfg(feature = "metal")]
-fn rms_norm_metal_impl(
+pub(crate) fn rms_norm_metal_impl(
     x: &Tensor,
     residual: Option<&Tensor>,
     weight: &Tensor,
     eps: f32,
     candle_order: bool,
+    output_slot: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
     let (rows, dim) = x.dims2()?;
     let add = residual.is_some();
@@ -230,7 +231,11 @@ fn rms_norm_metal_impl(
     } else {
         residual.contiguous()?
     };
-    let output = unsafe { Tensor::empty_((rows, dim), x.dtype(), x.device())? };
+    let output = if let Some(slot) = output_slot {
+        slot.clone()
+    } else {
+        unsafe { Tensor::empty_((rows, dim), x.dtype(), x.device())? }
+    };
     let sum = if add {
         unsafe { Tensor::empty_((rows, dim), x.dtype(), x.device())? }
     } else {

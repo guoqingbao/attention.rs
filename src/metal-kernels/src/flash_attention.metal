@@ -1165,6 +1165,14 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     }
 }
 
+// GGML Q8_0 stores one half scale followed by 32 signed bytes. Block
+// starts are two-byte aligned, so use a packed load for each lane.
+inline float4 flash_q8_0_vec(device const uchar *row, int d) {
+    device const uchar *block = row + (d / 32) * 34;
+    float scale = float(*reinterpret_cast<device const half *>(block));
+    return float4(*reinterpret_cast<device const packed_char4 *>(block + 2 + d % 32)) * scale;
+}
+
 // Split-K decode variant for Apple GPUs. One SIMD group owns one query head:
 // its 32 lanes cover the head dimensions, and each lane keeps only the four
 // output values assigned to it. The previous kernel assigned KV positions to
@@ -1199,6 +1207,8 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     (void) smem;
     (void) head_dim_const;
     (void) block_size_const;
+    constexpr bool q8_0 = sizeof(cache_t) == 1 && !is_fp8;
+    constexpr int KV_WIDTH = q8_0 ? HEAD_DIM / 32 * 34 : HEAD_DIM;
     constexpr int VECTORS_PER_LANE = HEAD_DIM / 128;
     static_assert(HEAD_DIM % 128 == 0, "head dimension must be a multiple of 128");
 
@@ -1271,7 +1281,7 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
     float l_local = 0.0f;
 
     int pos = split_start;
-    if (HEAD_DIM == 128 && !is_fp8 && softcapping == 0.0f) {
+    if (HEAD_DIM == 128 && !is_fp8 && !q8_0 && softcapping == 0.0f) {
         flash_dense_tiles_128<cache_t, BLOCK_SIZE, 1>(
             k_cache, v_cache, seq_block_table, kv_head_idx, num_kv_heads, dim_base,
             pos, split_end, scale, q_reg, &m_local, &l_local, o_acc);
@@ -1281,14 +1291,16 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
         const int block_offset = kv_idx % BLOCK_SIZE;
         const uint32_t physical_block = seq_block_table[block_idx];
         device const cache_t* k_ptr = k_cache
-            + (physical_block * BLOCK_SIZE + block_offset) * (num_kv_heads * HEAD_DIM)
-            + kv_head_idx * HEAD_DIM;
+            + (size_t(physical_block) * BLOCK_SIZE + block_offset) * (num_kv_heads * KV_WIDTH)
+            + kv_head_idx * KV_WIDTH;
 
         float dot_qk = 0.0f;
         for (int i = 0; i < VECTORS_PER_LANE; ++i) {
             const int d = i * 4;
             float4 kv;
-            if (is_fp8) {
+            if (q8_0) {
+                kv = flash_q8_0_vec(reinterpret_cast<device const uchar *>(k_ptr), dim_base + d);
+            } else if (is_fp8) {
                 kv = float4(softmax_fp8_to_float(k_ptr[dim_base + d + 0]),
                             softmax_fp8_to_float(k_ptr[dim_base + d + 1]),
                             softmax_fp8_to_float(k_ptr[dim_base + d + 2]),
@@ -1311,12 +1323,14 @@ template <typename T, typename cache_t, bool is_fp8, int HEAD_DIM, int BLOCK_SIZ
         m_local = m_new;
 
         device const cache_t* v_ptr = v_cache
-            + (physical_block * BLOCK_SIZE + block_offset) * (num_kv_heads * HEAD_DIM)
-            + kv_head_idx * HEAD_DIM;
+            + (size_t(physical_block) * BLOCK_SIZE + block_offset) * (num_kv_heads * KV_WIDTH)
+            + kv_head_idx * KV_WIDTH;
         for (int i = 0; i < VECTORS_PER_LANE; ++i) {
             const int d = dim_base + i * 4;
             float4 vv;
-            if (is_fp8) {
+            if (q8_0) {
+                vv = flash_q8_0_vec(reinterpret_cast<device const uchar *>(v_ptr), d);
+            } else if (is_fp8) {
                 vv = float4(softmax_fp8_to_float(v_ptr[d + 0]),
                             softmax_fp8_to_float(v_ptr[d + 1]),
                             softmax_fp8_to_float(v_ptr[d + 2]),
@@ -1715,6 +1729,7 @@ INSTANTIATE_FLASH_PREFILL_VEC_Q2(bfloat16_t, uint8_t, true, 128, 32, "bf16_fp8_h
 INSTANTIATE_FLASH_DECODE(bfloat16_t, uint8_t, true, 128, 32, 256, "bf16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK(bfloat16_t, uint8_t, true, 128, 32, 256, "bf16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_VEC(bfloat16_t, uint8_t, true, 128, 32, "bf16_fp8_hd128_bs32")
+INSTANTIATE_FLASH_DECODE_SPLITK_VEC(bfloat16_t, uint8_t, false, 128, 32, "bf16_q8_0_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_GQA(bfloat16_t, uint8_t, true, 128, 32, "bf16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_CACHE(bfloat16_t, uint8_t, true, "bf16_fp8")
 
@@ -1725,6 +1740,7 @@ INSTANTIATE_FLASH_PREFILL_VEC_Q2(half, uint8_t, true, 128, 32, "f16_fp8_hd128_bs
 INSTANTIATE_FLASH_DECODE(half, uint8_t, true, 128, 32, 256, "f16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK(half, uint8_t, true, 128, 32, 256, "f16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_VEC(half, uint8_t, true, 128, 32, "f16_fp8_hd128_bs32")
+INSTANTIATE_FLASH_DECODE_SPLITK_VEC(half, uint8_t, false, 128, 32, "f16_q8_0_hd128_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_GQA(half, uint8_t, true, 128, 32, "f16_fp8_hd128_bs32")
 INSTANTIATE_FLASH_CACHE(half, uint8_t, true, "f16_fp8")
 
@@ -1753,6 +1769,7 @@ INSTANTIATE_FLASH_PREFILL_VEC_Q2(bfloat16_t, uint8_t, true, 256, 32, "bf16_fp8_h
 INSTANTIATE_FLASH_DECODE(bfloat16_t, uint8_t, true, 256, 32, 256, "bf16_fp8_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK(bfloat16_t, uint8_t, true, 256, 32, 256, "bf16_fp8_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_VEC(bfloat16_t, uint8_t, true, 256, 32, "bf16_fp8_hd256_bs32")
+INSTANTIATE_FLASH_DECODE_SPLITK_VEC(bfloat16_t, uint8_t, false, 256, 32, "bf16_q8_0_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_GQA(bfloat16_t, uint8_t, true, 256, 32, "bf16_fp8_hd256_bs32")
 
 INSTANTIATE_FLASH_PREFILL(half, uint8_t, true, 256, 32, 32, 32, "f16_fp8_hd256_bs32")
@@ -1761,6 +1778,7 @@ INSTANTIATE_FLASH_PREFILL_VEC_Q2(half, uint8_t, true, 256, 32, "f16_fp8_hd256_bs
 INSTANTIATE_FLASH_DECODE(half, uint8_t, true, 256, 32, 256, "f16_fp8_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK(half, uint8_t, true, 256, 32, 256, "f16_fp8_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_VEC(half, uint8_t, true, 256, 32, "f16_fp8_hd256_bs32")
+INSTANTIATE_FLASH_DECODE_SPLITK_VEC(half, uint8_t, false, 256, 32, "f16_q8_0_hd256_bs32")
 INSTANTIATE_FLASH_DECODE_SPLITK_GQA(half, uint8_t, true, 256, 32, "f16_fp8_hd256_bs32")
 
 // ============================================================================

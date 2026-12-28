@@ -2830,3 +2830,115 @@ extern "C" void gated_delta_rule_recurrence_varlen_gqa_f32(
         q, k, v, g, beta, state, slots, out, state_snapshots, cu_seqlens,
         batch, num_v_heads, num_k_heads, k_dim, v_dim, q_scale, stream);
 }
+
+// Single-sequence speculative verification, 1-8 rows.
+// A channel has one owner for the entire block. It can commit the trailing
+// history directly, without a second launch or a gather/scatter of the slot.
+__global__ void gdn_verify_conv(
+    const __nv_bfloat16 *x, const __nv_bfloat16 *weight, float *state, const int64_t *slot,
+    __nv_bfloat16 *out, __nv_bfloat16 *snap, int n, int channels, int capacity) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels || *slot < 0 || *slot >= capacity) return;
+    float *s = state + (*slot * channels + c) * 3;
+    float a = s[0], b = s[1], d = s[2];
+    const __nv_bfloat16 *w = weight + c * 4;
+    for (int t = 0; t < n; ++t) {
+        int i = t * channels + c;
+        float v = to_float(x[i]);
+        float y = v * to_float(w[3]);
+        y = fmaf(a, to_float(w[0]), y);
+        y = fmaf(b, to_float(w[1]), y);
+        y = fmaf(d, to_float(w[2]), y);
+        out[i] = from_float<__nv_bfloat16>(silu_float(y));
+        snap[3 * i] = from_float<__nv_bfloat16>(b);
+        snap[3 * i + 1] = from_float<__nv_bfloat16>(d);
+        snap[3 * i + 2] = x[i];
+        a = b;
+        b = d;
+        d = v;
+    }
+    s[0] = a;
+    s[1] = b;
+    s[2] = d;
+}
+
+// Each warp owns four adjacent value columns. Keep the reference warp
+// reduction order along K, vectorize state traffic, and save every prefix.
+__global__ void gdn_verify_delta(
+    const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v, const float *g, const float *beta,
+    float4 *state, const int64_t *slot, __nv_bfloat16 *out, float4 *snap,
+    int n, int heads, int kv_heads, float scale, int capacity) {
+    if (*slot < 0 || *slot >= capacity) return;
+    int lane = threadIdx.x;
+    int col = blockIdx.x * blockDim.y + threadIdx.y;
+    int h = blockIdx.y;
+    int hq = h / (heads / kv_heads);
+    int stride = heads * 128 * 32;
+    int base = (h * 128 + lane) * 32 + col;
+    state += *slot * stride + base;
+    float4 s[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) s[r] = state[r * 1024];
+    for (int t = 0; t < n; ++t) {
+        int i = (t * kv_heads + hq) * 128 + lane;
+        int j = (t * heads + h) * 128 + col * 4;
+        float decay = expf(g[t * heads + h]);
+        float rate = beta[t * heads + h];
+        float4 dot = {};
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float key = to_float(k[i + 32 * r]);
+            s[r].x *= decay;
+            s[r].y *= decay;
+            s[r].z *= decay;
+            s[r].w *= decay;
+            dot.x = fmaf(s[r].x, key, dot.x);
+            dot.y = fmaf(s[r].y, key, dot.y);
+            dot.z = fmaf(s[r].z, key, dot.z);
+            dot.w = fmaf(s[r].w, key, dot.w);
+        }
+        float4 delta = {(to_float(v[j]) - warp_reduce_sum(dot.x)) * rate,
+                        (to_float(v[j + 1]) - warp_reduce_sum(dot.y)) * rate,
+                        (to_float(v[j + 2]) - warp_reduce_sum(dot.z)) * rate,
+                        (to_float(v[j + 3]) - warp_reduce_sum(dot.w)) * rate};
+        float4 y = {};
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float key = to_float(k[i + 32 * r]), query = to_float(q[i + 32 * r]) * scale;
+            s[r].x = fmaf(key, delta.x, s[r].x);
+            s[r].y = fmaf(key, delta.y, s[r].y);
+            s[r].z = fmaf(key, delta.z, s[r].z);
+            s[r].w = fmaf(key, delta.w, s[r].w);
+            y.x = fmaf(query, s[r].x, y.x);
+            y.y = fmaf(query, s[r].y, y.y);
+            y.z = fmaf(query, s[r].z, y.z);
+            y.w = fmaf(query, s[r].w, y.w);
+            snap[t * stride + base + r * 1024] = s[r];
+        }
+        float4 result = {warp_reduce_sum(y.x), warp_reduce_sum(y.y), warp_reduce_sum(y.z), warp_reduce_sum(y.w)};
+        if (!lane) {
+            out[j] = from_float<__nv_bfloat16>(result.x);
+            out[j + 1] = from_float<__nv_bfloat16>(result.y);
+            out[j + 2] = from_float<__nv_bfloat16>(result.z);
+            out[j + 3] = from_float<__nv_bfloat16>(result.w);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) state[r * 1024] = s[r];
+}
+
+extern "C" void gdn_verify_conv_bf16(
+    const __nv_bfloat16 *x, const __nv_bfloat16 *weight, float *state, const int64_t *slot,
+    __nv_bfloat16 *out, __nv_bfloat16 *snap, int n, int channels, int capacity, int64_t stream) {
+    gdn_verify_conv<<<(channels + 63) / 64, 64, 0, (cudaStream_t)stream>>>(
+        x, weight, state, slot, out, snap, n, channels, capacity);
+}
+
+extern "C" void gdn_verify_delta_bf16(
+    const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v,
+    const float *g, const float *beta, float4 *state, const int64_t *slot,
+    __nv_bfloat16 *out, float4 *snap, int n, int heads, int kv_heads,
+    float scale, int capacity, int64_t stream) {
+    gdn_verify_delta<<<dim3(8, heads), dim3(32, 4), 0, (cudaStream_t)stream>>>(
+        q, k, v, g, beta, state, slot, out, snap, n, heads, kv_heads, scale, capacity);
+}

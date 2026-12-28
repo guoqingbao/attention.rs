@@ -2143,6 +2143,37 @@ extern "C" {
         stream: i64,
     ) -> i32;
 
+    pub fn gdn_verify_conv_bf16(
+        x: *const c_void,
+        weight: *const c_void,
+        state: *mut c_void,
+        slot: *const i64,
+        out: *mut c_void,
+        snapshots: *mut c_void,
+        tokens: c_int,
+        channels: c_int,
+        capacity: c_int,
+        stream: i64,
+    );
+
+    pub fn gdn_verify_delta_bf16(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        g: *const c_void,
+        beta: *const c_void,
+        state: *mut c_void,
+        slot: *const i64,
+        out: *mut c_void,
+        snapshots: *mut c_void,
+        tokens: c_int,
+        heads: c_int,
+        key_heads: c_int,
+        scale: f32,
+        capacity: c_int,
+        stream: i64,
+    );
+
     pub fn causal_conv1d_fwd_f32(
         x: *const f32,
         weight: *const f32,
