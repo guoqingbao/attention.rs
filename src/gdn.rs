@@ -1,7 +1,7 @@
 // GDN (Gated Delta Net) operations module
 // Provides Rust interfaces for GDN CUDA and Metal kernels used in Qwen3.5's linear attention layers.
 
-#[cfg(feature = "cuda")]
+#[cfg_attr(feature = "metal", path = "gdn/verify_metal.rs")]
 pub mod verify;
 
 #[cfg(feature = "cuda")]
@@ -200,10 +200,7 @@ pub fn causal_conv1d_fwd(
         );
     }
 
-    let (total_tokens, d_conv) = x_c.dims2()?;
-    let kernel_size = weight_c.dim(2)?;
     let batch = conv_state.dim(0)?;
-    let out = Tensor::zeros((total_tokens, d_conv), x_c.dtype(), x_c.device())?;
 
     let snap_c = state_snapshots.map(ensure_contiguous).transpose()?;
     if let Some(ref s) = snap_c {
@@ -216,14 +213,41 @@ pub fn causal_conv1d_fwd(
         }
     }
 
-    let x_m = get_metal_slice(&x_c)?;
-    let weight_m = get_metal_slice(&weight_c)?;
-    let bias_m = bias_c.as_ref().map(get_metal_slice).transpose()?;
+    let cu_m = get_metal_slice(&cu_u32)?;
+    launch_conv_fwd(
+        &x_c,
+        &weight_c,
+        bias_c.as_ref(),
+        conv_state,
+        snap_c.as_ref(),
+        metal_kernels::ConvSequences::Packed {
+            offsets: cu_m.storage.buffer(),
+            offset: cu_m.offset_in_bytes,
+            batch: batch as i32,
+        },
+        activation_silu,
+    )
+}
+
+#[cfg(feature = "metal")]
+fn launch_conv_fwd(
+    x_c: &Tensor,
+    weight_c: &Tensor,
+    bias: Option<&Tensor>,
+    conv_state: &mut Tensor,
+    snapshots: Option<&Tensor>,
+    sequences: metal_kernels::ConvSequences<'_>,
+    activation_silu: bool,
+) -> Result<Tensor> {
+    let (total_tokens, d_conv) = x_c.dims2()?;
+    let kernel_size = weight_c.dim(2)?;
+    let out = Tensor::zeros((total_tokens, d_conv), x_c.dtype(), x_c.device())?;
+    let x_m = get_metal_slice(x_c)?;
+    let weight_m = get_metal_slice(weight_c)?;
+    let bias_m = bias.map(get_metal_slice).transpose()?;
     let state_m = get_metal_slice(conv_state)?;
     let out_m = get_metal_slice(&out)?;
-    let snap_m = snap_c.as_ref().map(get_metal_slice).transpose()?;
-    let cu_m = get_metal_slice_with_dtype_size(&cu_u32, std::mem::size_of::<u32>())?;
-
+    let snap_m = snapshots.map(get_metal_slice).transpose()?;
     let dev = x_m.storage.device();
     let encoder = dev.command_encoder()?;
     metal_kernels::call_gdn_causal_conv1d_fwd(
@@ -245,9 +269,7 @@ pub fn causal_conv1d_fwd(
         snap_m
             .as_ref()
             .map(|s| (s.storage.buffer(), s.offset_in_bytes)),
-        cu_m.storage.buffer(),
-        cu_m.offset_in_bytes,
-        batch as i32,
+        sequences,
         d_conv as i32,
         kernel_size as i32,
         activation_silu,
@@ -1115,6 +1137,7 @@ pub fn gated_delta_rule_recurrence_varlen_gqa(
         k_dim as i32,
         v_dim as i32,
         q_scale,
+        total_tokens,
     )
     .map_err(candle_core::Error::wrap)?;
     Ok(out)

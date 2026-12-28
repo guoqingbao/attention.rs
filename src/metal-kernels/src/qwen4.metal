@@ -208,6 +208,7 @@ struct Attention {
     uint heads, kv, dim, page_size, pages, blocks, seqs, topk, ratio;
     uint ty, cache_ty, window;
     float scale, cap;
+    uint has_cu;
 };
 
 // Four independent online softmax accumulators. Consecutive lanes read
@@ -224,23 +225,23 @@ kernel void flash_indexed_impl(
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint dim = D ? D : p.dim;
     const uint cache_ty = D ? Cache : p.cache_ty;
-    uint row=id.x, head=id.y, seq=seq_for(row,cu,p.seqs);
+    uint row=id.x, head=id.y, seq=p.has_cu ? seq_for(row,cu,p.seqs) : row;
     if(seq>=p.seqs) return;
     uint ctx=lens[seq], kh=head/(p.heads/p.kv);
-    uint remaining=cu ? cu[seq+1]-row-1 : 0;
+    uint remaining=p.has_cu ? cu[seq+1]-row-1 : 0;
     if (ctx>ulong(p.pages)*p.page_size || remaining>ctx) return;
-    uint end=positions ? min(ctx,positions[row]+1) : ctx-remaining;
+    uint end=p.topk ? min(ctx,positions[row]+1) : ctx-remaining;
     uint start=p.window && end>p.window ? end-p.window : 0;
     uint base=(row*p.heads+head)*dim;
     uint visible=end/p.ratio, count=min(visible,p.topk);
-    uint total=selected ? count*p.ratio+end%p.ratio : end-start;
+    uint total=p.topk ? count*p.ratio+end%p.ratio : end-start;
     float q[D ? D/32 : 8], acc[D ? D/32 : 8]={};
     for (uint j=0;j<dim/32;++j) q[j]=load_x(query,base+j*32+lane,p.ty);
     float mx=-INFINITY, sum=0;
     #pragma unroll 4
     for (uint i=sg; i<total; i+=4) {
         uint pos=start+i;
-        if (selected) {
+        if (p.topk) {
             if (i<count*p.ratio) {
                 uint group=selected[row*p.topk+i/p.ratio];
                 if (group>=visible) continue;

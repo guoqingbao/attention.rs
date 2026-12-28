@@ -436,6 +436,7 @@ pub(crate) fn indexed(
         window as u32,
         scale.to_bits(),
         cap.to_bits(),
+        u32::from(cu.is_some()),
     ];
     dispatch(
         match (d, ct) {
@@ -456,9 +457,10 @@ pub(crate) fn indexed(
             Some(v),
             Some(table),
             Some(lens),
-            cu,
-            groups.as_ref(),
-            positions.as_ref(),
+            // Metal requires bound buffers even when the kernel skips them.
+            Some(cu.unwrap_or(lens)),
+            Some(groups.as_ref().unwrap_or(lens)),
+            Some(positions.as_ref().unwrap_or(lens)),
             Some(&y),
         ],
         rows,

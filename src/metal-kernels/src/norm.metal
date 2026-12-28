@@ -100,7 +100,7 @@ kernel void add_rms_norm_kernel(
     INSTANTIATE_NORM(type, name, "candle_add_rms_norm_", true, true) \
     INSTANTIATE_NORM(type, name, "candle_rms_norm_", false, true)
 
-INSTANTIATE_NORM(float, float, "attention_add_rms_norm_", true, false)
+INSTANTIATE_MIXED_NORM(float, float)
 INSTANTIATE_MIXED_NORM(half, half)
 #if defined(__HAVE_BFLOAT__)
 INSTANTIATE_MIXED_NORM(bfloat, bfloat16_t)

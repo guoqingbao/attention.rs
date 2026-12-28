@@ -232,6 +232,12 @@ pub fn topk_select(scores: &Tensor, topk: usize) -> Result<(Tensor, Tensor)> {
         );
     }
 
+    // A single threadgroup scanning a full Qwen vocabulary serializes
+    // selection across all proposals. Merge parallel tile winners instead.
+    if num_experts > 256 {
+        return vocab_topk(scores, topk);
+    }
+
     let scores = scores.contiguous()?;
     let topk_weights = Tensor::zeros((num_tokens, topk), DType::F32, scores.device())?;
     let topk_indices = Tensor::zeros((num_tokens, topk), DType::U32, scores.device())?;
@@ -389,8 +395,15 @@ pub fn dflash_select_candidates(
     let hidden = hidden.to_dtype(DType::F32)?.contiguous()?;
     let unary_logits = unary_logits.to_dtype(DType::F32)?.contiguous()?;
     let candidate_ids = candidate_ids.to_dtype(DType::U32)?.contiguous()?;
-    let predecessor_codebook = predecessor_codebook.to_dtype(DType::F32)?.contiguous()?;
-    let successor_codebook = successor_codebook.to_dtype(DType::F32)?.contiguous()?;
+    // Read only the selected codebook rows. Expanding two full BF16
+    // vocabularies to F32 on every decode step costs hundreds of MB.
+    let dtype = match (predecessor_codebook.dtype(), successor_codebook.dtype()) {
+        (DType::BF16, DType::BF16) => DType::BF16,
+        (DType::F16, DType::F16) => DType::F16,
+        _ => DType::F32,
+    };
+    let predecessor_codebook = predecessor_codebook.to_dtype(dtype)?.contiguous()?;
+    let successor_codebook = successor_codebook.to_dtype(dtype)?.contiguous()?;
     let anchor_token = anchor_token.to_dtype(DType::U32)?.contiguous()?;
     let selected_tokens = Tensor::zeros(sequence_len, DType::U32, hidden.device())?;
 
@@ -407,6 +420,7 @@ pub fn dflash_select_candidates(
         dev.device(),
         command_encoder.as_ref(),
         metal_kernels::Kernels::default(),
+        dtype,
         (hidden_m.storage.buffer(), hidden_m.offset_in_bytes),
         (unary_m.storage.buffer(), unary_m.offset_in_bytes),
         (ids_m.storage.buffer(), ids_m.offset_in_bytes),
@@ -566,13 +580,14 @@ pub fn dflash_grouped_conv_f16(
 }
 
 #[cfg(feature = "metal")]
-fn dflash_grouped_conv_metal(
+pub(crate) fn dflash_grouped_conv_metal(
     hidden: &Tensor,
     delta: &Tensor,
     base_kernel: &Tensor,
     block_size: usize,
     side: usize,
     expected_dtype: DType,
+    output_slot: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (sequence_len, hidden_size) = hidden.dims2()?;
     let (delta_len, taps, num_groups) = delta.dims3()?;
@@ -598,7 +613,12 @@ fn dflash_grouped_conv_metal(
     let hidden = hidden.contiguous()?;
     let delta = delta.contiguous()?;
     let base_kernel = base_kernel.contiguous()?;
-    let output = Tensor::zeros((sequence_len, hidden_size), expected_dtype, hidden.device())?;
+    // Every channel is written. Avoid a blit and encoder break per convolution.
+    let output = if let Some(slot) = output_slot {
+        slot.clone()
+    } else {
+        unsafe { Tensor::empty_((sequence_len, hidden_size), expected_dtype, hidden.device())? }
+    };
     let hidden_m = get_metal_slice(&hidden)?;
     let delta_m = get_metal_slice(&delta)?;
     let base_m = get_metal_slice(&base_kernel)?;
@@ -634,7 +654,15 @@ pub fn dflash_grouped_conv_bf16(
     block_size: usize,
     side: usize,
 ) -> Result<Tensor> {
-    dflash_grouped_conv_metal(hidden, delta, base_kernel, block_size, side, DType::BF16)
+    dflash_grouped_conv_metal(
+        hidden,
+        delta,
+        base_kernel,
+        block_size,
+        side,
+        DType::BF16,
+        None,
+    )
 }
 
 #[cfg(feature = "metal")]
@@ -645,7 +673,15 @@ pub fn dflash_grouped_conv_f16(
     block_size: usize,
     side: usize,
 ) -> Result<Tensor> {
-    dflash_grouped_conv_metal(hidden, delta, base_kernel, block_size, side, DType::F16)
+    dflash_grouped_conv_metal(
+        hidden,
+        delta,
+        base_kernel,
+        block_size,
+        side,
+        DType::F16,
+        None,
+    )
 }
 
 /// Dispatch fused DFlash2 grouped convolution by the input tensor dtype.
@@ -727,6 +763,30 @@ mod metal_tests {
     }
 
     #[test]
+    fn dflash_topk_merges_qwen_vocab_tiles() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let vocab = 248_320;
+        let mut data = vec![f32::NEG_INFINITY; 3 * vocab];
+        for (row, offset) in [(1, 17), (2, 83)] {
+            for i in 0..16 {
+                data[row * vocab + offset + i * 16_000] = (i / 2) as f32;
+            }
+        }
+        let scores = Tensor::from_vec(data, (3, vocab), &device)?.narrow(0, 1, 2)?;
+        let (values, ids) = topk_select(&scores, 16)?;
+        let values = values.to_vec2::<f32>()?;
+        let ids = ids.to_vec2::<u32>()?;
+        for (row, offset) in [17, 83].into_iter().enumerate() {
+            for i in 0..16 {
+                assert_eq!(values[row][i], (7 - i / 2) as f32);
+                let index = 2 * (7 - i / 2) + i % 2;
+                assert_eq!(ids[row][i], (offset + index * 16_000) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dflash_candidate_selection_walks_previous_tokens() -> Result<()> {
         let device = Device::new_metal(0)?;
         let hidden = Tensor::from_slice(&[1.0f32, 1.0, 1.0, 1.0], (2, 2), &device)?;
@@ -743,15 +803,17 @@ mod metal_tests {
             &device,
         )?;
         let anchor = Tensor::from_slice(&[0u32], 1, &device)?;
-        let selected = dflash_select_candidates(
-            &hidden,
-            &unary,
-            &candidate_ids,
-            &predecessor,
-            &successor,
-            &anchor,
-        )?;
-        assert_eq!(selected.to_vec1::<u32>()?, vec![1, 2]);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let selected = dflash_select_candidates(
+                &hidden,
+                &unary,
+                &candidate_ids,
+                &predecessor.to_dtype(dtype)?,
+                &successor.to_dtype(dtype)?,
+                &anchor,
+            )?;
+            assert_eq!(selected.to_vec1::<u32>()?, vec![1, 2], "{dtype:?}");
+        }
         Ok(())
     }
 

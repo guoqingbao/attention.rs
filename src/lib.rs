@@ -62,6 +62,10 @@ pub mod metal_flash;
 
 #[cfg(feature = "metal")]
 pub mod metal_cast;
+#[cfg(feature = "metal-graph")]
+pub mod metal_mlp;
+#[cfg(feature = "metal")]
+pub mod metal_mm8;
 
 #[cfg(feature = "metal-flash")]
 fn metal_flash_supported_cache_dtype(dtype: DType, op: &str) -> Result<DType> {
@@ -507,6 +511,26 @@ impl PagedAttention {
         };
         if qwen4::metal::cache_kind(kc, vc, kv, d)? == 3 {
             qwen4::metal::store_q8_0(&k.contiguous()?, &v.contiguous()?, kc, vc, slots)?;
+            if selection.is_none() {
+                if let Some(y) = metal_flash::try_q8_attention(
+                    q,
+                    kc,
+                    vc,
+                    table,
+                    lens,
+                    cu,
+                    self.scale,
+                    self.sliding_window,
+                    cap.unwrap_or(0.) as f32,
+                    if meta.is_prefill {
+                        meta.max_seqlen_k
+                    } else {
+                        meta.max_context_len
+                    },
+                )? {
+                    return Ok(y);
+                }
+            }
         } else {
             let dtype = metal_flash_standard_kernel_dtype(k.dtype(), kc, vc, false)?;
             crate::metal_flash::flash_reshape_and_cache_metal(
@@ -1732,38 +1756,51 @@ impl PagedAttention {
             }
 
             if input_metadata.is_prefill {
-                // Use the same matrix algorithm as fresh prefill, reading the
-                // prefix and the new chunk directly from physical KV pages.
-                // Opt in because its rounding differs from vector attention.
-                static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *TILED.get_or_init(|| {
-                    std::env::var("XINFER_METAL_TILED_PREFILL").as_deref() == Ok("1")
-                }) && input_metadata.max_seqlen_q >= 32
-                    && input_metadata.max_seqlen_q == query_p.dim(0)?
-                    && input_metadata.max_seqlen_k > input_metadata.max_seqlen_q
+                // Use the existing matrix kernel directly on physical cache
+                // pages. A verification block is also a causal suffix, with
+                // the first query at context - rows. Leave short contexts on
+                // the vector path, where the matrix setup does not pay off.
+                static TILED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+                let tiled = TILED.get_or_init(|| {
+                    std::env::var("XINFER_METAL_TILED_PREFILL")
+                        .ok()
+                        .map(|s| s == "1")
+                });
+                let rows = input_metadata.max_seqlen_q;
+                let context = input_metadata.max_seqlen_k;
+                let dtype = key_cache.dtype();
+                let compatible = dtype == DType::F16
+                    || (cfg!(feature = "metal-paged-bf16")
+                        && head_size_p == 256
+                        && dtype == DType::BF16);
+                if tiled.unwrap_or(head_size_p == 256 && context >= 1024)
+                    && rows >= if head_size_p == 256 { 2 } else { 32 }
+                    && rows == query_p.dim(0)?
+                    && context > rows
                     && input_metadata.cu_seqlens_q.as_ref().map(|t| t.elem_count()) == Some(2)
                     && self.sliding_window.is_none()
                     && softcapping.is_none()
                     && tq_mode_metal.is_none()
                     && !fp8_cache_metal
                     && matches!(head_size_p, 128 | 256)
-                    && orig_query_dtype == DType::F16
-                    && key_cache.dtype() == DType::F16
-                    && value_cache.dtype() == DType::F16
+                    && compatible
+                    && value_cache.dtype() == dtype
                     && key_cache.dim(1)? == 32
                     && block_tables.dtype() == DType::U32
                     && block_tables.is_contiguous()
                     && key_cache.is_contiguous()
                     && value_cache.is_contiguous()
                 {
+                    let q = metal_flash_cast_contiguous(&query_p, dtype)?;
                     return candle_nn::ops::sdpa_paged_causal(
-                        &query_p.contiguous()?,
+                        &q,
                         key_cache,
                         value_cache,
                         block_tables,
-                        input_metadata.max_seqlen_k,
+                        context,
                         self.scale,
-                    );
+                    )?
+                    .to_dtype(orig_query_dtype);
                 }
 
                 // Turbo4: prefill reads from TQ4 buffers (4-bit K + 4-bit V)

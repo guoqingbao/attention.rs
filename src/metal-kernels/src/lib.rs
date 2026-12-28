@@ -2593,15 +2593,17 @@ pub fn flash_attention_decode_splitk(
     q_stride: i32,
     sliding_window: i32,
     num_splits: i32,
+    q8_0: bool,
 ) -> Result<(), MetalKernelError> {
     let vectorized = matches!(head_size, 128 | 256);
     let q_heads_per_kv = num_q_heads / num_kv_heads;
     // Direct reads avoid two barriers per four keys. Pair 128-wide heads
     // to amortize KV traffic while retaining the original split boundaries.
     let dense_tiles = vectorized && k_scale.is_none() && v_scale.is_none() && softcapping == 0.0;
-    let pair = dense_tiles && head_size == 128 && block_size == 32 && q_heads_per_kv % 2 == 0;
+    let pair =
+        !q8_0 && dense_tiles && head_size == 128 && block_size == 32 && q_heads_per_kv % 2 == 0;
     let vectorized_gqa =
-        vectorized && !dense_tiles && q_heads_per_kv >= 4 && q_heads_per_kv % 4 == 0;
+        !q8_0 && vectorized && !dense_tiles && q_heads_per_kv >= 4 && q_heads_per_kv % 4 == 0;
     let num_threads = if vectorized_gqa {
         128
     } else if vectorized {
@@ -2620,7 +2622,13 @@ pub fn flash_attention_decode_splitk(
         PagedAttentionDType::F16 => "f16",
         PagedAttentionDType::F32 => "bf16",
     };
-    let fp8_suffix = if quantized_cache { "_fp8" } else { "" };
+    let cache_suffix = if q8_0 {
+        "_q8_0"
+    } else if quantized_cache {
+        "_fp8"
+    } else {
+        ""
+    };
 
     // Phase 1: Split-K kernel
     {
@@ -2636,7 +2644,7 @@ pub fn flash_attention_decode_splitk(
                 ""
             },
             type_prefix,
-            fp8_suffix,
+            cache_suffix,
             head_size,
             block_size
         );
@@ -3743,6 +3751,20 @@ fn gdn_conv_kernel_name(
     }
 }
 
+pub enum ConvSequences<'a> {
+    Packed {
+        offsets: &'a Buffer,
+        offset: usize,
+        batch: i32,
+    },
+    Verify {
+        slot: &'a Buffer,
+        offset: usize,
+        tokens: u32,
+        capacity: u32,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_gdn_causal_conv1d_fwd(
     device: &Device,
@@ -3759,9 +3781,7 @@ pub fn call_gdn_causal_conv1d_fwd(
     out: &Buffer,
     out_offset: usize,
     state_snapshots: Option<(&Buffer, usize)>,
-    cu_seqlens: &Buffer,
-    cu_seqlens_offset: usize,
-    batch_size: i32,
+    sequences: ConvSequences<'_>,
     d_conv: i32,
     kernel_size: i32,
     activation_silu: bool,
@@ -3773,19 +3793,37 @@ pub fn call_gdn_causal_conv1d_fwd(
     encoder.set_compute_pipeline_state(&pipeline);
     encoder.set_buffer(0, Some(x), x_offset as NSUInteger);
     encoder.set_buffer(1, Some(weight), weight_offset as NSUInteger);
-    if let Some((bias, offset)) = bias {
-        encoder.set_buffer(2, Some(bias), offset as NSUInteger);
-    } else {
-        encoder.set_buffer(2, None, 0);
-    }
+    // Metal validation requires every argument to have a binding. The shader
+    // reads optional buffers only when enabled, and capacity selects slot mode.
+    let (bias_buf, bias_offset) = bias.unwrap_or((weight, weight_offset));
+    let (snap, snap_offset) = state_snapshots.unwrap_or((out, out_offset));
+    encoder.set_buffer(2, Some(bias_buf), bias_offset as NSUInteger);
     encoder.set_buffer(3, Some(conv_state), conv_state_offset as NSUInteger);
     encoder.set_buffer(4, Some(out), out_offset as NSUInteger);
-    if let Some((snap, offset)) = state_snapshots {
-        encoder.set_buffer(5, Some(snap), offset as NSUInteger);
-    } else {
-        encoder.set_buffer(5, None, 0);
-    }
-    encoder.set_buffer(6, Some(cu_seqlens), cu_seqlens_offset as NSUInteger);
+    encoder.set_buffer(5, Some(snap), snap_offset as NSUInteger);
+    let (batch_size, tokens, capacity) = match sequences {
+        ConvSequences::Packed {
+            offsets,
+            offset,
+            batch,
+        } => {
+            encoder.set_buffer(6, Some(offsets), offset as NSUInteger);
+            (batch, 0, 0)
+        }
+        ConvSequences::Verify {
+            slot,
+            offset,
+            tokens,
+            capacity,
+        } => {
+            encoder.set_buffer(6, Some(slot), offset as NSUInteger);
+            (1, tokens, capacity)
+        }
+    };
+    utils::set_param(encoder, 10, bias.is_some());
+    utils::set_param(encoder, 13, state_snapshots.is_some());
+    utils::set_param(encoder, 11, tokens);
+    utils::set_param(encoder, 12, capacity);
     utils::set_param(encoder, 7, batch_size);
     utils::set_param(encoder, 8, d_conv);
     utils::set_param(encoder, 9, activation_silu);
@@ -4533,8 +4571,20 @@ pub fn call_gdn_gated_delta_rule_recurrence_varlen_gqa(
     k_dim: i32,
     v_dim: i32,
     q_scale: f32,
+    total_tokens: usize,
 ) -> Result<(), MetalKernelError> {
-    let name = gdn_recurrence_kernel_name("gdn_gated_delta_rule_recurrence_varlen_gqa", ty, k_dim)?;
+    let scan = total_tokens >= 32
+        && k_dim == 128
+        && v_dim == 128
+        && state_offset % 16 == 0
+        && state_snapshots.is_none()
+        && matches!(ty, DType::BF16 | DType::F32);
+    let base = if scan {
+        "gdn_scan"
+    } else {
+        "gdn_gated_delta_rule_recurrence_varlen_gqa"
+    };
+    let name = gdn_recurrence_kernel_name(base, ty, k_dim)?;
     let pipeline = kernels.load_pipeline(device, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
@@ -4560,7 +4610,14 @@ pub fn call_gdn_gated_delta_rule_recurrence_varlen_gqa(
     utils::set_param(encoder, 14, v_dim);
     utils::set_param(encoder, 15, q_scale);
 
-    dispatch_gdn_columns(encoder, v_dim, batch * num_v_heads);
+    if scan {
+        encoder.dispatch_thread_groups(
+            MTLSize::new((v_dim / 4) as u64, (batch * num_v_heads) as u64, 1),
+            MTLSize::new(32, 1, 1),
+        );
+    } else {
+        dispatch_gdn_columns(encoder, v_dim, batch * num_v_heads);
+    }
     Ok(())
 }
 
@@ -4749,6 +4806,7 @@ pub fn call_dflash_select_candidates(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
+    codebook_dtype: DType,
     hidden: (&Buffer, usize),
     unary_logits: (&Buffer, usize),
     candidate_ids: (&Buffer, usize),
@@ -4760,7 +4818,18 @@ pub fn call_dflash_select_candidates(
     rank: u32,
     topk: u32,
 ) -> Result<(), MetalKernelError> {
-    let pipeline = kernels.load_pipeline(device, "dflash_select_candidates_float".to_string())?;
+    let name = match codebook_dtype {
+        DType::F32 => "dflash_select_candidates_float",
+        DType::F16 => "dflash_select_candidates_half",
+        DType::BF16 => "dflash_select_candidates_bfloat16_t",
+        got => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F32, DType::F16, DType::BF16],
+                got,
+            })
+        }
+    };
+    let pipeline = kernels.load_pipeline(device, name.to_owned())?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);

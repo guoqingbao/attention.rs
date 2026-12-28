@@ -556,3 +556,63 @@ fn gdn_packed_normalization_and_inactive_slots() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gdn_scan_matches_snapshot_path_across_chunk_boundary() -> Result<()> {
+    use crate::gdn::gated_delta_rule_recurrence_varlen_gqa as forward;
+    let dev = Device::new_metal(0)?;
+    for dtype in [DType::F32, DType::BF16] {
+        let n = 97usize;
+        let rand = |s: candle_core::Shape| Tensor::randn(0f32, 0.05, s, &dev)?.to_dtype(dtype);
+        let q = rand((n, 1, 128).into())?;
+        let k = rand((n, 1, 128).into())?;
+        let v = rand((n, 2, 128).into())?;
+        let g = Tensor::full(-0.01f32, (n, 2), &dev)?;
+        let beta = Tensor::full(0.4f32, (n, 2), &dev)?;
+        let slot = Tensor::new(&[1i64], &dev)?;
+        let mut state = Tensor::zeros((2, 2, 128, 128), DType::F32, &dev)?;
+        let mut reference = Tensor::zeros((2, 2, 128, 128), DType::F32, &dev)?;
+        let snap = Tensor::zeros((n, 2, 128, 128), DType::F32, &dev)?;
+        let offsets = Tensor::new(&[0u32, n as u32], &dev)?;
+        let expected = forward(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &mut reference,
+            &slot,
+            &offsets,
+            0.125,
+            Some(&snap),
+        )?;
+        let mut parts = Vec::new();
+        for (start, len) in [(0, 49), (49, 48)] {
+            let part = |x: &Tensor| x.narrow(0, start, len);
+            let offsets = Tensor::new(&[0u32, len as u32], &dev)?;
+            parts.push(forward(
+                &part(&q)?,
+                &part(&k)?,
+                &part(&v)?,
+                &part(&g)?,
+                &part(&beta)?,
+                &mut state,
+                &slot,
+                &offsets,
+                0.125,
+                None,
+            )?);
+        }
+        for (actual, want, tol) in [
+            (Tensor::cat(&parts, 0)?, expected, 1e-5),
+            (state, reference, 1e-6),
+        ] {
+            let err = (actual.to_dtype(DType::F32)? - want.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(err < tol, "{dtype:?} max difference {err}");
+        }
+    }
+    Ok(())
+}

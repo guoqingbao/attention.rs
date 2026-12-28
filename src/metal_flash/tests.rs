@@ -217,3 +217,119 @@ fn tiled_chunks_match_full_causal_attention() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "metal-paged-bf16")]
+#[test]
+fn paged_matrix_matches_vector_suffix() -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    for dtype in [DType::BF16, DType::F16] {
+        let random = |s: candle::Shape| Tensor::randn(0f32, 0.3, s, &dev)?.to_dtype(dtype);
+        let k = random((132, 32, 2, 256).into())?;
+        let v = random((132, 32, 2, 256).into())?;
+        let pages = Tensor::from_vec((0..132u32).rev().collect(), (1, 132), &dev)?;
+        for (ctx, rows) in [(4097, 8), (519, 3), (1111, 67), (1024, 1024), (4101, 15)] {
+            let q = random((rows + 1, 8, 256).into())?.narrow(0, 1, rows)?;
+            let lens = Tensor::new(&[ctx as u32], &dev)?;
+            let got = candle_nn::ops::sdpa_paged_causal(&q, &k, &v, &pages, ctx, 0.0625)?;
+            let want = flash_prefill_metal(
+                &q, &k, &v, &pages, &lens, 8, 2, 256, 0.0625, 0., None, None, None, None, rows,
+            )?;
+            let err = (got.to_dtype(DType::F32)? - want.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            eprintln!("{dtype:?} ctx={ctx} rows={rows} max error={err}");
+            assert!(err < if dtype == DType::BF16 { 0.01 } else { 0.002 });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal-paged-bf16")]
+fn compare_q8_paths(
+    dim: usize,
+    context: usize,
+    rows: usize,
+    dtype: DType,
+    timing: bool,
+) -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    let blocks = context.div_ceil(32);
+    let (heads, kv) = if timing { (16, 4) } else { (8, 2) };
+    let cache = || Tensor::zeros((blocks, 32, kv, dim / 32 * 34), DType::U8, &dev);
+    let (k, v) = (cache()?, cache()?);
+    let table = Tensor::from_vec((0..blocks as u32).rev().collect(), (1, blocks), &dev)?;
+    let lens = Tensor::new(&[context as u32], &dev)?;
+    let offsets = Tensor::new(&[0u32, rows as u32], &dev)?;
+    let cu = (rows > 1).then_some(&offsets);
+    let rand = |r, h| Tensor::randn(0f32, 0.35, (r, h, dim), &dev)?.to_dtype(dtype);
+    let slots = Tensor::arange(0i64, (blocks * 32) as i64, &dev)?;
+    crate::qwen4::metal::store_q8_0(
+        &rand(blocks * 32, kv)?,
+        &rand(blocks * 32, kv)?,
+        &k,
+        &v,
+        &slots,
+    )?;
+    let q = rand(rows + 1, heads)?.narrow(0, 1, rows)?;
+    let scale = 1. / (dim as f32).sqrt();
+    let run = |fast| -> Result<Tensor> {
+        if fast {
+            Ok(
+                try_q8_attention(&q, &k, &v, &table, &lens, cu, scale, None, 0., context)?
+                    .expect("Q8 fast path"),
+            )
+        } else {
+            crate::qwen4::metal::indexed(&q, &k, &v, &table, &lens, cu, None, kv, scale, 0, 0.)
+        }
+    };
+    let err = (run(true)?.to_dtype(DType::F32)? - run(false)?.to_dtype(DType::F32)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    eprintln!("Q8 {dtype:?} dim={dim} context={context} rows={rows} max_error={err}");
+    assert!(err < 0.004);
+    if timing {
+        for fast in [false, true, true, false] {
+            dev.synchronize()?;
+            let start = std::time::Instant::now();
+            let n = if rows > 32 { 2 } else { 12 };
+            for _ in 0..n {
+                std::hint::black_box(run(fast)?);
+            }
+            dev.synchronize()?;
+            eprintln!("fast={fast} time={:?}", start.elapsed() / n);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal-paged-bf16")]
+#[test]
+fn q8_split_and_tiled_match_indexed() -> Result<()> {
+    for dim in [128, 256] {
+        for (ctx, rows, dtype) in [
+            (1025, 1, DType::F16),
+            (4097, 1, DType::BF16),
+            (4097, 8, DType::F32),
+            (1101, 67, DType::BF16),
+            (65, 65, DType::F16),
+            (33, 2, DType::BF16),
+        ] {
+            compare_q8_paths(dim, ctx, rows, dtype, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal-paged-bf16")]
+#[test]
+#[ignore = "GPU timing"]
+fn bench_q8_paged() -> Result<()> {
+    for ctx in [4096, 32768] {
+        for rows in [1, 8, 256] {
+            compare_q8_paths(256, ctx, rows, DType::BF16, true)?;
+        }
+    }
+    Ok(())
+}
