@@ -257,7 +257,7 @@ flash_tq4_prefill(
         unsigned int kv_start = kv_block * TQ4P_BC;
         unsigned int kv_end = min(kv_start + TQ4P_BC, kv_len);
         unsigned int kv_tile_len = kv_end - kv_start;
-        unsigned int buf = kv_block & 1;
+        const unsigned int buf = prefill_key_buffer(kv_block, kv_block_start);
 
         // Load V from TQ4 (overlaps with QK^T conceptually, but no cp.async)
         LOAD_TQ4_KV_TILE(V_absmax, V_quant, block_table, smem_V, kv_start, kv_len, kv_head, tid, TQ4P_NUM_THREADS);

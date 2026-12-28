@@ -255,6 +255,7 @@ void flashinfer_prefill_plan_wrapper(
     int32_t page_size,
     bool enable_cuda_graph,
     int32_t window_left,
+    bool disable_split_kv,
     int32_t out_data_type,
     void* workspace_float, size_t workspace_float_size,
     void* workspace_int, size_t workspace_int_size,
@@ -304,7 +305,7 @@ void flashinfer_prefill_plan_wrapper(
             q_cu_seqlens_host, indptr_host, total_num_rows,
             batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
             enable_cuda_graph, (out_data_type == 1 ? sizeof(nv_bfloat16) : sizeof(half)),
-            window_left > 0 ? window_left : -1, 0, false, 0,
+            window_left > 0 ? window_left : -1, 0, disable_split_kv, 0,
             /*uniform_q_len=*/static_cast<int64_t>(0), stream
         );
         if (!ValidatePrefillPlanInfoBounds(

@@ -38,6 +38,13 @@
 #include "flash_sm_compat.cuh"
 #include <cuda_fp8.h>
 
+// All double-buffered prefill variants prime buffer 0 at the first
+// visible key tile. A sliding window can skip an odd number of tiles.
+static __device__ __forceinline__ unsigned int prefill_key_buffer(
+    unsigned int tile, unsigned int first_tile) {
+    return (tile - first_tile) & 1u;
+}
+
 // Helper to force unique kernel names per HDIM
 // We undef FLASH_HDIM before each include and rename via preprocessor
 

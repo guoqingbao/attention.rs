@@ -103,3 +103,57 @@ fn native_paged_attention_uses_the_actual_head_width() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn native_prefill_starts_at_first_visible_key_tile() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    if attention_rs::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let q = Tensor::ones((1, 32, 128), DType::BF16, dev)?;
+    let starts = Tensor::new(&[0u32, 1], dev)?;
+    let scales = Tensor::ones(2, DType::F32, dev)?;
+    let pages = Tensor::arange(0u32, 33, dev)?.reshape((1, 33))?;
+    // With 32-token tiles these windows begin in both even and odd tiles.
+    // The first visible key alone dominates the softmax. Swapping K tiles
+    // without also moving V produces a result near zero instead of one.
+    for first in [0, 32, 33, 64] {
+        let lengths = Tensor::new(&[(2048 + first) as u32], dev)?;
+        let mut marker = vec![0f32; 33 * 64 * 2 * 128];
+        marker[first * 256..(first + 1) * 256].fill(1.);
+        let v = Tensor::from_vec(marker, (33, 64, 2, 128), dev)?.to_dtype(DType::BF16)?;
+        let k = (&v * 2.)?;
+        for fp8 in [false, true] {
+            let (keys, values, scale) = if fp8 {
+                (
+                    attention_rs::convert_to_fp8(&k, Some(1.))?.0,
+                    attention_rs::convert_to_fp8(&v, Some(1.))?.0,
+                    Some(&scales),
+                )
+            } else {
+                (k.clone(), v.clone(), None)
+            };
+            let out = flash_prefill(
+                &q,
+                &keys,
+                &values,
+                &pages,
+                &lengths,
+                32,
+                2,
+                128,
+                1. / 128f32.sqrt(),
+                0.,
+                Some(2048),
+                scale,
+                scale,
+                Some(&starts),
+                1,
+            )?;
+            for x in out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()? {
+                assert!((x - 1.).abs() < 0.01, "fp8={fp8}, first={first}, got {x}");
+            }
+        }
+    }
+    Ok(())
+}

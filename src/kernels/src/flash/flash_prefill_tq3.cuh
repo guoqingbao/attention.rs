@@ -286,7 +286,7 @@ flash_tq3_prefill(
         unsigned int kv_start = kv_block * TQ3P_BC;
         unsigned int kv_end = min(kv_start + TQ3P_BC, kv_len);
         unsigned int kv_tile_len = kv_end - kv_start;
-        unsigned int buf = kv_block & 1;
+        const unsigned int buf = prefill_key_buffer(kv_block, kv_block_start);
 
         // Load V from 4-bit TQ (same as turbo4)
         LOAD_TQ3_V_TILE(V_absmax, V_quant, block_table, smem_V, kv_start, kv_len, kv_head, tid, TQ3P_NUM_THREADS);
