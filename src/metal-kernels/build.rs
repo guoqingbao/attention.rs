@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::{env, str};
-const METAL_SOURCES: [&str; 25] = [
+const METAL_SOURCES: [&str; 26] = [
     "copy_blocks",
     "pagedattention",
     "reshape_and_cache",
@@ -27,6 +27,7 @@ const METAL_SOURCES: [&str; 25] = [
     "silu_and_mul",
     "cast_transpose",
     "norm",
+    "neutrino2",
 ];
 
 enum Platform {
