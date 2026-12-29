@@ -44,6 +44,11 @@ pub mod gdn;
 pub mod gguf_linear;
 #[cfg(feature = "cuda")]
 pub mod ihc;
+#[cfg(feature = "cuda")]
+pub mod neutrino2;
+#[cfg(feature = "metal")]
+#[path = "neutrino2_metal.rs"]
+pub mod neutrino2;
 pub mod mamba_cache;
 pub mod mla;
 pub mod mxfp4_linear;
