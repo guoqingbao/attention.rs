@@ -17,7 +17,11 @@ pub fn resolve_nvcc() -> String {
 
     for root_var in ["CUDA_HOME", "CUDA_PATH"] {
         if let Ok(root) = std::env::var(root_var) {
-            let candidate = PathBuf::from(root).join("bin/nvcc");
+            let candidate = PathBuf::from(root).join("bin").join(if cfg!(windows) {
+                "nvcc.exe"
+            } else {
+                "nvcc"
+            });
             if candidate.is_file() {
                 return candidate.display().to_string();
             }
@@ -452,6 +456,17 @@ pub fn configure_flashmla(
         let fm_out = build_dir.join("flashmla_objs");
         std::fs::create_dir_all(&fm_out)?;
         let nvcc = resolve_nvcc();
+        let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        let host_flags = if msvc {
+            let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+            if features.split(',').any(|f| f == "crt-static") {
+                "/MT,/Zc:preprocessor,/bigobj"
+            } else {
+                "/MD,/Zc:preprocessor,/bigobj"
+            }
+        } else {
+            "-fPIC"
+        };
         let sources = [
             fm_csrc.join("sm90/decode/sparse_fp8/instantiations/model1_persistent_h64.cu"),
             fm_csrc.join("sm90/decode/sparse_fp8/instantiations/model1_persistent_h128.cu"),
@@ -464,10 +479,9 @@ pub fn configure_flashmla(
         let mut objs = Vec::new();
         let mut ok = true;
         for src in &sources {
-            let obj = fm_out.join(format!(
-                "{}.o",
-                src.file_stem().and_then(|s| s.to_str()).unwrap_or("obj")
-            ));
+            let obj = fm_out
+                .join(src.file_name().unwrap())
+                .with_extension(if msvc { "obj" } else { "o" });
             let mut cmd = std::process::Command::new(&nvcc);
             cmd.arg("-c")
                 .arg(src)
@@ -479,7 +493,7 @@ pub fn configure_flashmla(
                 .arg("--expt-extended-lambda")
                 .arg("--use_fast_math")
                 .arg("-Xcompiler")
-                .arg("-fPIC")
+                .arg(host_flags)
                 .arg("-DATTENTION_RS_USE_FLASHMLA")
                 .arg(format!("-I{}", fm_csrc.display()))
                 .arg(format!("-I{}", fm_csrc.join("kerutils/include").display()))
@@ -510,13 +524,22 @@ pub fn configure_flashmla(
             }
         }
         if ok && !objs.is_empty() {
-            let lib = build_dir.join("libflashmla_dsv4.a");
+            let lib = build_dir.join(if msvc {
+                "flashmla_dsv4.lib"
+            } else {
+                "libflashmla_dsv4.a"
+            });
             let _ = std::fs::remove_file(&lib);
-            let mut ar = std::process::Command::new("ar");
-            ar.arg("rcs").arg(&lib);
-            for o in &objs {
-                ar.arg(o);
-            }
+            let mut ar = if msvc {
+                let mut cmd = std::process::Command::new(&nvcc);
+                cmd.args(["--lib", "-o"]);
+                cmd
+            } else {
+                let mut cmd = std::process::Command::new("ar");
+                cmd.arg("rcs");
+                cmd
+            };
+            ar.arg(&lib).args(&objs);
             if ar.status().map(|s| s.success()).unwrap_or(false) {
                 link_flashmla = true;
                 // Exclude the in-tree wrapper from the main lib (compiled into flashmla lib).
