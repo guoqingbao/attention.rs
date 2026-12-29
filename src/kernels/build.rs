@@ -258,7 +258,7 @@ fn main() -> Result<()> {
         builder = builder.arg("-DUSE_FLASHINFER").with_git_dependency(
             "flashinfer",
             "https://github.com/guoqingbao/flashinfer.git",
-            "db34a9d4aeec6fc243caa55ea7b7ff760de72840", // upstream + fastdiv/flat compat
+            "d0cbb3122372cfeb0f34d71b9f99cb067d146922", // upstream + fastdiv/flat compat
             vec![
                 "include",
                 "include/flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export",
