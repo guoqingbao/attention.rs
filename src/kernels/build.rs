@@ -13,9 +13,10 @@ fn main() -> Result<()> {
     // DeepSeek V4's persistent per-device scratch guards).  Consumers that
     // do not otherwise pull in a C++ dependency, such as the library test
     // binary, still need the C++ ABI and standard-library symbols.
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if cfg!(target_os = "macos") {
         println!("cargo:rustc-link-lib=c++");
-    } else if !cfg!(target_env = "msvc") {
+    } else if !msvc {
         // MSVC links its C++ runtime implicitly; there is no stdc++.lib.
         println!("cargo:rustc-link-lib=stdc++");
     }
@@ -130,22 +131,22 @@ fn main() -> Result<()> {
         .arg("--expt-relaxed-constexpr")
         .arg("-O3");
 
-    // MSVC host defaults to C++14 and its traditional preprocessor; kernels need
-    // C++20 (lambda template params) and CCCL (CUDA 13) rejects the old preprocessor.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        builder = builder
-            .arg("-std=c++20")
-            .arg("-Xcompiler")
-            .arg("/Zc:preprocessor");
+    // CudaForge selects the host CRT, PIC and CUDA 13 conforming preprocessor.
+    if msvc {
+        builder = builder.arg("-Xcompiler=/bigobj");
     }
+    let compute_cap = builder.get_compute_cap().unwrap_or(80);
+    builder = builder.arg(if msvc || compute_cap >= 90 {
+        "-std=c++20"
+    } else {
+        "-std=c++17"
+    });
 
     let flash_enabled = std::env::var("CARGO_FEATURE_FLASH").is_ok();
 
     if !trtllm_enabled {
         builder = builder.exclude(&["trtllm/*"]);
     }
-
-    let compute_cap = builder.get_compute_cap().unwrap_or(80);
 
     if !flash_enabled {
         builder = builder.exclude(&["flash/*"]);
@@ -357,30 +358,17 @@ fn main() -> Result<()> {
         }
     }
 
-    // Target handling
-    let mut is_target_msvc = false;
-    if let Ok(target) = std::env::var("TARGET") {
-        if target.contains("msvc") {
-            is_target_msvc = true;
-            builder = builder.arg("-D_USE_MATH_DEFINES");
-        }
-    }
-
-    if !is_target_msvc {
-        builder = builder.arg("-Xcompiler").arg("-fPIC");
-        if compute_cap >= 90 {
-            builder = builder.arg("-std=c++20");
-        } else {
-            builder = builder.arg("-std=c++17");
-        }
-    }
-
     println!("cargo:info={builder:?}");
 
-    let _ = builder.build_lib(build_dir.join("libpagedattention.a"))?;
+    let archive = if msvc {
+        "pagedattention.lib"
+    } else {
+        "libpagedattention.a"
+    };
+    builder.build_lib(build_dir.join(archive))?;
 
     println!("cargo:rustc-link-search={}", build_dir.display());
-    println!("cargo:rustc-link-lib=pagedattention");
+    println!("cargo:rustc-link-lib=static=pagedattention");
     if link_flashmla {
         println!("cargo:rustc-link-lib=static=flashmla_dsv4");
     }
