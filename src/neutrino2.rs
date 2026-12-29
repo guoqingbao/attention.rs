@@ -1,9 +1,18 @@
-//! FERMV510 CUDA operations. Weights are shared across passes. History and
+//! FERMV510 GPU operations. Weights are shared across passes. History and
 //! page ownership belong to the caller, independently for each visit.
+#[cfg(feature = "cuda")]
 use crate::mla::get_cuda_ptr as ptr;
 use candle_core::{DType, Result, Tensor};
+#[cfg(feature = "metal")]
+#[path = "neutrino2_metal.rs"]
+mod metal_ops;
+#[cfg(feature = "metal")]
+pub use metal_ops::fused_sigmoid_topk;
+#[cfg(feature = "cuda")]
 use std::ffi::c_void;
+#[cfg(feature = "cuda")]
 type P = *const c_void;
+#[cfg(feature = "cuda")]
 extern "C" {
     fn n2_expert(
         x: P,
@@ -77,24 +86,26 @@ extern "C" {
 }
 
 fn check(t: &Tensor, like: &Tensor, dt: DType, shape: &[usize]) -> Result<()> {
-    if !t.device().is_cuda()
-        || !like.device().same_device(t.device())
+    ensure_supported(t.device())?;
+    if !like.device().same_device(t.device())
         || t.dtype() != dt
         || !t.is_contiguous()
         || t.dims() != shape
         || t.layout().start_offset() % 4 != 0
     {
         candle_core::bail!(
-            "Neutrino2 expects aligned contiguous CUDA {dt:?} {shape:?}, got {:?} {:?}",
+            "Neutrino2 expects aligned contiguous GPU {dt:?} {shape:?}, got {:?} {:?}",
             t.dtype(),
             t.layout()
         )
     }
     Ok(())
 }
+#[cfg(feature = "cuda")]
 fn stream(t: &Tensor) -> Result<i64> {
     Ok(*t.device().as_cuda_device()?.cu_stream() as i64)
 }
+#[cfg(feature = "cuda")]
 fn done(code: i32, out: Tensor) -> Result<Tensor> {
     if code != 0 {
         candle_core::bail!("Neutrino2 CUDA launch failed with status {code}")
@@ -124,6 +135,7 @@ pub struct Trellis {
     info: Tensor,
     alpha: Tensor,
     lut: Tensor,
+    #[cfg(feature = "cuda")]
     int_lut: Option<Tensor>,
     rot: Rotation,
 }
@@ -158,12 +170,14 @@ impl Trellis {
             info,
             alpha,
             lut,
+            #[cfg(feature = "cuda")]
             int_lut: None,
             rot,
         })
     }
 
     /// Each word holds four signed codebook components in units of 1/36.
+    #[cfg(feature = "cuda")]
     pub fn with_int_lut(mut self, lut: Tensor) -> Result<Self> {
         check(&lut, &self.data, DType::U32, &[65536])?;
         if crate::cuda_utils::sm_version(&lut.device().as_cuda_device()?.cuda_device())
@@ -171,6 +185,13 @@ impl Trellis {
         {
             self.int_lut = Some(lut);
         }
+        Ok(self)
+    }
+
+    /// Metal always accumulates FP32 products using the original lookup table.
+    #[cfg(feature = "metal")]
+    pub fn with_int_lut(self, lut: Tensor) -> Result<Self> {
+        check(&lut, &self.data, DType::U32, &[65536])?;
         Ok(self)
     }
 
@@ -182,6 +203,11 @@ impl Trellis {
         }
         check(ids, &self.data, DType::U32, &[n, 8])?;
         check(x, ids, DType::F32, &[if d == 2304 { n } else { 8 * n }, d])?;
+        #[cfg(feature = "metal")]
+        {
+            metal_ops::expert(self, x, ids, d, n)
+        }
+        #[cfg(feature = "cuda")]
         // The rotation writes the entire temporary, then the GEMV overwrites all rows.
         unsafe {
             let tmp = Tensor::empty_(x.shape(), DType::F32, x.device())?;
@@ -252,6 +278,11 @@ pub fn situ(x: &Tensor, weights: &Tensor) -> Result<Tensor> {
     if n % 8 != 0 {
         candle_core::bail!("Invalid SiTU routing shape")
     }
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::situ(x, weights, n)
+    }
+    #[cfg(feature = "cuda")]
     unsafe {
         let out = Tensor::empty_((n, 1152), DType::F32, x.device())?;
         done(
@@ -287,7 +318,7 @@ pub fn kv_conv(
         }
         check(input, k, DType::F32, &[n, 2304])?;
         check(&dynamic[i], k, DType::F32, &[32, 2304])?;
-        Ok(Some(if n == 1 {
+        Ok(Some(if cfg!(feature = "cuda") && n == 1 {
             dynamic[i].clone()
         } else {
             input.matmul(&dynamic[i].t()?)?
@@ -295,38 +326,45 @@ pub fn kv_conv(
     };
     let kd = taps(kx, 0)?;
     let vd = taps(vx, 1)?;
-    let input_ptr = |x: &Tensor| {
-        if n == 1 && !dynamic.is_empty() {
-            ptr(x)
-        } else {
-            Ok(std::ptr::null())
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::kv_conv(k, v, weights, kd.as_ref(), vd.as_ref(), history, n)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let input_ptr = |x: &Tensor| {
+            if n == 1 && !dynamic.is_empty() {
+                ptr(x)
+            } else {
+                Ok(std::ptr::null())
+            }
+        };
+        unsafe {
+            let ko = Tensor::empty_((n, 1024), DType::F32, k.device())?;
+            let vo = Tensor::empty_((n, 1024), DType::F32, k.device())?;
+            let rc = n2_kv_conv(
+                ptr(k)?,
+                ptr(v)?,
+                ptr(&weights[0])?,
+                ptr(&weights[1])?,
+                input_ptr(kx)?,
+                input_ptr(vx)?,
+                kd.as_ref()
+                    .map(ptr)
+                    .transpose()?
+                    .unwrap_or(std::ptr::null()),
+                vd.as_ref()
+                    .map(ptr)
+                    .transpose()?
+                    .unwrap_or(std::ptr::null()),
+                ptr(history)?,
+                ptr(&ko)?,
+                ptr(&vo)?,
+                n as i32,
+                stream(k)?,
+            );
+            Ok((done(rc, ko)?, vo))
         }
-    };
-    unsafe {
-        let ko = Tensor::empty_((n, 1024), DType::F32, k.device())?;
-        let vo = Tensor::empty_((n, 1024), DType::F32, k.device())?;
-        let rc = n2_kv_conv(
-            ptr(k)?,
-            ptr(v)?,
-            ptr(&weights[0])?,
-            ptr(&weights[1])?,
-            input_ptr(kx)?,
-            input_ptr(vx)?,
-            kd.as_ref()
-                .map(ptr)
-                .transpose()?
-                .unwrap_or(std::ptr::null()),
-            vd.as_ref()
-                .map(ptr)
-                .transpose()?
-                .unwrap_or(std::ptr::null()),
-            ptr(history)?,
-            ptr(&ko)?,
-            ptr(&vo)?,
-            n as i32,
-            stream(k)?,
-        );
-        Ok((done(rc, ko)?, vo))
     }
 }
 
@@ -354,6 +392,11 @@ pub fn post_conv(
     if let Some(t) = residual {
         check(t, x, DType::F32, &[n, 2304])?;
     }
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::post_conv(x, weight, history, residual, moe, n)
+    }
+    #[cfg(feature = "cuda")]
     unsafe {
         let out = Tensor::empty_((n, 2304), DType::F32, x.device())?;
         done(
@@ -378,6 +421,11 @@ pub fn softcap(x: &Tensor) -> Result<Tensor> {
         candle_core::bail!("Invalid logits size")
     }
     check(x, x, DType::BF16, x.dims())?;
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::softcap(x)
+    }
+    #[cfg(feature = "cuda")]
     unsafe {
         let out = Tensor::empty_(x.shape(), DType::F32, x.device())?;
         done(
@@ -390,6 +438,7 @@ pub fn softcap(x: &Tensor) -> Result<Tensor> {
 /// Validated once per sequence chunk and reused for every layer.
 pub struct Pages {
     indices: Tensor,
+    #[cfg(feature = "cuda")]
     length: Option<Tensor>,
     blocks: usize,
     bs: usize,
@@ -399,6 +448,7 @@ pub struct Pages {
 impl Pages {
     /// Graph dimensions depend on capacity. Kernels read the actual context
     /// length and block IDs from the runner's persistent replay buffers.
+    #[cfg(feature = "cuda")]
     pub fn decode(
         cache: &Tensor,
         table: &Tensor,
@@ -440,6 +490,7 @@ impl Pages {
         let indices = Tensor::from_slice(ids, ids.len(), cache.device())?;
         Ok(Self {
             indices,
+            #[cfg(feature = "cuda")]
             length: None,
             blocks,
             bs,
@@ -475,6 +526,11 @@ impl Pages {
         for t in [&cache.0, &cache.1] {
             check(t, q, dt, &[self.blocks, self.bs, 8, d])?;
         }
+        #[cfg(feature = "metal")]
+        {
+            metal_ops::attention(self, q, k, v, r, table, sink, qrg, cache, full, q8)
+        }
+        #[cfg(feature = "cuda")]
         unsafe {
             let length = if full {
                 self.start + n
@@ -526,15 +582,22 @@ impl Pages {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub use crate::topk::fused_sigmoid_topk;
 
 pub fn ensure_supported(device: &candle_core::Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
     if !device.is_cuda() {
         candle_core::bail!("Neutrino2 requires a CUDA device with this attention.rs build")
+    }
+    #[cfg(feature = "metal")]
+    if !device.is_metal() {
+        candle_core::bail!("Neutrino2 requires a Metal device with this attention.rs build")
     }
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 extern "C" {
     fn n2_mix(states: *const P, count: i32, q: P, out: P, n: i32, nq: i32, s: i64) -> i32;
     fn n2_control(x: P, msg: P, gate: P, norm: P, out: P, n: i32, s: i64) -> i32;
@@ -547,11 +610,18 @@ pub fn mix(blocks: &[Tensor], cur: &Tensor, query: &Tensor) -> Result<Vec<Tensor
         candle_core::bail!("Invalid Neutrino2 depth mix dimensions")
     }
     check(query, cur, DType::F32, &[nq, 2304])?;
+    #[cfg(feature = "cuda")]
     let mut states = [std::ptr::null(); 5];
-    for (i, t) in blocks.iter().chain(std::iter::once(cur)).enumerate() {
+    for (_i, t) in blocks.iter().chain(std::iter::once(cur)).enumerate() {
         check(t, cur, DType::F32, &[n, 2304])?;
-        states[i] = ptr(t)?;
+        #[cfg(feature = "cuda")]
+        {
+            states[_i] = ptr(t)?;
+        }
     }
+    #[cfg(feature = "metal")]
+    let y = metal_ops::mix(blocks, cur, query, n, nq)?;
+    #[cfg(feature = "cuda")]
     let y = unsafe {
         let out = Tensor::empty_((nq, n, 2304), DType::F32, cur.device())?;
         done(
@@ -588,6 +658,9 @@ pub fn control(
     check(down, x, DType::F32, &[64, 4608])?;
     check(gates, x, DType::F32, &[4608, 64])?;
     check(norm, x, DType::F32, &[2304])?;
+    #[cfg(feature = "metal")]
+    let proj = metal_ops::prepare(x, msg, n)?;
+    #[cfg(feature = "cuda")]
     let proj = unsafe {
         let z = Tensor::empty_((n, 4608), DType::F32, x.device())?;
         done(
@@ -604,6 +677,11 @@ pub fn control(
         )?
     };
     let y = proj.matmul(&down.t()?)?.matmul(&gates.t()?)?;
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::control(x, msg, &y, norm, n)
+    }
+    #[cfg(feature = "cuda")]
     unsafe {
         let out = Tensor::empty_(x.shape(), DType::F32, x.device())?;
         done(
@@ -639,6 +717,11 @@ pub fn normalize_heads(
     }
     check(qs, qrg, DType::F32, &[3072])?;
     check(rs, qrg, DType::F32, &[384])?;
+    #[cfg(feature = "metal")]
+    {
+        metal_ops::heads(qrg, k, v, qs, rs, n)
+    }
+    #[cfg(feature = "cuda")]
     unsafe {
         let alloc = |width: usize| Tensor::empty_((n, width), DType::F32, qrg.device());
         let (a, b, c, d) = (alloc(3072)?, alloc(1024)?, alloc(1024)?, alloc(384)?);
