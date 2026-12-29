@@ -254,11 +254,11 @@ fn main() -> Result<()> {
         println!("cargo:rerun-if-changed=src/flashinfer_prefill_fp8_fa2.cu");
         println!("cargo:rerun-if-changed=src/flashinfer_mla.cu");
         // guoqingbao/flashinfer upstream branch: official DSV4 sparse MLA + GQA/FP8 patches
-        // Includes portable CUDA declarations for MSVC builds.
+        // Pin: github/upstream @ 0f06c230 (DSV4 sparse + GQA patches + fastdiv/flat compat)
         builder = builder.arg("-DUSE_FLASHINFER").with_git_dependency(
             "flashinfer",
             "https://github.com/guoqingbao/flashinfer.git",
-            "d0cbb3122372cfeb0f34d71b9f99cb067d146922", // upstream + fastdiv/flat compat
+            "0f06c2305a276bcb704277705b32025575cb567f", // upstream + fastdiv/flat compat
             vec![
                 "include",
                 "include/flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export",
