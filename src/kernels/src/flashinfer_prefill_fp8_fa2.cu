@@ -1,5 +1,5 @@
 /*
- * FA2-style FP8 prefill fallback for head_dim >= 256 on SM90.
+ * FA2-style FP8 prefill for paged KV caches.
  * Compiled WITHOUT SM_90_PASS so the FA2 BatchPrefillPagedParams is used.
  */
 #include <cuda_runtime.h>
@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <vector>
+#include <type_traits>
 #include <algorithm>
 
 #ifdef USE_FLASHINFER
@@ -159,15 +160,24 @@ void flashinfer_prefill_run_fp8_fa2(
                 tmp_s = GetPtrFromBaseOffset<float>(workspace_float, plan_info.s_offset);
             }
 
-            DISPATCH_CTA_TILE_Q(plan_info.cta_tile_q, CTA_TILE_Q, {
-                using AttentionType = DefaultAttentionAlias<false, false, false, false>;
-                BatchPrefillWithPagedKVCacheDispatched<
-                    CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
-                    PosEncodingMode::kNone, false, MaskMode::kCausal,
-                    AttentionType, ParamsType>(
-                    params, tmp_v, tmp_s, false, stream
-                );
-            });
+            // The plan is shared across full and local attention layers.
+            // Select the mask for this launch, including a partial first KV tile.
+            auto launch = [&](auto sliding) {
+                DISPATCH_CTA_TILE_Q(plan_info.cta_tile_q, CTA_TILE_Q, {
+                    using AttentionType = DefaultAttentionAlias<false, decltype(sliding)::value, false, false>;
+                    BatchPrefillWithPagedKVCacheDispatched<
+                        CTA_TILE_Q, HEAD_DIM, HEAD_DIM,
+                        PosEncodingMode::kNone, false, MaskMode::kCausal,
+                        AttentionType, ParamsType>(
+                        params, tmp_v, tmp_s, false, stream
+                    );
+                });
+            };
+            if (window_left > 0) {
+                launch(std::true_type{});
+            } else {
+                launch(std::false_type{});
+            }
         });
     };
     if (out_data_type == 1) {
@@ -190,6 +200,7 @@ void flashinfer_prefill_plan_fp8_fa2(
     int32_t page_size,
     bool enable_cuda_graph,
     int32_t window_left,
+    bool disable_split_kv,
     int32_t out_data_type,
     void* workspace_float, size_t workspace_float_size,
     void* workspace_int, size_t workspace_int_size,
@@ -216,7 +227,7 @@ void flashinfer_prefill_plan_fp8_fa2(
         static_cast<uint32_t>(page_size),
         enable_cuda_graph,
         static_cast<uint32_t>(out_data_type == 1 ? sizeof(nv_bfloat16) : sizeof(half)),
-        window_left > 0 ? window_left : -1, 0, false, static_cast<int64_t>(0),
+        window_left > 0 ? window_left : -1, 0, disable_split_kv, static_cast<int64_t>(0),
         /*uniform_q_len=*/static_cast<int64_t>(0), stream
     );
     if (!ValidatePrefillPlanInfoBounds(

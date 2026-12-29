@@ -790,6 +790,21 @@ pub fn decode_plan(
     Ok(plan_info)
 }
 
+/// Attention spans of the layers that share a prefill plan.
+#[derive(Clone, Copy, Debug)]
+pub enum PrefillWindow {
+    /// Every layer uses the same left distance, or full attention for None.
+    Uniform(Option<i32>),
+    /// Local and full attention share the same page table and query rows.
+    Mixed,
+}
+
+impl From<Option<i32>> for PrefillWindow {
+    fn from(window_left: Option<i32>) -> Self {
+        Self::Uniform(window_left)
+    }
+}
+
 /// Compute the prefill plan once per model forward. Returns a tagged i64 vector (16 elements).
 /// Tag at [0]: 0 = non-SM90 PrefillPlanInfo, 1 = SM90 PrefillPlanSM90Info.
 #[allow(clippy::too_many_arguments)]
@@ -805,10 +820,17 @@ pub fn prefill_plan(
     head_dim: usize,
     page_size: usize,
     out_dtype: DType,
-    window_left: Option<i32>,
+    window: impl Into<PrefillWindow>,
     kv_dtype: Option<DType>,
     enable_cuda_graph: bool,
 ) -> Result<Vec<i64>> {
+    // FA2 split-KV writes partial rows with a stride derived from the
+    // layer's visible length. Its merge offsets are fixed at planning time.
+    // A single unsplit plan keeps the strides consistent across window sizes.
+    let (window_left, disable_split_kv) = match window.into() {
+        PrefillWindow::Uniform(left) => (left.unwrap_or(-1), false),
+        PrefillWindow::Mixed => (-1, true),
+    };
     let dev = dev.as_cuda_device()?;
     let sm = cuda_utils::sm_version(dev).unwrap_or(0);
     let out_data_type: i32 = if out_dtype == DType::BF16 { 1 } else { 0 };
@@ -875,7 +897,8 @@ pub fn prefill_plan(
                 head_dim as i32,
                 page_size as i32,
                 enable_cuda_graph,
-                window_left.unwrap_or(-1),
+                window_left,
+                disable_split_kv,
                 out_data_type,
                 ws_float_ptr,
                 ws_float_size,
@@ -898,7 +921,8 @@ pub fn prefill_plan(
                 head_dim as i32,
                 page_size as i32,
                 enable_cuda_graph,
-                window_left.unwrap_or(-1),
+                window_left,
+                disable_split_kv,
                 out_data_type,
                 ws_float_ptr,
                 ws_float_size,
