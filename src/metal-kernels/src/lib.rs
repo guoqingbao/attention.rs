@@ -1592,11 +1592,12 @@ pub fn call_moe_gguf_gemm(
     let has_topk_weights = i32::from(topk_weights.is_some());
     let dummy_offset = 0;
     let name = match ty {
+        DType::F32 => "moe_gguf_gemv_float",
         DType::F16 => "moe_gguf_gemv_half",
         DType::BF16 => "moe_gguf_gemv_bfloat16",
         other => {
             return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F16, DType::BF16],
+                expected: vec![DType::F32, DType::F16, DType::BF16],
                 got: other,
             })
         }

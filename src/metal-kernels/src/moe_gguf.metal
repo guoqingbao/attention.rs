@@ -5,7 +5,7 @@
 // routes do not guarantee.
 //
 // Weight layout: [num_experts, N, K/qk * block_size_bytes] (packed GGUF)
-// Input layout:  [num_input_tokens, K] (half or bfloat16)
+// Input layout:  [num_input_tokens, K] (half, bfloat16 or float)
 // Output layout: [size_m, N] (float)
 //
 // Copyright (c) 2025, Guoqing Bao. All rights reserved.
@@ -828,6 +828,16 @@ template <typename T>
 // ============================================================
 
 // GEMV instantiations
+template [[host_name("moe_gguf_gemv_float")]] [[kernel]]
+void moe_gguf_gemv_kernel<float>(
+    device const float*, device const uint8_t*,
+    device const int*, device const int*, device const float*,
+    device float*,
+    constant int&, constant int&, constant int&,
+    constant int&, constant int&, constant int&,
+    constant int&, constant int&,
+    uint3, uint, uint);
+
 template [[host_name("moe_gguf_gemv_half")]] [[kernel]]
 void moe_gguf_gemv_kernel<half>(
     device const half*, device const uint8_t*,

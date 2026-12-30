@@ -13,7 +13,7 @@
 - ✅ **Native Flash Attention**: Flash-Attention-v2 style kernels supporting from SM70 to SM121 (V100 to Blackwell), with SM-specific Tensor Core optimizations and multiple KV cache quantization (FP8, Turboquant) modes.
 - ✅ **Paged Attention**: Memory-efficient KV caching with paged allocation. Supports CUDA and Metal.
 - ✅ **Chunked Prefill**: Optimized attention for long sequences, avoiding memory blowup.
-- ✅ **DeepSeek V4.1 Flash** on CUDA with GGUF or MXFP4 weights, Engram and optional DSpark-3. See [xInfer](https://github.com/guoqingbao/xinfer#deepseek41) for setup and memory settings.
+- ✅ **DeepSeek V4.1 Flash** on CUDA with GGUF or MXFP4 weights, Engram and optional DSpark-3. Metal supports single-device GGUF text inference with IQ1/IQ2 experts, IQ4_NL Engram and optional DSpark-3. See [xInfer](https://github.com/guoqingbao/xinfer#deepseek41) for setup and memory settings.
 - ✅ **Mixture of Experts (MoE)**: Fused MoE kernels for both prefill (WMMA) and decoding (GEMV), supporting standard and FP8 weights.
 - ✅ **Fused RoPE**: High-performance rotary position embeddings that fuse index selection and computation.
 - ✅ **FP8 Support**: Optimized FP8 matrix multiplication with optional CUTLASS integration (SM90+).
