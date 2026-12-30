@@ -35,10 +35,23 @@ pub struct Plan {
     pub cpu_expert_threads: Option<usize>,
     pub cpu_draft_threads: Option<usize>,
     pub vram_mib: Option<usize>,
+    pub engram_cache_mib: Option<usize>,
     pub prefill_rows: Option<usize>,
     pub uncached_single: bool,
 }
 impl Plan {
+    // The GPU directory and queued packet copies share one stream. Only
+    // the first rank runs Engram, independently of the KV layout.
+    pub fn engram_cache_bytes(&self) -> Result<usize> {
+        if self.parallelism != 1 || !self.local_layers.contains(&1) {
+            return Ok(0);
+        }
+        self.engram_cache_mib
+            .unwrap_or(500)
+            .checked_mul(MIB)
+            .context("Engram GPU cache size overflow")
+    }
+
     pub fn compact(&self, gguf: bool, draft: bool, budget: usize) -> bool {
         self.parallelism == 1
             && self.num_blocks > 32
@@ -1396,6 +1409,14 @@ impl Stage {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let auto = can_tile && cpu_draft::supported() && threads >= 32;
         let bytes: usize = strides.iter().map(|x| x.1).sum();
+        // Charge the cache before sizing KV, the drafter and expert slots.
+        let hot = o.engram_cache_bytes()?;
+        ensure!(
+            hot <= device_budget.saturating_sub(dev.device_bytes),
+            "CUDA {id} has insufficient model VRAM for the {} MiB Engram GPU cache",
+            hot / MIB
+        );
+        dev.enable_engram(hot)?;
         let free = device_budget
             .saturating_sub(dev.device_bytes)
             .min(dev.free()?.saturating_sub(1536 * MIB));
@@ -1446,21 +1467,13 @@ impl Stage {
             // the allowance scales down, preserving hot expert capacity.
             let available = free.saturating_sub(reserve).saturating_sub(scratch);
             let kv_budget = (device_budget / 20).div_ceil(256 * MIB) * (256 * MIB);
-            let hot = if ring {
-                (device_budget / 50).min(500 * MIB)
-            } else {
-                0
-            };
-            o.fit_context(
-                available.saturating_sub(hot).min(kv_budget),
-                ring,
-                w.draft.is_some(),
-            )?;
+            o.fit_context(available.min(kv_budget), ring, w.draft.is_some())?;
         }
         let (pool_bytes, draft_bytes) = o.kv_bytes(ring, w.draft.is_some());
         ensure!(
             free >= pool_bytes + draft_bytes + draft_weights + 6 * bytes,
-            "not enough VRAM for KV, weights and six expert slots"
+            "not enough VRAM for KV, weights, six expert slots and {} MiB of Engram GPU cache",
+            hot / MIB
         );
         eprintln!(
             "CUDA {id} KV for {} tokens: {} MiB target + {} MiB DSpark, compact={ring}",
@@ -1469,14 +1482,6 @@ impl Stage {
             draft_bytes / MIB
         );
         let pool = dev.alloc(pool_bytes, false)?;
-        // Keep a single stream owner. A hot packet never races an eviction
-        // on another stream, including between a prompt and DSpark replay.
-        if ring {
-            let spare = free
-                .saturating_sub(reserve + pool_bytes + draft_bytes)
-                .saturating_sub(scratch);
-            dev.enable_engram(spare.min(device_budget / 50).min(500 * MIB))?;
-        }
         let draft = if let Some(weights) = w.draft.as_deref() {
             ensure!(
                 start == 0 && end == 40,
@@ -2405,7 +2410,7 @@ mod runtime {
             if n == 0 {
                 return Ok(());
             }
-            let data = self.alloc(n * PACKET, false)?;
+            let data = self.alloc(bytes, false)?;
             *self.hot.get_mut() = Some(HotRows {
                 data,
                 slots: vec![None; n],
