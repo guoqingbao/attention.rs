@@ -445,7 +445,7 @@ pub fn mla_decode_plan(
         get_or_init_workspace(dev, enable_cuda_graph)?;
 
     if !enable_cuda_graph {
-        crate::workspace::wait_for_prefill_upload()?;
+        crate::workspace::wait_for_prefill_upload(true)?;
     }
     let mut plan_info = [0i64; 10];
     unsafe {
@@ -585,7 +585,7 @@ pub fn mla_prefill_plan(
     let (ws_float_ptr, ws_int_ptr, page_locked_ptr, page_locked_size) =
         get_or_init_workspace(dev, false)?;
 
-    crate::workspace::wait_for_prefill_upload()?;
+    crate::workspace::wait_for_prefill_upload(true)?;
     let mut plan_info = [0i64; 18];
     unsafe {
         kernels::ffi::flashinfer_mla_prefill_plan_wrapper(
@@ -606,7 +606,7 @@ pub fn mla_prefill_plan(
             *dev.cu_stream() as i64,
         );
     }
-    crate::workspace::record_prefill_upload(dev)?;
+    crate::workspace::record_prefill_upload(dev, true)?;
     Ok(plan_info.to_vec())
 }
 

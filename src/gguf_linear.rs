@@ -78,7 +78,15 @@ pub fn gguf_iq_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
 pub fn has_gguf_prefill(dtype: GgmlDType) -> bool {
     matches!(
         dtype,
-        GgmlDType::IQ3_S | GgmlDType::IQ2_S | GgmlDType::IQ3_XXS | GgmlDType::Q4K | GgmlDType::Q5K
+        GgmlDType::IQ1_S
+            | GgmlDType::IQ2_XXS
+            | GgmlDType::IQ2_XS
+            | GgmlDType::IQ1_M
+            | GgmlDType::IQ3_S
+            | GgmlDType::IQ2_S
+            | GgmlDType::IQ3_XXS
+            | GgmlDType::Q4K
+            | GgmlDType::Q5K
     )
 }
 
@@ -319,7 +327,13 @@ impl candle_core::CustomOp1 for GgufIqMatMul {
 /// hardware or cuBLASLt version requires a higher-precision fallback.
 #[cfg(feature = "cuda")]
 pub fn try_gguf_fp8_prefill(input: &Tensor, weight: &QTensor) -> Result<Option<Tensor>> {
-    if !has_gguf_prefill(weight.dtype()) || !input.device().same_device(&weight.device()) {
+    // IQ1 currently has a half-precision unpacker only.
+    if matches!(
+        weight.dtype(),
+        GgmlDType::IQ1_S | GgmlDType::IQ1_M | GgmlDType::IQ2_XXS | GgmlDType::IQ2_XS
+    ) || !has_gguf_prefill(weight.dtype())
+        || !input.device().same_device(&weight.device())
+    {
         return Ok(None);
     }
     let (size_n, size_k) = weight.shape().dims2()?;

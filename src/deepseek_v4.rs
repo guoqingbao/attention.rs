@@ -2,6 +2,9 @@
 //! Indexer, sparse attention, and FP8 quantization helpers.
 
 #[cfg(feature = "cuda")]
+pub mod decoder;
+
+#[cfg(feature = "cuda")]
 use crate::kernels;
 #[cfg(feature = "cuda")]
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;

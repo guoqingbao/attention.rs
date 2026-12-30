@@ -110,6 +110,23 @@ __device__ __forceinline__ void unpack_k_block(nv_bfloat16* dst, const Block* bl
 }
 #endif
 
+// One warp expands one IQ1 superblock directly into the WMMA B tile.
+template<class T, class Block>
+__device__ __forceinline__ void unpack_iq1(T *dst, const Block &b) {
+    const int lane = threadIdx.x;
+    float scale;
+    const int2 v = iq1_unpack8(b, lane, scale);
+    T values[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int word = i < 4 ? v.x : v.y;
+        values[i] = T(scale * int8_t(word >> (8 * (i % 4))));
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        dst[8 * lane + i] = values[i];
+}
+
 // --- GGUF Dequantization Function (Warp-level) ---
 /**
  * @brief Dequantizes a single GGUF block using one warp (32 threads).
@@ -182,6 +199,28 @@ __forceinline__ __device__ void dequantize_block_warp(
             dequantize_block_iq4_xs<T>(quant_in, dequant_out);
             break;
         }
+        case 10:
+            unpack_iq1(dequant_out, *reinterpret_cast<const block_iq1_s *>(quant_in));
+            break;
+        case 11: {
+            const auto &b = *reinterpret_cast<const block_iq4_nl *>(quant_in);
+            const int j = threadIdx.x;
+            const int q = (b.qs[j % 16] >> (4 * (j / 16))) & 15;
+            dequant_out[j] = T(__half2float(b.d) * kvalues_iq4nl_cu[q]);
+            break;
+        }
+        case 12:
+        case 13: {
+            float v[8];
+            if (gguf_dtype == 12) gguf_iq_values8<12>(quant_in, 0, threadIdx.x, v);
+            else gguf_iq_values8<13>(quant_in, 0, threadIdx.x, v);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dequant_out[8 * threadIdx.x + j] = T(v[j]);
+            break;
+        }
+        case 14:
+            unpack_iq1(dequant_out, *reinterpret_cast<const block_iq1_m *>(quant_in));
+            break;
         default:
             break;
     }
@@ -446,6 +485,11 @@ static void launch_prefill(
         LAUNCH(7, QK_IQ2_XS, block_iq2_xs, 32)
         LAUNCH(8, QK_IQ3_XXS, block_iq3_xxs, 32)
         LAUNCH(9, QK_IQ4_XS, block_iq4_xs, 32)
+        LAUNCH(10, QK_IQ1_S, block_iq1_s, 32)
+        LAUNCH(11, QK_IQ4_NL, block_iq4_nl, 32)
+        LAUNCH(12, QK_IQ3_S, block_iq3_s, 32)
+        LAUNCH(13, QK_IQ2_S, block_iq2_s, 32)
+        LAUNCH(14, QK_IQ1_M, block_iq1_m, 32)
     }
 #undef LAUNCH
 }
