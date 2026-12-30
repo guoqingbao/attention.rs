@@ -46,6 +46,8 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/gguf_gemm.cu");
     println!("cargo:rerun-if-changed=src/gguf_gemm_multi.cu");
     println!("cargo:rerun-if-changed=src/moe_gguf_small_m.cu");
+    println!("cargo:rerun-if-changed=src/deepseek41.cu");
+    println!("cargo:rerun-if-changed=src/deepseek41_prefill.cuh");
     println!("cargo:rerun-if-changed=src/moe_wmma_gguf.cu");
     println!("cargo:rerun-if-changed=src/gpu_sampling.cuh");
     println!("cargo:rerun-if-changed=src/gpu_sampling.cu");
@@ -127,7 +129,13 @@ fn main() -> Result<()> {
 
     let mut builder = KernelBuilder::new()
         .source_dir("src")
-        .watch(["src/attention/dtype_fp8.cuh"])
+        // CudaForge also hashes watched headers for its object cache.
+        // Cargo's rerun-if-changed alone can reuse a stale CUDA object.
+        .watch([
+            "src/attention/dtype_fp8.cuh",
+            "src/gguf/gguf.cuh",
+            "src/deepseek41_prefill.cuh",
+        ])
         .nvcc_thread_patterns(&["flash_api", "flash_decode", "cutlass", "flashinfer"], 2)
         .arg("--expt-relaxed-constexpr")
         .arg("-O3");

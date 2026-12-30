@@ -740,7 +740,16 @@ __device__ __forceinline__ void gguf_unpack8(
     const void *weights, size_t block, int lane, float (&v)[8]) {
     const int group = lane / 4;
     const int part = lane % 4;
-    if constexpr (Type == 15) {
+    if constexpr (Type == 10 || Type == 14) {
+        using B = std::conditional_t<Type == 10, block_iq1_s, block_iq1_m>;
+        float scale;
+        const int2 grid = iq1_unpack8(static_cast<const B*>(weights)[block], lane, scale);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = scale * int8_t(grid.x >> (8 * i));
+            v[i + 4] = scale * int8_t(grid.y >> (8 * i));
+        }
+    } else if constexpr (Type == 15) {
         const auto& b = static_cast<const Iq3Tile*>(weights)[block];
         const auto* qs = reinterpret_cast<const uint32_t*>(&b.groups[group]);
         const float d = b.d * b.scale[group];
@@ -765,49 +774,16 @@ __device__ __forceinline__ void gguf_unpack8(
             v[i] = d * q - offset;
         }
     } else {
-        float d;
-        uint32_t lo, hi, signs;
-        if constexpr (Type == 12) {
-            const auto &b = static_cast<const block_iq3_s *>(weights)[block];
-            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
-            const unsigned high = b.qh[group] >> (2 * part);
-            lo = iq3s_grid_cu[(pair & 255) | ((high & 1) << 8)];
-            hi = iq3s_grid_cu[(pair >> 8) | ((high & 2) << 7)];
-            signs = b.signs[lane];
-            d = __half2float(b.d) * (2 * ((b.scales[group/2] >> (4 * (group & 1))) & 15) + 1);
-        } else if constexpr (Type == 8) {
-            const auto &b = static_cast<const block_iq3_xxs *>(weights)[block];
-            const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
-            lo = iq3xxs_grid_cu[pair & 255];
-            hi = iq3xxs_grid_cu[pair >> 8];
-            const uint32_t aux = get_int_from_uint8(b.qs + 64, group);
-            signs = ksigns_iq2xs_cu[(aux >> (7 * part)) & 127];
-            d = __half2float(b.d) * (0.25f + (aux >> 28) * 0.5f);
-        } else {
-            static_assert(Type == 13);
-            const auto &b = static_cast<const block_iq2_s *>(weights)[block];
-            const uint64_t grid = iq2s_grid_cu[b.qs[lane] | ((b.qh[group] << (8 - 2 * part)) & 768)];
-            lo = grid;
-            hi = grid >> 32;
-            signs = b.qs[32 + lane];
-            d = __half2float(b.d) * (0.125f + 0.25f * ((b.scales[group] >> (4 * (part/2))) & 15));
-        }
-        int32_t a = iq_signed4(lo, signs);
-        int32_t b = iq_signed4(hi, signs >> 4);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[i] = d * int8_t(a >> (8 * i));
-            v[4+i] = d * int8_t(b >> (8 * i));
-        }
+        gguf_iq_values8<Type>(weights, block, lane, v);
     }
 }
 
 template<int Type>
-__global__ void gguf_unpack_f16(const void *weights, uint4 *out, size_t blocks) {
+__global__ void gguf_unpack_f16(const void *weights, uint4 *out, size_t blocks, const uint32_t *slot) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i / 32 >= blocks) return;
     float v[8];
-    gguf_unpack8<Type>(weights, i / 32, i % 32, v);
+    gguf_unpack8<Type>(weights, i / 32 + (slot ? *slot * blocks : 0), i % 32, v);
     uint4 result;
     #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -815,16 +791,22 @@ __global__ void gguf_unpack_f16(const void *weights, uint4 *out, size_t blocks) 
     out[i] = result;
 }
 
-extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t elements,
+// A device slot lets a resident or newly staged expert be unpacked
+// without synchronizing the cache map back to the host.
+extern "C" int gguf_unpack_expert_cuda(const void *weights, const uint32_t *slot, void *output, size_t elements,
                                      int type, cudaStream_t stream) {
     const size_t blocks = elements / 256;
     if (elements % 256 || !blocks) return cudaErrorInvalidValue;
     const size_t grid = (blocks + 3) / 4;
     switch (type) {
-#define UNPACK(t) case t: gguf_unpack_f16<t><<<grid, 128, 0, stream>>>(weights, static_cast<uint4 *>(output), blocks); break
+#define UNPACK(t) case t: gguf_unpack_f16<t><<<grid, 128, 0, stream>>>(weights, static_cast<uint4 *>(output), blocks, slot); break
         UNPACK(1);
         UNPACK(4);
+        UNPACK(6);
+        UNPACK(7);
         UNPACK(8);
+        UNPACK(10);
+        UNPACK(14);
         UNPACK(12);
         UNPACK(13);
         UNPACK(15);
@@ -832,6 +814,11 @@ extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t el
         default: return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
+}
+
+extern "C" int gguf_unpack_f16_cuda(const void *weights, void *output, size_t elements,
+                                     int type, cudaStream_t stream) {
+    return gguf_unpack_expert_cuda(weights, nullptr, output, elements, type, stream);
 }
 
 // Optional E4M3 prefill. Both scales stay on device. Weight bounds come from

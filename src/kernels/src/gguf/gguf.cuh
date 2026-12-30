@@ -1233,7 +1233,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
 
-static __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
+static __device__ __forceinline__ void quantize_q8_1_row(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
     const int ix = blockDim.x*blockIdx.x + threadIdx.x;
     if (ix >= kx_padded) {
         return;
@@ -1261,6 +1261,10 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
     }
     reinterpret_cast<half&>(y[ib].ds.x) = d;
     reinterpret_cast<half&>(y[ib].ds.y) = sum;
+}
+
+static __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
+    quantize_q8_1_row(x, vy, kx, kx_padded);
 }
 
 template<typename dst_t>
@@ -2460,51 +2464,78 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     return sum * (d * __low2float(bq8_1[iqs].ds));
 }
 
+// The grid contains 0,1,2 in packed nibbles. Build signed bytes for
+// 8 * (grid - 1 +/- 1/8) without any carries between bytes. The offset
+// is already included here, so adding delta * sum(q8) again is incorrect.
+// Eight reconstructed signed bytes, scaled by eight. The high nibble
+// of each byte in the packed grid supplies positions 4 through 7.
+static __device__ __forceinline__ int2 iq1_bytes(int index, bool negative) {
+    const uint32_t grid = (uint32_t)iq1s_grid_cu[index];
+    const uint32_t bias = negative ? 0x77777777u : 0x79797979u;
+    return make_int2((((grid & 0x0f0f0f0fu) << 3) + bias) ^ 0x80808080u,
+                     (((grid & 0xf0f0f0f0u) >> 1) + bias) ^ 0x80808080u);
+}
+
+static __device__ __forceinline__ int2 iq1_unpack8(const block_iq1_s &b, int lane, float &scale) {
+    const uint16_t h = b.qh[lane / 4];
+    scale = __half2float(b.d) * (0.125f * (2 * ((h >> 12) & 7) + 1));
+    return iq1_bytes(b.qs[lane] | (((h >> (3 * (lane % 4))) & 7) << 8), h & 0x8000);
+}
+
+static __device__ __forceinline__ int2 iq1_unpack8(const block_iq1_m &b, int lane, float &scale) {
+    // Each 16-weight group has a distinct multiplier. The top nibbles
+    // of the four scale words together encode the FP16 superblock scale.
+    const uint16_t *sc = reinterpret_cast<const uint16_t *>(b.scales);
+    const uint16_t bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0xf0) |
+                          ((sc[2] >> 4) & 0xf00) | (sc[3] & 0xf000);
+    const int group = lane / 2;
+    const int mul = 2 * ((sc[group / 4] >> (3 * (group % 4))) & 7) + 1;
+    scale = __half2float(__ushort_as_half(bits)) * (0.125f * mul);
+    const int h = b.qh[group] >> (4 * (lane % 2));
+    return iq1_bytes(b.qs[lane] | ((h & 7) << 8), h & 8);
+}
+
+static __device__ __forceinline__ int iq1_dot8(int index, bool negative, const int8_t *q, int acc) {
+    const int2 v = iq1_bytes(index, negative);
+    acc = ggml_cuda_dp4a(v.x, get_int_from_int8_aligned(q, 0), acc);
+    return ggml_cuda_dp4a(v.y, get_int_from_int8_aligned(q, 1), acc);
+}
+
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
     const block_iq1_s* bq = (const block_iq1_s*)vbq;
-    const int8_t* q8 = bq8_1[iqs].qs;
-    const uint16_t qh = bq->qh[iqs];
-    const float d = __half2float(bq->d) * (2.0f * ((qh >> 12) & 7) + 1.0f);
-    const float delta = qh & 0x8000 ? -1.125f : -0.875f;
-    float sum = 0.0f;
+    const uint16_t h = bq->qh[iqs];
+    int sum = 0;
+    #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t grid = (uint32_t)iq1s_grid_cu[
-            bq->qs[4 * iqs + l] | (((qh >> (3 * l)) & 7) << 8)];
-        const uint8_t* g = (const uint8_t*)&grid;
-        for (int j = 0; j < 4; ++j) {
-            sum += ((float)(g[j] & 0xf) + delta) * (float)q8[8 * l + j];
-            sum += ((float)(g[j] >> 4) + delta) * (float)q8[8 * l + 4 + j];
-        }
+        const int index = bq->qs[4 * iqs + l] | (((h >> (3 * l)) & 7) << 8);
+        sum = iq1_dot8(index, h & 0x8000, bq8_1[iqs].qs + 8 * l, sum);
     }
-    const float2 ds = __half22float2(bq8_1[iqs].ds);
-    return d * (ds.x * sum + ds.y * delta);
+    return sum * (2 * ((h >> 12) & 7) + 1) *
+        (0.125f * __half2float(bq->d) * __low2float(bq8_1[iqs].ds));
 }
 
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
     const block_iq1_m* bq = (const block_iq1_m*)vbq;
-    const int8_t* q8 = bq8_1[iqs].qs;
     const uint16_t* sc = (const uint16_t*)bq->scales;
     const uint16_t scale_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
         ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
-    const float base_d = __half2float(*((const half*)&scale_bits));
-    float sum = 0.0f;
-    for (int l = 0; l < 4; ++l) {
-        const int ib16 = 2 * iqs + l / 2;
-        const float scale =
-            (2.0f * ((sc[ib16 / 4] >> (3 * (ib16 % 4))) & 7) + 1.0f);
-        const uint8_t qh = bq->qh[2 * iqs + l / 2];
-        const float delta = qh & (0x08 << (4 * (l % 2))) ? -1.125f : -0.875f;
-        const uint32_t grid = (uint32_t)iq1s_grid_cu[
-            bq->qs[4 * iqs + l] | (((qh >> (4 * (l % 2))) & 7) << 8)];
-        const uint8_t* g = (const uint8_t*)&grid;
-        for (int j = 0; j < 4; ++j) {
-            sum += scale * ((float)(g[j] & 0xf) + delta) * (float)q8[8 * l + j];
-            sum += scale * ((float)(g[j] >> 4) + delta) * (float)q8[8 * l + 4 + j];
+    int sum = 0;
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const int ib = 2 * iqs + part;
+        const int scale = 2 * ((sc[ib / 4] >> (3 * (ib % 4))) & 7) + 1;
+        int dot = 0;
+        #pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int h = bq->qh[ib] >> (4 * l);
+            const int index = bq->qs[2 * ib + l] | ((h & 7) << 8);
+            dot = iq1_dot8(index, h & 8, bq8_1[iqs].qs + 16 * part + 8 * l, dot);
         }
+        sum += scale * dot;
     }
-    return sum * base_d * __low2float(bq8_1[iqs].ds);
+    return sum * (0.125f * __half2float(__ushort_as_half(scale_bits)) * __low2float(bq8_1[iqs].ds));
 }
 
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
@@ -2531,24 +2562,14 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
     const float db = d * (0.5f + (float)(aux32_1 >> 28)) * 0.25f;
 
-    float sum = 0.0f;
-    const float d8 = __low2float(bq8_1[iqs].ds);
-    const int8_t * q8 = bq8_1[iqs].qs;
-
+    int sum = 0;
+    #pragma unroll
     for (int l = 0; l < 4; l++) {
-        const uint8_t grid_idx = (aux32_0 >> (8*l)) & 0xFF;
-        const uint64_t grid = iq2xxs_grid_cu[grid_idx];
-        const uint8_t * gv = (const uint8_t *)&grid;
+        const uint64_t grid = iq2xxs_grid_cu[(aux32_0 >> (8*l)) & 0xFF];
         const uint8_t signs = ksigns_iq2xs_cu[(aux32_1 >> (7*l)) & 0x7F];
-
-        for (int j = 0; j < 8; j++) {
-            float val = db * (float)gv[j];
-            if (signs & kmask_iq2xs_cu[j]) val = -val;
-            sum += val * (float)q8[8*l + j] * d8;
-        }
+        sum = iq_dot8(grid, grid >> 32, signs, bq8_1[iqs].qs + 8*l, sum);
     }
-
-    return sum;
+    return sum * db * __low2float(bq8_1[iqs].ds);
 }
 
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
@@ -2629,4 +2650,63 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     }
 
     return sum;
+}
+
+// Expand eight contiguous magnitudes and their sign mask. Used by both
+// the shared-memory MoE tiles and the one-expert FP16 GEMM workspace.
+template<int Type>
+static __device__ __forceinline__ void gguf_iq_values8(
+    const void *weights, size_t block, int lane, float (&v)[8]) {
+    const int group = lane / 4;
+    const int part = lane % 4;
+    float d;
+    uint32_t lo, hi, signs;
+    if constexpr (Type == 6) {
+        const auto &b = static_cast<const block_iq2_xxs *>(weights)[block];
+        const auto *q = b.qs + group * 4;
+        const uint64_t grid = iq2xxs_grid_cu[reinterpret_cast<const uint8_t *>(q)[part]];
+        const uint32_t aux = uint32_t(q[2]) | (uint32_t(q[3]) << 16);
+        lo = grid;
+        hi = grid >> 32;
+        signs = ksigns_iq2xs_cu[(aux >> (7 * part)) & 127];
+        d = __half2float(b.d) * (0.125f + (aux >> 28) * 0.25f);
+    } else if constexpr (Type == 7) {
+        const auto &b = static_cast<const block_iq2_xs *>(weights)[block];
+        const uint64_t grid = iq2xs_grid_cu[b.qs[lane] & 511];
+        lo = grid;
+        hi = grid >> 32;
+        signs = ksigns_iq2xs_cu[b.qs[lane] >> 9];
+        d = __half2float(b.d) * (0.125f + 0.25f * ((b.scales[group] >> (4 * (part/2))) & 15));
+    } else if constexpr (Type == 12) {
+        const auto &b = static_cast<const block_iq3_s *>(weights)[block];
+        const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+        const unsigned high = b.qh[group] >> (2 * part);
+        lo = iq3s_grid_cu[(pair & 255) | ((high & 1) << 8)];
+        hi = iq3s_grid_cu[(pair >> 8) | ((high & 2) << 7)];
+        signs = b.signs[lane];
+        d = __half2float(b.d) * (2 * ((b.scales[group/2] >> (4 * (group & 1))) & 15) + 1);
+    } else if constexpr (Type == 8) {
+        const auto &b = static_cast<const block_iq3_xxs *>(weights)[block];
+        const uint16_t pair = reinterpret_cast<const uint16_t *>(b.qs)[lane];
+        lo = iq3xxs_grid_cu[pair & 255];
+        hi = iq3xxs_grid_cu[pair >> 8];
+        const uint32_t aux = get_int_from_uint8(b.qs + 64, group);
+        signs = ksigns_iq2xs_cu[(aux >> (7 * part)) & 127];
+        d = __half2float(b.d) * (0.25f + (aux >> 28) * 0.5f);
+    } else {
+        static_assert(Type == 13);
+        const auto &b = static_cast<const block_iq2_s *>(weights)[block];
+        const uint64_t grid = iq2s_grid_cu[b.qs[lane] | ((b.qh[group] << (8 - 2 * part)) & 768)];
+        lo = grid;
+        hi = grid >> 32;
+        signs = b.qs[32 + lane];
+        d = __half2float(b.d) * (0.125f + 0.25f * ((b.scales[group] >> (4 * (part/2))) & 15));
+    }
+    int32_t a = iq_signed4(lo, signs);
+    int32_t b = iq_signed4(hi, signs >> 4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = d * int8_t(a >> (8 * i));
+        v[4+i] = d * int8_t(b >> (8 * i));
+    }
 }

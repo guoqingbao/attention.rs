@@ -13,7 +13,7 @@ __global__ void expert_lru_ensure_kernel(
     const uint32_t* __restrict__ ids, int n,
     uint32_t* __restrict__ slot_of, uint32_t* __restrict__ expert_of,
     uint32_t* __restrict__ last_used, uint32_t* __restrict__ tick_ptr,
-    int num_slots,
+    int num_slots, int resident,
     uint32_t* __restrict__ out_ids,
     uint32_t* __restrict__ miss_expert, uint32_t* __restrict__ miss_slot,
     uint32_t* __restrict__ miss_count, unsigned long long* __restrict__ stats) {
@@ -31,11 +31,25 @@ __global__ void expert_lru_ensure_kernel(
   const uint32_t tick = s_tick;
 
   // Pass 1: every resident expert of this call is marked used, so no victim is needed now.
+  bool missing = false;
   for (int i = tid; i < n; i += blockDim.x) {
     const uint32_t s = slot_of[ids[i]];
-    if (s != EXPERT_EMPTY) last_used[s] = tick;
+    if (s != EXPERT_EMPTY) {
+      last_used[s] = tick;
+      out_ids[i] = s;
+    } else {
+      missing = true;
+    }
   }
-  __syncthreads();
+  // Verification often hits on every row. Avoid a serialized lookup
+  // and block barrier for every route in that case.
+  if (!__syncthreads_or(missing)) {
+    if (!tid) {
+      *miss_count = 0;
+      stats[0] += n;
+    }
+    return;
+  }
 
   // Pass 2: assign slots to misses in order; duplicates become hits once assigned.
   for (int i = 0; i < n; ++i) {
@@ -45,7 +59,7 @@ __global__ void expert_lru_ensure_kernel(
     if (!need) continue;
     uint32_t best = 0xFFFFFFFFu;
     int best_idx = -1;
-    for (int s = tid; s < num_slots; s += blockDim.x) {
+    for (int s = tid + resident; s < num_slots; s += blockDim.x) {
       const uint32_t u = last_used[s];
       if (u < tick && u < best) { best = u; best_idx = s; }
     }
@@ -68,7 +82,7 @@ __global__ void expert_lru_ensure_kernel(
       slot_of[e] = v;
       last_used[v] = tick;
       if (s_misses < (uint32_t)num_slots) {
-        miss_expert[s_misses] = e;
+        miss_expert[s_misses] = e - resident;
         miss_slot[s_misses] = v;
         s_misses++;
       }
@@ -96,23 +110,25 @@ __global__ void expert_gather_banks_kernel(
     GatherBanks banks, const uint32_t* __restrict__ miss_expert,
     const uint32_t* __restrict__ miss_slot, const uint32_t* __restrict__ miss_count,
     unsigned long long chunk_bytes) {
-  const uint32_t m = blockIdx.y;
-  if (m >= *miss_count) return;
+  const uint32_t misses = *miss_count;
+  if (blockIdx.y >= misses) return;
   const int b = blockIdx.z;
   const unsigned long long eb = banks.expert_bytes[b];
   const unsigned long long begin = (unsigned long long)blockIdx.x * chunk_bytes;
   if (begin >= eb) return;
   const unsigned long long end = begin + chunk_bytes < eb ? begin + chunk_bytes : eb;
-  const uint8_t* src = banks.src[b] + (unsigned long long)miss_expert[m] * eb;
-  uint8_t* dst = banks.dst[b] + (unsigned long long)miss_slot[m] * eb;
-  const bool vec = ((eb | (uintptr_t)banks.src[b] | (uintptr_t)banks.dst[b]) & 15) == 0;
-  if (vec) {
-    const uint4* s4 = reinterpret_cast<const uint4*>(src + begin);
-    uint4* d4 = reinterpret_cast<uint4*>(dst + begin);
-    const unsigned long long n4 = (end - begin) / 16;
-    for (unsigned long long i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
-  } else {
-    for (unsigned long long i = begin + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+  for (uint32_t m = blockIdx.y; m < misses; m += gridDim.y) {
+    const uint8_t* src = banks.src[b] + (unsigned long long)miss_expert[m] * eb;
+    uint8_t* dst = banks.dst[b] + (unsigned long long)miss_slot[m] * eb;
+    const bool vec = ((eb | (uintptr_t)banks.src[b] | (uintptr_t)banks.dst[b]) & 15) == 0;
+    if (vec) {
+      const uint4* s4 = reinterpret_cast<const uint4*>(src + begin);
+      uint4* d4 = reinterpret_cast<uint4*>(dst + begin);
+      const unsigned long long n4 = (end - begin) / 16;
+      for (unsigned long long i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+      for (unsigned long long i = begin + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+    }
   }
 }
 
@@ -122,7 +138,19 @@ extern "C" void expert_lru_ensure(
     uint32_t* miss_expert, uint32_t* miss_slot, uint32_t* miss_count,
     unsigned long long* stats, int64_t stream) {
   expert_lru_ensure_kernel<<<1, LRU_THREADS, 0, (cudaStream_t)stream>>>(
-      ids, n, slot_of, expert_of, last_used, tick, num_slots, out_ids, miss_expert,
+      ids, n, slot_of, expert_of, last_used, tick, num_slots, 0, out_ids, miss_expert,
+      miss_slot, miss_count, stats);
+}
+
+// Slots [0, resident) stay on the GPU. The host banks begin at expert
+// resident. Callers seed both lookup tables and keep at least n dynamic slots.
+extern "C" void expert_lru_ensure_partial(
+    const uint32_t* ids, int n, uint32_t* slot_of, uint32_t* expert_of,
+    uint32_t* last_used, uint32_t* tick, int num_slots, int resident, uint32_t* out_ids,
+    uint32_t* miss_expert, uint32_t* miss_slot, uint32_t* miss_count,
+    unsigned long long* stats, int64_t stream) {
+  expert_lru_ensure_kernel<<<1, LRU_THREADS, 0, (cudaStream_t)stream>>>(
+      ids, n, slot_of, expert_of, last_used, tick, num_slots, resident, out_ids, miss_expert,
       miss_slot, miss_count, stats);
 }
 
@@ -141,7 +169,9 @@ extern "C" void expert_gather_banks(
   }
   const unsigned long long chunk = 64 * 1024;
   const unsigned int chunks = (unsigned int)((max_eb + chunk - 1) / chunk);
-  const dim3 grid(chunks, max_misses, num_banks);
+  // Bound the all-hit launch. The grid strides over any additional
+  // misses, retaining full coverage when every requested expert is cold.
+  const dim3 grid(chunks, max_misses < 4 ? max_misses : 4, num_banks);
   expert_gather_banks_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
       banks, miss_expert, miss_slot, miss_count, chunk);
 }

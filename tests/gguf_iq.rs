@@ -142,3 +142,120 @@ fn k_quant_prefill_preserves_scales_minima_and_high_bits() -> Result<()> {
     }
     Ok(())
 }
+
+// The first IQ1 codeword is all -1. Q8_1 sums are deliberately nonzero
+// so applying the IQ1 offset a second time produces a large, visible error.
+#[test]
+fn iq1_offset_is_applied_once() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for ty in [GgmlDType::IQ1_S, GgmlDType::IQ1_M] {
+        let mut raw = vec![0u8; ty.type_size() * 2];
+        let scale = half::f16::from_f32(1.0 / 16.).to_bits();
+        for (row, b) in raw.chunks_exact_mut(ty.type_size()).enumerate() {
+            if ty == GgmlDType::IQ1_S {
+                b[..2].copy_from_slice(&scale.to_le_bytes());
+                for group in 0..8 {
+                    b[35 + 2 * group] = (row as u8) << 7;
+                }
+            } else {
+                b[32..48].fill(if row == 1 { 0x88 } else { 0 });
+                for i in 0..4 {
+                    b[49 + 2 * i] = (((scale >> (4 * i)) & 15) << 4) as u8;
+                }
+            }
+        }
+        let w = qtensor_from_ggml(ty, &raw, vec![2, 256], &dev)?;
+        let x = Tensor::full(127f32 / 128., (1, 256), &dev)?.contiguous()?;
+        let y = gguf_prefill(&x, &w)?.flatten_all()?.to_vec1::<f32>()?;
+        for (got, weight) in y.iter().zip([-0.875, -1.125]) {
+            assert!(
+                (got - 256. * (127. / 128.) * weight / 16.).abs() < 1e-4,
+                "{ty:?}: {got}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn iq_grouped_moe_prefill_gate_and_down() -> Result<()> {
+    use attention_rs::moe::moe_gemm_gguf;
+    use candle_core::DType;
+    let dev = Device::new_cuda(0)?;
+    let (tokens, topk, experts, n, k) = (49usize, 2usize, 4usize, 48usize, 768usize);
+    let count = tokens * topk;
+    // One empty expert, a short segment, a partial output tile and odd block strides.
+    let expert = |i: u32| {
+        if i % 2 == 0 {
+            0
+        } else if i % 13 == 0 {
+            2
+        } else {
+            3
+        }
+    };
+    let mut order: Vec<u32> = (0..count as u32).collect();
+    order.sort_by_key(|&id| expert(id));
+    let ids = Tensor::from_vec(
+        order.iter().map(|&id| expert(id) as u32).collect(),
+        count,
+        &dev,
+    )?;
+    let sorted = Tensor::from_vec(order, count, &dev)?;
+    for ty in [
+        GgmlDType::IQ1_S,
+        GgmlDType::IQ1_M,
+        GgmlDType::IQ2_XXS,
+        GgmlDType::IQ2_XS,
+        GgmlDType::IQ2_S,
+        GgmlDType::IQ3_S,
+        GgmlDType::IQ4_NL,
+    ] {
+        let mut bytes = vec![0u8; experts * n * k / ty.block_size() * ty.type_size()];
+        for (index, b) in bytes.chunks_exact_mut(ty.type_size()).enumerate() {
+            for (j, x) in b.iter_mut().enumerate() {
+                *x = (index * 67 + j * 149 + index * j) as u8;
+            }
+            let scale = half::f16::from_f32((1 + index % 5) as f32 / 1024.).to_bits();
+            if ty != GgmlDType::IQ1_M {
+                b[..2].copy_from_slice(&scale.to_le_bytes());
+            } else {
+                for i in 0..4 {
+                    b[49 + 2 * i] = (b[49 + 2 * i] & 15) | (((scale >> (4 * i)) as u8 & 15) << 4);
+                }
+            }
+        }
+        // The dense path unpacks the same superblocks for a cuBLAS GEMM.
+        let dense = qtensor_from_ggml(ty, &bytes, vec![experts * n, k], &dev)?;
+        let input = Tensor::eye(k, DType::F32, &dev)?;
+        let expected = attention_rs::gguf_linear::gguf_matmul(&input, &dense)?;
+        let got = gguf_prefill(&input, &dense)?;
+        let err = (&got - &expected)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let norm = expected.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        assert!(err < 1e-6 * norm, "{ty:?} dense prefill mismatch");
+        let w = qtensor_from_ggml(ty, &bytes, vec![experts, n, k], &dev)?;
+        for down in [false, true] {
+            let m = if down { count } else { tokens };
+            let x = Tensor::from_vec(
+                (0..m * k)
+                    .map(|i| ((i * 73 % 255) as f32 - 127.) / 128.)
+                    .collect(),
+                (m, k),
+                &dev,
+            )?;
+            let scales = down
+                .then(|| Tensor::full(0.5f32, (tokens, topk), &dev))
+                .transpose()?;
+            for dt in [DType::F16, DType::BF16] {
+                let run =
+                    |prefill| moe_gemm_gguf(&x, &w, &scales, &sorted, &ids, topk, prefill, dt);
+                let reference = run(false)?;
+                let y = run(true)?;
+                let norm = reference.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                let err = ((&y - &reference)?.sqr()?.sum_all()?.to_scalar::<f32>()? / norm).sqrt();
+                assert!(err < 0.01, "{ty:?} {dt:?} down={down} relative RMS {err}");
+            }
+        }
+    }
+    Ok(())
+}

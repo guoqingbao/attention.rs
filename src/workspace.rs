@@ -7,7 +7,7 @@
 //! # Workspace Layout (when `flashinfer` feature is enabled)
 //!
 //! ```text
-//! FLASHINFER FLOAT BUFFER (512 MiB total):
+//! Full MLA / scratch workspace (512 MiB). Standard attention allocates only the plan region.
 //! ┌─────────────────────────────────────────────────────────────────┐
 //! │  FlashInfer Plan Float (256 MiB)  │  FlashInfer Scratch (256 MiB)
 //! │  [0..256 MiB)                     │  [256 MiB..512 MiB)        │
@@ -62,9 +62,38 @@ pub const GEMM_SCRATCH_FLOAT_OFFSET: usize = FLASHINFER_PLAN_FLOAT_SIZE;
 /// Size of the GEMM scratch region (used by CUTLASS operations).
 pub const GEMM_SCRATCH_FLOAT_SIZE: usize = 256 * 1024 * 1024;
 
-/// Fallback workspace size when flashinfer is disabled.
+/// Dedicated CUTLASS buffer, independent of the attention backend.
 #[cfg(feature = "cuda")]
 pub const CUTLASS_WORKSPACE_FALLBACK_SIZE: usize = 512 * 1024 * 1024;
+
+/// Device bytes for the selected kernels. Planning never initializes CUDA.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendWorkspace {
+    pub flashinfer: usize,
+    pub cutlass: usize,
+}
+
+impl BackendWorkspace {
+    pub fn planned(flashinfer: bool, mla: bool, cutlass: bool) -> Self {
+        Self {
+            flashinfer: if cfg!(feature = "flashinfer") && flashinfer {
+                WORKSPACE_INT_SIZE
+                    + if mla {
+                        WORKSPACE_FLOAT_SIZE
+                    } else {
+                        FLASHINFER_PLAN_FLOAT_SIZE
+                    }
+            } else {
+                0
+            },
+            cutlass: if cfg!(feature = "cutlass") && cutlass {
+                CUTLASS_WORKSPACE_FALLBACK_SIZE
+            } else {
+                0
+            },
+        }
+    }
+}
 
 /// Describes a region within a workspace buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,8 +231,9 @@ mod cuda {
     /// Call after acquiring the eager workspace, before writing a new plan.
     /// Graph plans have separate storage. Per-layer runs only read device data.
     #[cfg(feature = "flashinfer")]
-    pub(crate) fn wait_for_prefill_upload() -> Result<()> {
-        WORKSPACE.with_borrow_mut(|ws| {
+    pub(crate) fn wait_for_prefill_upload(full: bool) -> Result<()> {
+        let slot = if full { &FULL_WORKSPACE } else { &WORKSPACE };
+        slot.with_borrow_mut(|ws| {
             if let Some(upload) = ws.as_mut().and_then(|w| w.pinned_host.upload.as_mut()) {
                 upload.wait()?;
             }
@@ -212,8 +242,12 @@ mod cuda {
     }
 
     #[cfg(feature = "flashinfer")]
-    pub(crate) fn record_prefill_upload(dev: &candle_core::cuda_backend::CudaDevice) -> Result<()> {
-        WORKSPACE.with_borrow_mut(|ws| {
+    pub(crate) fn record_prefill_upload(
+        dev: &candle_core::cuda_backend::CudaDevice,
+        full: bool,
+    ) -> Result<()> {
+        let slot = if full { &FULL_WORKSPACE } else { &WORKSPACE };
+        slot.with_borrow_mut(|ws| {
             let workspace = ws
                 .as_mut()
                 .ok_or_else(|| candle_core::Error::msg("Missing FlashInfer prefill workspace"))?;
@@ -266,7 +300,7 @@ mod cuda {
             assert!(pending);
             assert_eq!(*first.get_or_insert(event), event);
         }
-        wait_for_prefill_upload()?;
+        wait_for_prefill_upload(false)?;
         assert_eq!(state(), first.map(|e| (e, false)));
         Ok(())
     }
@@ -324,6 +358,13 @@ mod cuda {
         #[cfg(feature = "flashinfer")]
         pub static WORKSPACE_GRAPH: std::cell::RefCell<Option<FlashInferWorkspace>> = const { std::cell::RefCell::new(None) };
 
+        // MLA requests the full float region. Never grow a plan allocation
+        // in place since an existing graph may reference its address.
+        #[cfg(feature = "flashinfer")]
+        static FULL_WORKSPACE: std::cell::RefCell<Option<FlashInferWorkspace>> = const { std::cell::RefCell::new(None) };
+        #[cfg(feature = "flashinfer")]
+        static FULL_WORKSPACE_GRAPH: std::cell::RefCell<Option<FlashInferWorkspace>> = const { std::cell::RefCell::new(None) };
+
         /// Dedicated CUTLASS workspaces, split by execution domain so decode-graph
         /// and MTP/DFlash-verify-graph captures never alias the same device pointer.
         #[cfg(all(feature = "cuda", feature = "cutlass"))]
@@ -345,6 +386,43 @@ mod cuda {
         pub static FLASHINFER_FP8_WORKSPACE_MTP_GRAPH: std::cell::RefCell<Option<FlashInferFp8Workspace>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// Inspect this worker's main device buffers without initializing any.
+    pub fn allocated_backend_workspace() -> BackendWorkspace {
+        #[allow(unused_mut)]
+        let mut bytes = BackendWorkspace::default();
+        #[cfg(feature = "flashinfer")]
+        {
+            use candle_core::cuda_backend::cudarc::driver::DeviceSlice;
+            for slot in [
+                &WORKSPACE,
+                &WORKSPACE_GRAPH,
+                &FULL_WORKSPACE,
+                &FULL_WORKSPACE_GRAPH,
+            ] {
+                bytes.flashinfer += slot.with_borrow(|ws| {
+                    ws.as_ref()
+                        .map_or(0, |w| w.float_buffer.len() + w.int_buffer.len())
+                });
+            }
+            for slot in [
+                &FLASHINFER_FP8_WORKSPACE_EAGER,
+                &FLASHINFER_FP8_WORKSPACE_DECODE_GRAPH,
+                &FLASHINFER_FP8_WORKSPACE_MTP_GRAPH,
+            ] {
+                bytes.flashinfer += slot.with_borrow(|ws| ws.as_ref().map_or(0, |w| w.size));
+            }
+        }
+        #[cfg(feature = "cutlass")]
+        for slot in [
+            &CUTLASS_WORKSPACE_EAGER,
+            &CUTLASS_WORKSPACE_DECODE_GRAPH,
+            &CUTLASS_WORKSPACE_MTP_GRAPH,
+        ] {
+            bytes.cutlass += slot.with_borrow(|ws| ws.as_ref().map_or(0, |w| w.size));
+        }
+        bytes
+    }
+
     /// Initializes or retrieves the FlashInfer workspace for the given device.
     ///
     /// Returns (float_ptr, int_ptr, pinned_host_ptr, pinned_host_size).
@@ -358,10 +436,30 @@ mod cuda {
         *mut std::ffi::c_void,
         usize,
     )> {
-        let ws_cell = if for_cuda_graph {
-            &WORKSPACE_GRAPH
+        flashinfer_buffers(dev, for_cuda_graph, true)
+    }
+
+    #[cfg(feature = "flashinfer")]
+    fn flashinfer_buffers(
+        dev: &candle_core::cuda_backend::CudaDevice,
+        for_cuda_graph: bool,
+        full: bool,
+    ) -> Result<(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        usize,
+    )> {
+        let ws_cell = match (full, for_cuda_graph) {
+            (false, false) => &WORKSPACE,
+            (false, true) => &WORKSPACE_GRAPH,
+            (true, false) => &FULL_WORKSPACE,
+            (true, true) => &FULL_WORKSPACE_GRAPH,
+        };
+        let float_size = if full {
+            WORKSPACE_FLOAT_SIZE
         } else {
-            &WORKSPACE
+            FLASHINFER_PLAN_FLOAT_SIZE
         };
         ws_cell.with(|ws| {
             let mut ws = ws.borrow_mut();
@@ -373,7 +471,7 @@ mod cuda {
             };
 
             if needs_init {
-                let float_buffer = unsafe { dev.alloc::<u8>(WORKSPACE_FLOAT_SIZE) }.w()?;
+                let float_buffer = unsafe { dev.alloc::<u8>(float_size) }.w()?;
                 let int_buffer = unsafe { dev.alloc::<u8>(WORKSPACE_INT_SIZE) }.w()?;
                 let pinned_host = PinnedHostBuffer::new(WORKSPACE_INT_SIZE)?;
                 *ws = Some(FlashInferWorkspace {
@@ -411,7 +509,7 @@ mod cuda {
     )> {
         let regions = workspace_regions();
         let (float_ptr, int_ptr, page_locked_ptr, page_locked_size) =
-            get_or_init_workspace(dev, for_cuda_graph)?;
+            flashinfer_buffers(dev, for_cuda_graph, false)?;
         Ok((
             add_workspace_offset(float_ptr, regions.plan_float),
             regions.plan_float.size,

@@ -1,5 +1,13 @@
+//! V4.1 Flash GGUF decoders for Metal and CUDA.
 //! DeepSeek V4 CUDA kernels: Hyper-Connection, per-head RMSNorm, Compressor,
 //! Indexer, sparse attention, and FP8 quantization helpers.
+
+mod common;
+#[cfg(feature = "cuda")]
+pub mod decoder;
+#[cfg(feature = "metal")]
+#[path = "deepseek_v4/metal.rs"]
+pub mod decoder;
 
 #[cfg(feature = "cuda")]
 use crate::kernels;
