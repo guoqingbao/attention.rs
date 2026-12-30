@@ -1637,7 +1637,10 @@ void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed
             mv<128, 512>(s, l.ik, w->latent, w->ik, w, nullptr, false, n, ops);
         write_kv<<<dim3(1, 1, n), 512, 0, s>>>(w, src, ratio, indexed, l.ikn);
     }
-    if (indexed && l.iq.data) {
+    // All rows are visible without ranking until the first query with
+    // more than 512 compressed keys. Keep writing the index for later waves.
+    const bool rerank = ratio && indexed && l.iq.data && max_length / ratio > 512;
+    if (rerank) {
         mv<4096, 1280>(s, l.iq, w->qr, w->iq, w, nullptr, false, n, ops);
         mv<32, D>(s, l.iw, w->x, w->iw, w, nullptr, false, n, ops);
         index_query<<<dim3(32, 1, n), 128, 0, s>>>(w);
@@ -1646,15 +1649,19 @@ void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed
         // Short prompts rank entirely in each Work's local score array.
         // Submit them in one launch even on a long-context server.
         int tile = max_length <= LocalScores * ratio ? n : RankTile;
+        int blocks = std::min(512, (max_length / ratio + 3) / 4);
         for (int r = 0; r < n; r += tile) {
             int rows = std::min(tile, n - r);
-            rank_keys<<<dim3(512, 1, rows), dim3(32, 4), 0, s>>>(w + r, src, ratio);
+            rank_keys<<<dim3(blocks, 1, rows), dim3(32, 4), 0, s>>>(w + r, src, ratio);
             top512<<<dim3(1, 1, rows), 512, 0, s>>>(w + r, ratio);
         }
     }
     mv<H * 512, 1280>(s, l.qb, w->qr, w->q, w, nullptr, false, n, ops);
     query<<<dim3(H, 1, n), 512, 0, s>>>(w, ratio != 0);
-    if (ratio)
+    // A compressor changes the keys, and an indexer changes their selection.
+    // Between those layers every head sees the same rows. The 64-row Q5
+    // path can overwrite selected with its activation panel, so refresh it.
+    if (ratio && (l.cn || rerank || n == 64))
         unpack_selected<<<dim3(128, 1, n), dim3(32, 4), 0, s>>>(w, src, ratio);
     if (n == 1 && ratio) {
         decode_partial<<<dim3(H, Parts), 512, 0, s>>>(w, i, src, ratio);
@@ -2136,6 +2143,36 @@ extern "C" int ds41_input(cudaStream_t s, Work *w, int p, int token, const uint3
         return err;
     int args[] = {p, token};
     return cudaMemcpyAsync(&w->pos, args, sizeof(args), cudaMemcpyHostToDevice, s);
+}
+// Adjacent prompt and verification rows share one scheduler table. Upload
+// it once. Kernel arguments own the token IDs until the stream consumes them.
+struct InputIds { uint32_t id[512]; };
+__global__ void spread_inputs(Work *w, int first, int base, InputIds ids) {
+    int row = base + blockIdx.x;
+    int pos = first + row;
+    if (!threadIdx.x) {
+        w[row].pos = pos;
+        w[row].token = ids.id[blockIdx.x];
+    }
+    if (row) {
+        for (int j = threadIdx.x; j <= pos / 64; j += blockDim.x)
+            w[row].pages[j] = w[0].pages[j];
+    }
+}
+extern "C" int ds41_inputs(cudaStream_t s, Work *w, int first, int count, const uint32_t *ids,
+                            const uint32_t *pages) {
+    if (unsigned(first) >= MaxContext || count <= 0 || count > MaxContext - first)
+        return cudaErrorInvalidValue;
+    auto err = cudaMemcpyAsync(w->pages, pages, ((first + count + 63) / 64) * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, s);
+    if (err) return err;
+    for (int base = 0; base < count; base += 512) {
+        int n = std::min(512, count - base);
+        InputIds batch{};
+        std::copy_n(ids + base, n, batch.id);
+        spread_inputs<<<n, 128, 0, s>>>(w, first, base, batch);
+    }
+    return cudaGetLastError();
 }
 // One launch per prompt tile replaces hundreds of tiny device copies.
 // Pass indices as kernel arguments so the caller may immediately reuse

@@ -67,6 +67,14 @@ extern "C" {
     pub fn ds41_score_bytes(context: usize) -> usize;
     pub fn ds41_bind(w: Ptr, pool: Ptr, offset: i32, ring: usize, scores: Ptr) -> i32;
     pub fn ds41_input(s: Ptr, w: Ptr, p: i32, token: i32, pages: *const u32) -> i32;
+    pub fn ds41_inputs(
+        s: Ptr,
+        w: Ptr,
+        first: i32,
+        count: i32,
+        ids: *const u32,
+        pages: *const u32,
+    ) -> i32;
     pub fn ds41_gather_rows(s: Ptr, w: Ptr, cache: *const u8, index: *const u32, n: i32) -> i32;
     pub fn ds41_reuse_rows(s: Ptr, w: Ptr, slot: *const u8) -> i32;
     pub fn ds41_rows(s: Ptr, w: Ptr, src: *const u8) -> i32;
