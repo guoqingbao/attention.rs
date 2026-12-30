@@ -561,7 +561,30 @@ __global__ void check_pairs() {
     }
 }
 
+static void check_inputs() {
+    constexpr int count = 513;
+    Work *w;
+    check(cudaMalloc(&w, count * sizeof(Work)));
+    std::vector<uint32_t> pages(MaxContext / 64), ids(count);
+    std::iota(pages.rbegin(), pages.rend(), 0);
+    std::iota(ids.begin(), ids.end(), 41);
+    for (int start : {63, MaxContext - count}) {
+        assert(ds41_inputs(nullptr, w, start, count, ids.data(), pages.data()) == 0);
+        for (int r : {0, 1, 64, 511, 512}) {
+            int fields[2];
+            check(cudaMemcpy(fields, &w[r].pos, sizeof(fields), cudaMemcpyDeviceToHost));
+            assert(fields[0] == start + r && fields[1] == int(ids[r]));
+            std::vector<uint32_t> visible((start + r) / 64 + 1);
+            check(cudaMemcpy(visible.data(), w[r].pages, visible.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            assert(std::equal(visible.begin(), visible.end(), pages.begin()));
+        }
+    }
+    assert(ds41_inputs(nullptr, w, MaxContext - 1, 2, ids.data(), pages.data()) == cudaErrorInvalidValue);
+    check(cudaFree(w));
+}
+
 int main() {
+    check_inputs();
     check_pairs<<<1, 512>>>();
     check(cudaDeviceSynchronize());
     check_long_history();

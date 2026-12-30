@@ -740,6 +740,42 @@ struct Tiles {
     work: Vec<Ptr>,
     wide: Option<(Ptr, PromptBlas)>,
 }
+// Both callers own a contiguous Work array. Keep the per-row path for a
+// mixed verification wave or a caller supplying independent page tables.
+fn upload_inputs(d: &Device, work: &[Ptr], rows: &[Token<'_>]) -> Result<()> {
+    let first = &rows[0];
+    if rows.len() > 1
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.position == first.position + i && std::ptr::eq(t.pages, first.pages))
+    {
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        return check(unsafe {
+            ds41_inputs(
+                d.stream,
+                work[0],
+                first.position as i32,
+                ids.len() as i32,
+                ids.as_ptr(),
+                first.pages.as_ptr(),
+            )
+        });
+    }
+    for (&w, t) in work.iter().zip(rows) {
+        check(unsafe {
+            ds41_input(
+                d.stream,
+                w,
+                t.position as i32,
+                t.id as i32,
+                t.pages.as_ptr(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 impl Tiles {
     fn new(
         d: &mut Device,
@@ -839,17 +875,7 @@ impl Tiles {
         } else {
             d.w
         };
-        for (&w, t) in self.work.iter().zip(rows) {
-            check(unsafe {
-                ds41_input(
-                    d.stream,
-                    w,
-                    t.position as i32,
-                    t.id as i32,
-                    t.pages.as_ptr(),
-                )
-            })?;
-        }
+        upload_inputs(d, &self.work, rows)?;
         unsafe { ds41_embed(d.stream, buf, stage.emb.unwrap(), n as i32) };
         let max_length = rows.iter().map(|t| t.position + 1).max().unwrap();
         let following = rows[n - 1].uncached_following;
@@ -1041,17 +1067,7 @@ impl Verification {
         mut lookup: impl FnMut(usize, usize) -> Result<EngramRows>,
     ) -> Result<()> {
         let workspace = |r: usize| self.work[r];
-        for (r, t) in rows.iter().enumerate() {
-            check(unsafe {
-                ds41_input(
-                    d.stream,
-                    workspace(r),
-                    t.position as i32,
-                    t.id as i32,
-                    t.pages.as_ptr(),
-                )
-            })?;
-        }
+        upload_inputs(d, &self.work, rows)?;
         for &(lo, g) in &self.graphs[rows.len() - 2] {
             if lo > 0 {
                 for r in 0..rows.len() {
