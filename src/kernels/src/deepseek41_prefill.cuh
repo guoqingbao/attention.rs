@@ -262,7 +262,7 @@ static cudaError_t copy_group(const Layer &l, const Segments &plan, int first, i
 }
 
 extern "C" int ds41_prompt_layer(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed,
-                                  Work *owner, int n, PromptScratch *p, cublasHandle_t blas,
+                                  Work *owner, int n, int max_length, PromptScratch *p, cublasHandle_t blas,
                                   const HostBranch *pipeline) {
     if (n < 64 || n > PromptMax || n % 64 || !p || !blas) return cudaErrorInvalidValue;
     const Layer &l = *layer;
@@ -272,7 +272,7 @@ extern "C" int ds41_prompt_layer(cudaStream_t s, Work *w, const Layer *layer, in
         return cudaGetLastError();
     }
     PromptOps ops{p, blas, 0};
-    before_moe(s, w, layer, i, indexed, n, &ops);
+    before_moe(s, w, layer, i, indexed, n, &ops, max_length);
     router_shared(s, w, l, n, &ops);
     if (ops.status) return ops.status;
     sort_prompt<<<1, 512, 0, s>>>(w, p, n, l.slots == E ? nullptr : owner->layers[i].stats, pipeline != nullptr);

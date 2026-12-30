@@ -27,14 +27,40 @@ impl Plan {
             .context("Engram GPU cache size overflow")
     }
 
+    // All rows in one prompt wave coexist with the preceding window.
+    // Keep page-aligned storage for the largest wave this plan can issue.
+    fn window_tokens(&self, draft: bool, budget: usize) -> usize {
+        let limit = if budget < 60 * 1024 * MIB {
+            1024
+        } else if draft {
+            4096
+        } else {
+            8192
+        };
+        self.prefill_rows
+            .unwrap_or(limit)
+            .clamp(1024, 8192)
+            .next_multiple_of(BLOCK_SIZE)
+            + 128
+    }
+
     pub fn compact(&self, gguf: bool, draft: bool, budget: usize) -> bool {
         self.parallelism == 1
-            && self.num_blocks > 32
+            && self.num_blocks * BLOCK_SIZE > self.window_tokens(draft, budget)
             && gguf
             && self.local_layers == (0..40)
-            && (budget < 20 * 1024 * MIB
-                || ((draft || self.max_context > 16384) && budget < 32 * 1024 * MIB))
-            && self.prefill_rows.unwrap_or(1024) <= 1024
+    }
+
+    // Reserve a bounded rolling window and grow the long-range rows in
+    // tiers. Keep enough headroom for expert residency on smaller cards.
+    fn auto_limit(budget: usize) -> usize {
+        let gib = budget / (1024 * MIB);
+        match gib {
+            0..=19 => 128 * 1024,
+            20..=39 => 256 * 1024,
+            40..=59 => 512 * 1024,
+            _ => MAX_CONTEXT,
+        }
     }
 
     // Fit whole pages per live request. With a fixed rolling window only
@@ -51,7 +77,7 @@ impl Plan {
             available / MIB
         );
         let fixed = if ring {
-            (unsafe { ds41_ring_bytes(0) }) + b
+            a + b - unsafe { ds41_ring_bytes(self.num_blocks, 0) }
         } else {
             0
         };
@@ -68,13 +94,36 @@ impl Plan {
     pub fn kv_bytes(&self, compact: bool, draft: bool) -> (usize, usize) {
         let tokens = self.num_blocks * BLOCK_SIZE;
         let (target, draft_tokens) = if compact {
-            unsafe { (ds41_ring_bytes(self.num_blocks), ds41_ring_tokens()) }
+            let budget = self.vram_mib.unwrap_or(usize::MAX).saturating_mul(MIB);
+            let tokens = self.window_tokens(draft, budget);
+            (unsafe { ds41_ring_bytes(self.num_blocks, tokens) }, tokens)
         } else {
             (page_bytes() * self.num_blocks, tokens)
         };
         (target, if draft { draft_tokens * 3 * 512 * 4 } else { 0 })
     }
 }
+#[test]
+fn automatic_context_tiers_and_rank_scratch() {
+    for (gib, kib) in [
+        (12, 128),
+        (19, 128),
+        (20, 256),
+        (39, 256),
+        (40, 512),
+        (59, 512),
+        (60, 1024),
+        (78, 1024),
+    ] {
+        let tokens = Plan::auto_limit(gib * 1024 * MIB);
+        assert_eq!(tokens, kib * 1024);
+        assert_eq!(
+            unsafe { ds41_score_bytes(tokens) },
+            if kib > 128 { 128 * MIB } else { 0 }
+        );
+    }
+}
+
 impl Weights {
     fn vector(&self, d: &mut Device, k: &str, dims: &[usize]) -> Result<Ptr> {
         let r = self.get(k, dims)?;
@@ -696,7 +745,7 @@ impl Tiles {
         d: &mut Device,
         pool: Ptr,
         width: usize,
-        ring: bool,
+        ring: usize,
         arena: Option<(Ptr, usize)>,
         layers: &[Layer],
     ) -> Result<Self> {
@@ -713,7 +762,7 @@ impl Tiles {
         for r in 0..width {
             let w = unsafe { buf.add(r * bytes) };
             if arena.is_none() {
-                check(unsafe { ds41_bind(w, pool, 0, ring) })?;
+                check(unsafe { ds41_bind(w, pool, 0, ring, d.long_scores) })?;
             }
             work.push(w);
         }
@@ -802,6 +851,7 @@ impl Tiles {
             })?;
         }
         unsafe { ds41_embed(d.stream, buf, stage.emb.unwrap(), n as i32) };
+        let max_length = rows.iter().map(|t| t.position + 1).max().unwrap();
         let following = rows[n - 1].uncached_following;
         // The draft attends to the last 128 committed tokens and its
         // noise block. Reusable prefixes set uncached_following to zero
@@ -867,6 +917,7 @@ impl Tiles {
                         stage.indexed,
                         owner,
                         active as i32,
+                        max_length as i32,
                         *scratch,
                         handle.0,
                         self.copies.as_ref().map_or(std::ptr::null(), |x| &x.0),
@@ -1097,6 +1148,7 @@ struct Lane {
 // the scheduler's physical block ID, just like the long keys on device.
 // Pageable anonymous storage commits RAM only for completed pages.
 struct Windows {
+    ring_pages: usize,
     host: memmap2::MmapMut,
     pool: Ptr,
     draft: Option<Ptr>,
@@ -1117,7 +1169,7 @@ impl Windows {
             "missing window for KV block {page}"
         );
         let stride = self.stride();
-        let slot = logical % (unsafe { ds41_ring_tokens() } / BLOCK_SIZE);
+        let slot = logical % self.ring_pages;
         let base = &mut self.host[page * stride..(page + 1) * stride];
         let (target, draft) = base.split_at_mut(page_bytes());
         runtime::page_copy(self.pool, slot, target, restore)?;
@@ -1167,8 +1219,21 @@ impl Stage {
             .unwrap_or(usize::MAX)
             .saturating_mul(MIB)
             .min(dev.device_bytes + dev.free()?.saturating_sub(1536 * MIB));
+        if o.auto_context && o.compact(w.gguf, w.draft.is_some(), device_budget) {
+            o.max_context = o.max_context.min(Plan::auto_limit(device_budget));
+            o.num_blocks = o.max_context.div_ceil(BLOCK_SIZE);
+        }
         let ring = o.compact(w.gguf, w.draft.is_some(), device_budget);
+        let ring_tokens = if ring {
+            // Retain the resolved budget during page fitting, even when
+            // the caller supplied no explicit VRAM cap.
+            o.vram_mib = Some(device_budget / MIB);
+            o.window_tokens(w.draft.is_some(), device_budget)
+        } else {
+            0
+        };
         let emb = if ring
+            && device_budget < 32 * 1024 * MIB
             && matches!(
                 w.get("token_embd.weight", &[V, D])?.kind,
                 1 | 8 | 12 | 13 | 14
@@ -1211,6 +1276,10 @@ impl Stage {
             hot / MIB
         );
         dev.enable_engram(hot)?;
+        let score_bytes = unsafe { ds41_score_bytes(o.max_context) };
+        if score_bytes > 0 {
+            dev.long_scores = dev.alloc(score_bytes, false)?;
+        }
         let free = device_budget
             .saturating_sub(dev.device_bytes)
             .min(dev.free()?.saturating_sub(1536 * MIB));
@@ -1257,11 +1326,17 @@ impl Stage {
         };
         let reserve = draft_weights + 6 * bytes + 512 * MIB;
         if o.auto_context {
-            // A 30 GiB budget gives KV about 1.5 GiB. On smaller cards
-            // the allowance scales down, preserving hot expert capacity.
             let available = free.saturating_sub(reserve).saturating_sub(scratch);
             let kv_budget = (device_budget / 20).div_ceil(256 * MIB) * (256 * MIB);
-            o.fit_context(available.min(kv_budget), ring, w.draft.is_some())?;
+            o.fit_context(
+                if ring {
+                    available
+                } else {
+                    available.min(kv_budget)
+                },
+                ring,
+                w.draft.is_some(),
+            )?;
         }
         let (pool_bytes, draft_bytes) = o.kv_bytes(ring, w.draft.is_some());
         ensure!(
@@ -1290,7 +1365,7 @@ impl Stage {
                 slots,
                 draft_threads,
             )?;
-            check(unsafe { ds41_bind(draft.block, pool, 0, ring) })?;
+            check(unsafe { ds41_bind(draft.block, pool, 0, ring_tokens, dev.long_scores) })?;
             Some(draft)
         } else {
             None
@@ -1308,6 +1383,7 @@ impl Stage {
                 stride * o.num_blocks / MIB
             );
             Some(Windows {
+                ring_pages: ring_tokens / BLOCK_SIZE,
                 host: memmap2::MmapMut::map_anon(stride * o.num_blocks)?,
                 pool,
                 draft,
@@ -1324,7 +1400,9 @@ impl Stage {
         // Keep enough space for dynamic slots even on a tightly capped GPU.
         // The wide workspace is reused by all layers, including the drafter's
         // target prefill. Do not reserve rows outside the context.
-        let max_rows = if budget >= 60 * 1024 * MIB {
+        let max_rows = if ring {
+            ring_tokens - 128
+        } else if budget >= 60 * 1024 * MIB {
             // The resident drafter costs about 8 GiB. Return half the
             // prompt scratch to the LRU when it shares the same device.
             if draft.is_some() {
@@ -1332,7 +1410,7 @@ impl Stage {
             } else {
                 8192
             }
-        } else if ring || budget >= 24 * 1024 * MIB {
+        } else if budget >= 24 * 1024 * MIB {
             1024
         } else {
             512
@@ -1357,11 +1435,16 @@ impl Stage {
             (TILE..=8192).contains(&width) && width % TILE == 0,
             "V4.1 prefill rows must be a multiple of 64 between 64 and 8192"
         );
+        ensure!(
+            !ring || width + 128 <= ring_tokens,
+            "prefill exceeds the rolling KV window"
+        );
         // Reuse the packed decode weights as temporary activations and
         // two 24-expert banks. The per-layer slot tables are rebuilt on
         // the first subsequent decode. A narrower budget uses separate buffers.
         let available = budget.saturating_sub(dev.device_bytes);
         let overlay = ring
+            && budget < 32 * 1024 * MIB
             && can_tile
             && width > TILE
             && available / bytes < E
@@ -1496,7 +1579,18 @@ impl Stage {
                 Some(d) => d,
                 None => Device::new(id)?,
             };
-            check(unsafe { ds41_bind(dev.w, pool, (lane * per_lane) as i32, ring) })?;
+            if lane > 0 && score_bytes > 0 {
+                dev.long_scores = dev.alloc(score_bytes, false)?;
+            }
+            check(unsafe {
+                ds41_bind(
+                    dev.w,
+                    pool,
+                    (lane * per_lane) as i32,
+                    ring_tokens,
+                    dev.long_scores,
+                )
+            })?;
             for (j, l) in layers.iter_mut().enumerate() {
                 l.slots = (resident + per_lane) as i32;
                 if demand_mode && lane != 0 {
@@ -1582,7 +1676,7 @@ impl Stage {
                 &mut lanes[0].dev,
                 pool,
                 width,
-                ring,
+                ring_tokens,
                 arena,
                 &layers,
             )?)
@@ -1601,7 +1695,7 @@ impl Stage {
                     let ptr = d.alloc(WAVE * bytes, false)?;
                     for r in 0..WAVE {
                         let w = unsafe { ptr.add(r * bytes) };
-                        check(unsafe { ds41_bind(w, pool, 0, ring) })?;
+                        check(unsafe { ds41_bind(w, pool, 0, ring_tokens, d.long_scores) })?;
                         separate.push(w);
                     }
                     &separate
@@ -2161,6 +2255,7 @@ mod runtime {
     }
 
     pub(super) struct Device {
+        pub long_scores: Ptr,
         hot: RefCell<Option<HotRows>>,
         pub id: i32,
         pub stream: Ptr,
@@ -2174,6 +2269,7 @@ mod runtime {
         pub fn new(id: i32) -> Result<Self> {
             check(unsafe { cudaSetDevice(id) })?;
             let mut d = Self {
+                long_scores: null_mut(),
                 hot: RefCell::new(None),
                 id,
                 stream: null_mut(),

@@ -280,56 +280,65 @@ template <class Block, int Type> static void check_grouped_moe() {
     check(cudaFree(bank));
 }
 
+constexpr int Ring = 8192 + 128;
 static void check_prefill_attention() {
     Work *w;
     History *p;
     float *sink;
     check(cudaMallocManaged(&w, 64 * sizeof(Work)));
-    check(cudaMallocManaged(&p, 3584 * sizeof(History)));
+    check(cudaMallocManaged(&p, (Ring + 1536) * sizeof(History)));
     check(cudaMallocManaged(&sink, H * 4));
     for (int i = 0; i < H; i++)
         sink[i] = i * .01f;
     for (int r = 0; r < 64; r++) {
         w[r].pool = p;
         w[r].long_keys = nullptr;
-        for (int j = 0; j < 56; j++)
+        for (int j = 0; j < (Ring + 1536) / 64; j++)
             w[r].pages[j] = j;
         for (int j = 0; j < 512; j++)
             w[r].pick[j] = j * 2;
         for (int j = 0; j < 512 * H; j++)
             w[r].q[j] = ((r * 19 + j * 13) % 87 - 43) * .03f;
     }
-    for (int i = 0; i < 3584; i++)
+    for (int i = 0; i < (Ring + 1536); i++) {
         for (int j = 0; j < 512; j++)
-            p[i].window[20][j] = p[i].keys.compressed[3][j] = ((i * 17 + j * 19) % 71 - 35) * .02f;
+            p[i].window[20][j] = ((i * 17 + j * 19) % 71 - 35) * .02f;
+        for (int j = 0; j < 256; j++)
+            p[i].keys[3].values[j] = (i * 17 + j * 19) % 256;
+        std::fill_n(p[i].keys[3].scales, 32, __nv_fp8_e4m3(.125f).__x);
+    }
     // Simulate a 1024-row tile overwriting earlier turns of the ring.
     History *ring;
-    check(cudaMallocManaged(&ring, ds41_ring_bytes(56)));
+    check(cudaMallocManaged(&ring, ds41_ring_bytes((Ring + 1536) / 64, Ring)));
     auto long_keys = reinterpret_cast<SharedKeys *>(ring + Ring);
-    for (int i = 0; i < 3584; ++i)
-        std::copy_n(p[i].keys.compressed[3], 512, long_keys[i].compressed[3]);
-    for (int len : {0, 256, 1280, 2048, 2496}) {
+    for (int i = 0; i < (Ring + 1536); ++i)
+        long_keys[key_slot(i, 3)] = p[i].keys[3];
+    for (int len : {0, 256, 1280, 2048, 2496, Ring + 256}) {
         for (int i = 0; i < 64; i++)
             w[i].pos = len + i;
+        unpack_selected<<<dim3(128, 1, 64), dim3(32, 4)>>>(w, 3, 1);
         attention<<<dim3(H, 1, 64), 512>>>(w, 20, 3, 1, sink);
         check(cudaDeviceSynchronize());
+        std::vector<float> ref_heads(64 * H * 512);
         for (int i = 0; i < 64; i++)
-            std::copy_n(w[i].out, H * 512, w[i].logits);
+            std::copy_n(w[i].out, H * 512, ref_heads.data() + i * H * 512);
         prefill_heads<4><<<dim3(H / 4, 1, 64), 512>>>(w, 20, 3, 1, sink);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < 64; i++)
             for (int j = 0; j < H * 512; j++)
-                assert(w[i].logits[j] == w[i].out[j]);
+                assert(ref_heads[i * H * 512 + j] == w[i].out[j]);
         for (int i = 0; i < len + 1024; ++i)
             std::copy_n(p[i].window[20], 512, ring[i % Ring].window[20]);
         for (int r = 0; r < 64; ++r) {
             w[r].pool = ring;
             w[r].long_keys = long_keys;
+            w[r].ring = Ring;
         }
+        unpack_selected<<<dim3(128, 1, 64), dim3(32, 4)>>>(w, 3, 1);
         prefill_heads<4><<<dim3(H / 4, 1, 64), 512>>>(w, 20, 3, 1, sink);
         check(cudaDeviceSynchronize());
         for (int r = 0; r < 64; ++r)
-            assert(std::equal(w[r].out, w[r].out + H * 512, w[r].logits));
+            assert(std::equal(w[r].out, w[r].out + H * 512, ref_heads.data() + r * H * 512));
         std::vector<float> reference(w->out, w->out + H * 512);
         decode_partial<<<dim3(H, Parts), 512>>>(w, 20, 3, 1);
         decode_merge<<<H, 512>>>(w, 1, sink);
@@ -473,7 +482,89 @@ static void check_prompt_borrow() {
     puts("Prompt borrow invalidates stale slots and preserves decode counters");
 }
 
+// A complete 1M history with reversed physical pages and known exact
+// scores. Two simultaneous rows must not alias the stream's score scratch.
+__global__ void seed_history(Work *w, int source, int ratio) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= MaxContext / ratio) return;
+    auto &row = keys(w, (i + 1) * ratio - 1, source);
+    row.index[0] = (i >= MaxContext / ratio - 512 ? 4 : 2) | ((i < 512 ? 4 : 2) << 4);
+    row.exponent[0] = 127;
+    for (int j = 0; j < 256; ++j)
+        row.values[j] = uint8_t(i + j);
+    for (int j = 0; j < 32; ++j)
+        row.scales[j] = __nv_fp8_e4m3(float((i + j) % 15)).__x;
+}
+__global__ void selected_history(Work *w, int src, int ratio) {
+    w += blockIdx.z;
+    int i = threadIdx.x;
+    w->out[i] = float(key(w, 20, src, i + 128, 128, MaxContext / ratio)[0]);
+}
+static void check_long_history() {
+    Work *w;
+    History *pool;
+    float *scores;
+    check(cudaMallocManaged(&w, 2 * sizeof(Work)));
+    check(cudaMemset(w, 0, 2 * sizeof(Work)));
+    check(cudaMalloc(&pool, ds41_ring_bytes(MaxContext / 64, Ring)));
+    check(cudaMemset(pool, 0, ds41_ring_bytes(MaxContext / 64, Ring)));
+    check(cudaMalloc(&scores, ds41_score_bytes(MaxContext)));
+    std::vector<uint32_t> pages(MaxContext / 64);
+    std::iota(pages.rbegin(), pages.rend(), 0);
+    for (int r = 0; r < 2; ++r) {
+        assert(ds41_bind(w + r, pool, 0, Ring, scores) == 0);
+        assert(ds41_input(nullptr, w + r, MaxContext - 1, 0, pages.data()) == 0);
+        check(cudaDeviceSynchronize());
+        w[r].iq[r] = 1.f;
+        w[r].iw[0] = 1.f;
+    }
+    for (int src = 0; src < 4; ++src) {
+        int ratio = src == 3 ? 1 : 2;
+        seed_history<<<MaxContext / 256, 256>>>(w, src, ratio);
+        rank_keys<<<dim3(512, 1, 2), dim3(32, 4)>>>(w, src, ratio);
+        top512<<<dim3(1, 1, 2), 512>>>(w, ratio);
+        unpack_selected<<<dim3(128, 1, 2), dim3(32, 4)>>>(w, src, ratio);
+        selected_history<<<dim3(1, 1, 2), 512>>>(w, src, ratio);
+        check(cudaDeviceSynchronize());
+        for (int r = 0; r < 2; ++r) {
+            for (int i = 0; i < 512; ++i) {
+                int expected = i + (r ? 0 : MaxContext / ratio - 512);
+                assert(w[r].pick[i] == expected);
+                const float e2m1[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+                for (int j = 0; j < 512; ++j) {
+                    int code = (expected + j / 2) >> (4 * (j % 2));
+                    float value = (code & 8 ? -1.f : 1.f) * e2m1[code & 7] * ((expected + j / 16) % 15);
+                    float got = float(w[r].selected[i][j]);
+                    assert(!memcmp(&value, &got, sizeof(float)));
+                    if (j == 0) assert(w[r].out[i] == value);
+                }
+            }
+        }
+    }
+    check(cudaFree(scores));
+    check(cudaFree(pool));
+    check(cudaFree(w));
+    puts("1M reversed pages, all four sources and independent row scores passed");
+}
+
+// Exhaust every E2M1 midpoint, including both signs and adjacent values.
+__global__ void check_pairs() {
+    __shared__ uint8_t codes[256];
+    int j = threadIdx.x;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        float x = float(j) / 64 * sign;
+        store_pair(codes, j, x);
+        __syncthreads();
+        float y = fp4(codes[j / 2] >> ((j & 1) * 4));
+        assert(__float_as_uint(y) == __float_as_uint(round4(x)));
+        __syncthreads();
+    }
+}
+
 int main() {
+    check_pairs<<<1, 512>>>();
+    check(cudaDeviceSynchronize());
+    check_long_history();
     check_prompt_borrow();
     check_small_cache();
     check_prompt_routes();
@@ -484,14 +575,16 @@ int main() {
     check_draft();
     Work *w;
     check(cudaMallocManaged(&w, sizeof(Work)));
-    for (int n : {513, 1024, 1031, 16127, 16384, 16385, 65536, 131071, 131072}) {
+    check(cudaMallocManaged(&w->long_scores, MaxContext * sizeof(float)));
+    for (int n : {513, 1024, 1031, 16127, 16384, 16385, 65536, 131071, 131072, 131073, 262144, 524287, 524288, 1048575, MaxContext}) {
         w->pos = n - 1;
+        float *scores = n > LocalScores ? w->long_scores : w->rank;
         std::vector<int> reference(n);
         std::iota(reference.begin(), reference.end(), 0);
         for (int i : reference)
-            w->rank[i] = n == 131071 ? 1.f : (i * 71 % 109) - 54;
+            scores[i] = n == 131071 ? 1.f : (i * 71 % 109) - 54;
         std::stable_sort(reference.begin(), reference.end(),
-                         [&](int a, int b) { return w->rank[a] > w->rank[b]; });
+                         [&](int a, int b) { return scores[a] > scores[b]; });
         reference.resize(512);
         std::sort(reference.begin(), reference.end());
         top512<<<1, 512>>>(w, 1);
@@ -507,7 +600,25 @@ int main() {
     assert(std::equal(pages.begin(), pages.end(), w->pages));
     assert(ds41_input(nullptr, w, MaxContext, 7, pages.data()) == cudaErrorInvalidValue);
 
-    assert(ds41_ring_bytes(MaxContext / 64) == (1484ull << 20));
+    check(cudaFree(w->long_scores));
+    assert(sizeof(History) == 54720);
+    assert(ds41_ring_bytes(MaxContext / 64, Ring) == Ring * sizeof(History) + size_t(MaxContext) * 920);
+    for (size_t p = 0; p < MaxContext; p += 2) {
+        size_t base = (p / 2) * 5;
+        for (int i = 0; i < 3; ++i) assert(key_slot(p + 1, i) == base + i);
+        assert(key_slot(p, 3) == base + 3 && key_slot(p + 1, 3) == base + 4);
+    }
+    // Model-native FP8 and scaled E2M1 values are exactly representable.
+    for (int byte = 0; byte < 256; ++byte) {
+        __nv_fp8_e4m3 value;
+        value.__x = byte;
+        float x = float(value);
+        if (!std::isfinite(x)) continue;
+        for (float factor : {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f}) {
+            float v = x * factor, stored = float(Stored(v));
+            assert(!memcmp(&v, &stored, sizeof(v)));
+        }
+    }
     uint8_t *slot;
     check(cudaMallocManaged(&slot, sizeof(w->rows)));
     for (size_t i=0;i<sizeof(w->rows);i++) slot[i] = (i * 59) & 255;
@@ -524,7 +635,7 @@ int main() {
     assert(targets[1].rows[0]==255);
     check(cudaFree(targets));
     check(cudaFree(slot));
-    puts("128K stable ranking, page boundary and Engram packet copy passed");
+    puts("1M stable ranking, page boundary and Engram packet copy passed");
 
     // Protect a prefix and cycle through enough misses to evict every dynamic slot.
     constexpr int keep = 159, slots = 255;

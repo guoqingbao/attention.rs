@@ -2,6 +2,7 @@
 // The entire launch sequence is capturable, including MoE routing and misses.
 #include "gguf/gguf.cuh"
 #include <cuda_fp8.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
@@ -39,12 +40,19 @@ struct State {
 // Physical blocks are owned by xInfer's block manager. Store every
 // activation needed for an exact continuation, including the first half
 // of a ratio-two compressor pair. No sequence-scoped state is replayed.
+// FP8 times a power of two and E2M1 times E4M3 both fit exactly in
+// BF16. Only store values *after* model rounding. The unfinished
+// compressor pair still needs its original FP32 values.
+using Stored = __nv_bfloat16;
 struct alignas(16) SharedKeys {
-    float compressed[4][512], index[4][128];
+    // Model-native E2M1, low nibble first. KV uses one E4M3
+    // scale per 16 values. Index scales are powers of two per warp.
+    uint8_t values[256], scales[32], index[64], exponent[4];
 };
+static_assert(sizeof(SharedKeys) == 368);
 struct alignas(16) History {
-    float window[40][512];
-    SharedKeys keys;
+    Stored window[40][512];
+    SharedKeys keys[4];
     float pair[3][2][512];
 };
 // Up to 16 rows route together. Cache metadata belongs to the stream
@@ -68,21 +76,31 @@ struct alignas(16) QuantTile {
     int sum[32];
     float d[32];
 };
-constexpr int MaxContext = 128 * 1024;
+constexpr int MaxContext = 1024 * 1024;
+constexpr int LocalScores = 128 * 1024, RankTile = 32;
 struct Work {
     State state;
     int pos, token;
     alignas(16) uint8_t rows[24 * 272];
     History *pool;
     SharedKeys *long_keys;
+    float *long_scores;
+    size_t ring;
     uint32_t pages[MaxContext / 64];
     int expert_offset;
     alignas(16) float iq[4096], ik[128], iw[32], draft_rank[V / 8], latent[512];
     int pick[512];
     float x[D], y[D], mix[8 * 25], a[24], f[24], qr[1280], q[H * 512], kv[512], out[H * 512], z[8192];
-    float ck[512], cg[512], eg[6144], eg_kv[5 * D];
+    // After indexing and before MoE these projections are dead. The
+    // split decode kernel needs scratch separate from its selected rows.
+    union {
+        struct {
+            float ck[512], cg[512], eg[6144], eg_kv[5 * D];
+            alignas(16) float gate[(K + 1) * F], up[(K + 1) * F], down[(K + 1) * D];
+        };
+        float partial[3 * H * 514];
+    };
     float scores[E], weights[K];
-    alignas(16) float gate[(K + 1) * F], up[(K + 1) * F], down[(K + 1) * D];
     uint32_t ids[K], slots[K];
     block_q8_1 q8[H * 512 / 32];
     // Vocabulary projection runs after all layers. During prefill this
@@ -90,7 +108,8 @@ struct Work {
     union {
         // Ranking ends before the next projection or attention reduction.
         // The draft Markov scores must remain separate from vocabulary logits.
-        float rank[MaxContext];
+        float rank[LocalScores];
+        Stored selected[512][512];
         float logits[V];
         QuantTile panel[256];
     };
@@ -109,19 +128,20 @@ template <class T> __device__ __forceinline__ T *position(T *field, unsigned r =
     return reinterpret_cast<T *>(reinterpret_cast<Byte *>(field) + sizeof(Work) * r);
 }
 
-// A single uncached sequence needs at most 1024 active prompt rows
-// plus 128 past rows in the low-memory plan. The long-range keys still
-// follow the scheduler's physical pages for the entire context.
-constexpr int Ring = 2048;
 __device__ __forceinline__ int physical(Work *w, int p) {
     return w->pages[p >> 6] * 64 + (p & 63);
 }
 __device__ __forceinline__ History &at(Work *w, int p) {
-    return w->pool[w->long_keys ? p & (Ring - 1) : physical(w, p)];
+    return w->pool[w->long_keys ? unsigned(p) % unsigned(w->ring) : physical(w, p)];
 }
-__device__ __forceinline__ SharedKeys &keys(Work *w, int p) {
+// Sources 0..2 produce one row per pair. Source 3 produces both.
+// Each pair is contained within a physical 64-token scheduler page.
+__host__ __device__ constexpr size_t key_slot(size_t index, int src) {
+    return (index / 2) * 5 + src + (src == 3 ? index % 2 : 0);
+}
+__device__ __forceinline__ SharedKeys &keys(Work *w, int p, int src) {
     int index = physical(w, p);
-    return w->long_keys ? w->long_keys[index] : w->pool[index].keys;
+    return w->long_keys ? w->long_keys[key_slot(index, src)] : w->pool[index].keys[src];
 }
 static_assert(offsetof(Work, x) % 16 == 0 && offsetof(Work, qr) % 16 == 0 && offsetof(Work, eg) % 16 == 0 &&
               offsetof(Work, iq) % 16 == 0 && offsetof(SharedKeys, index) % 16 == 0 &&
@@ -693,6 +713,18 @@ __global__ void compress(Work *w, int layer, int ratio, const float *weight, int
     float inv = rsqrtf(reduce(v * v) / 512 + 1.e-20f);
     w->latent[j] = v * inv * weight[j];
 }
+// Encode the exact same ties and signed zeros as round4. Both lanes
+// participate in the shuffle before the even lane writes the two codes.
+__device__ void store_pair(uint8_t *dst, int j, float x) {
+    float v = round4(x);
+    unsigned bits = __float_as_uint(v);
+    unsigned mag = bits & 0x7fffffff;
+    // Normal E2M1 starts at 1.0 (code 2). The only nonzero
+    // subnormal is 0.5 (code 1).
+    unsigned code = (bits >> 31) * 8 + (mag >= 0x3f800000 ? (mag >> 22) - 252 : unsigned(mag != 0));
+    unsigned other = __shfl_xor_sync(~0u, code, 1);
+    if (!(j & 1)) dst[j / 2] = code | (other << 4);
+}
 __global__ void write_kv(Work *w, int src, int ratio, bool indexed, const float *weight) {
     w += blockIdx.z;
     if ((w->pos + 1) % ratio)
@@ -703,14 +735,17 @@ __global__ void write_kv(Work *w, int src, int ratio, bool indexed, const float 
     for (int m = 8; m; m >>= 1)
         a = fmaxf(a, __shfl_xor_sync(~0u, a, m));
     float s = float(__nv_fp8_e4m3(fmaxf(a / 6.f, 1.f / 512)));
-    keys(w, w->pos).compressed[src][j] = s * round4(x / s);
+    auto &row = keys(w, w->pos, src);
+    store_pair(row.values, j, x / s);
+    if (!(j % 16)) row.scales[j / 16] = __nv_fp8_e4m3(s).__x;
     if (indexed) {
         x = j < 128 ? w->ik[j] : 0;
         float inv = rsqrtf(reduce(x * x) / 128 + 1.e-20f);
         if (j < 128) {
             x = rotate(x * inv * weight[j], j - 64, p, true);
             s = exp2f(ceilf(log2f(fmaxf(1.e-30f, warp_reduce_max(fabsf(x)) / 6))));
-            keys(w, w->pos).index[src][j] = s * round4(x / s);
+            store_pair(row.index, j, x / s);
+            if (!(j % 32)) row.exponent[j / 32] = __float_as_uint(s) >> 23;
         }
     }
 }
@@ -725,16 +760,20 @@ __global__ void rank_keys(Work *w, int src, int ratio) {
     w += blockIdx.z;
     int i = blockIdx.x * 4 + threadIdx.y;
     int n = (w->pos + 1) / ratio;
+    float *rank = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
     for (; i < n && n > 512; i += gridDim.x * 4) {
         int j = threadIdx.x * 4;
-        float4 k = *(float4 *)&keys(w, (i + 1) * ratio - 1).index[src][j];
+        const auto &row = keys(w, (i + 1) * ratio - 1, src);
+        unsigned codes = row.index[j / 2] | (row.index[j / 2 + 1] << 8);
+        float s = scale(row.exponent[j / 32]);
+        float4 k = make_float4(s * fp4(codes), s * fp4(codes >> 4), s * fp4(codes >> 8), s * fp4(codes >> 12));
         float sum = 0;
         for (int h = 0; h < 32; h++) {
             float4 q = *(float4 *)&w->iq[h * 128 + j];
             sum += fmaxf(warp_reduce_sum(k.x * q.x + k.y * q.y + k.z * q.z + k.w * q.w), 0.f) * w->iw[h];
         }
         if (!j)
-            w->rank[i] = sum;
+            rank[i] = sum;
     }
 }
 __device__ __forceinline__ unsigned score_key(float x) {
@@ -747,6 +786,7 @@ __device__ __forceinline__ unsigned score_key(float x) {
 __global__ void top512(Work *w, int ratio) {
     w += blockIdx.z;
     int n = (w->pos + 1) / ratio;
+    float *rank = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
     if (n <= 512)
         return;
     int t = threadIdx.x;
@@ -755,7 +795,7 @@ __global__ void top512(Work *w, int ratio) {
     if (n <= 16384) {
         unsigned key[32];
         for (int i = t; i < n; i += 512)
-            key[i / 512] = score_key(w->rank[i]);
+            key[i / 512] = score_key(rank[i]);
         for (unsigned b = 1u << 31; b; b >>= 1) {
             int cnt = 0;
             for (int i = t; i < n; i += 512)
@@ -775,7 +815,7 @@ __global__ void top512(Work *w, int ratio) {
                 hist[t] = 0;
             __syncthreads();
             for (int i = t; i < n; i += 512) {
-                unsigned k = score_key(w->rank[i]);
+                unsigned k = score_key(rank[i]);
                 if ((k & mask) == prefix)
                     atomicAdd(hist + ((k >> shift) & 255), 1u);
             }
@@ -799,7 +839,7 @@ __global__ void top512(Work *w, int ratio) {
     int used = 0, eq = 0, lane = t % 32;
     for (int base = 0; base < n; base += 512) {
         int i = base + t;
-        unsigned k = i < n ? score_key(w->rank[i]) : 0;
+        unsigned k = i < n ? score_key(rank[i]) : 0;
         unsigned gt = __ballot_sync(~0u, i < n && k > prefix);
         unsigned tie = __ballot_sync(~0u, i < n && k == prefix);
         if (!lane)
@@ -827,12 +867,28 @@ __global__ void top512(Work *w, int ratio) {
     }
 }
 
-__device__ const float *key(Work *w, int layer, int src, int i, int win, int n) {
+// Decode only selected rows, once per query, sharing them across all
+// heads and both attention passes. Reuse the local ranking workspace.
+__global__ void unpack_selected(Work *w, int src, int ratio) {
+    w += blockIdx.z;
+    int n = (w->pos + 1) / ratio;
+    int i = blockIdx.x * 4 + threadIdx.y;
+    if (i >= min(n, 512)) return;
+    int k = n > 512 ? w->pick[i] : i;
+    const auto &row = keys(w, (k + 1) * ratio - 1, src);
+    int lane = threadIdx.x;
+#pragma unroll
+    for (int j = lane; j < 256; j += 32) {
+        int codes = row.values[j];
+        float s = fp8(row.scales[j / 8]);
+        w->selected[i][2 * j] = s * fp4(codes);
+        w->selected[i][2 * j + 1] = s * fp4(codes >> 4);
+    }
+}
+__device__ const Stored *key(Work *w, int layer, int src, int i, int win, int n) {
     if (i < win)
         return at(w, w->pos - ((w->pos - i) & 127)).window[layer];
-    int p = i - win;
-    int k = n > 512 ? w->pick[p] : p;
-    return keys(w, (k + 1) * (src == 3 ? 1 : 2) - 1).compressed[src];
+    return w->selected[i - win];
 }
 __global__ void query(Work *w, bool yarn) {
     w += blockIdx.z;
@@ -844,7 +900,7 @@ __global__ void query(Work *w, bool yarn) {
 __device__ __forceinline__ float *draft_kv(float *history, Work *w, int p, int layer) {
     // Only the previous 128 positions are read. As for the target, an
     // uncached single sequence may reuse slots after the last active wave.
-    size_t slot = w->long_keys ? p & (Ring - 1) : physical(w, p);
+    size_t slot = w->long_keys ? unsigned(p) % unsigned(w->ring) : physical(w, p);
     return history + (slot * 3 + layer) * 512;
 }
 template <bool Draft = false>
@@ -856,7 +912,7 @@ __global__ void attention(Work *w, int layer, int src, int ratio, const float *s
     if constexpr (Draft)
         win = min(128, block->pos);
     int len = win + (Draft ? 5 : min(512, n));
-    auto read = [&](int i) -> const float * {
+    auto read = [&](int i) {
         if constexpr (Draft) {
             return i < win ? draft_kv(history, block, block->pos - win + i, layer) : block[i - win].kv;
         } else {
@@ -871,7 +927,7 @@ __global__ void attention(Work *w, int layer, int src, int ratio, const float *s
         auto k = read(i);
         float dot = 0;
         for (int j = 0; j < 16; j++)
-            dot += q[j] * k[j * 32 + t % 32];
+            dot += q[j] * float(k[j * 32 + t % 32]);
         dot = warp_reduce_sum(dot);
         if (t % 32 == 0)
             scores[i] = dot * 0.044194173824f;
@@ -896,7 +952,7 @@ __global__ void attention(Work *w, int layer, int src, int ratio, const float *s
     float v = 0;
 #pragma unroll 4
     for (int i = 0; i < len; i++)
-        v += scores[i] * read(i)[t];
+        v += scores[i] * float(read(i)[t]);
     w->out[h * 512 + t] = round8(rotate(v, t - 448, -w->pos, ratio != 0));
 }
 
@@ -910,12 +966,12 @@ __global__ void decode_partial(Work *w, int layer, int src, int ratio) {
     int win = min(128, w->pos + 1), n = ratio ? (w->pos + 1) / ratio : 0;
     int first = blockIdx.y * PartRows;
     int len = min(PartRows, win + min(512, n) - first);
-    float *dst = w->logits + (h * Parts + blockIdx.y) * PartStride;
+    float *dst = w->partial + (h * Parts + blockIdx.y) * PartStride;
     if (len <= 0) {
         if (t == 0) dst[512] = -INFINITY;
         return;
     }
-    __shared__ const float *ptrs[PartRows];
+    __shared__ const Stored *ptrs[PartRows];
     __shared__ float scores[PartRows], maxs[16];
     if (t < len) ptrs[t] = key(w, layer, src, first + t, win, n);
     float q[16];
@@ -926,9 +982,9 @@ __global__ void decode_partial(Work *w, int layer, int src, int ratio) {
 #pragma unroll 2
     for (int i = t / 32; i < len; i += 16) {
         float dot = 0;
-        const float *k = ptrs[i];
+        const Stored *k = ptrs[i];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) dot += q[j] * k[j * 32 + t % 32];
+        for (int j = 0; j < 16; ++j) dot += q[j] * float(k[j * 32 + t % 32]);
         dot = warp_reduce_sum(dot);
         if (!(t % 32)) scores[i] = dot * 0.044194173824f;
     }
@@ -948,13 +1004,13 @@ __global__ void decode_partial(Work *w, int layer, int src, int ratio) {
     __syncthreads();
     float v = 0;
 #pragma unroll 16
-    for (int i = 0; i < len; i++) v += scores[i] * ptrs[i][t];
+    for (int i = 0; i < len; i++) v += scores[i] * float(ptrs[i][t]);
     dst[t] = v;
 }
 __global__ void decode_merge(Work *w, int ratio, const float *sink) {
     w += blockIdx.z;
     int h = blockIdx.x, t = threadIdx.x;
-    const float *src = w->logits + h * Parts * PartStride;
+    const float *src = w->partial + h * Parts * PartStride;
     float m = sink[h];
 #pragma unroll
     for (int b = 0; b < Parts; ++b) m = fmaxf(m, src[b * PartStride + 512]);
@@ -979,7 +1035,7 @@ __global__ void prefill_heads(Work *w, int layer, int src, int ratio, const floa
     int h = blockIdx.x * Heads, t = threadIdx.x;
     int win = min(128, w->pos + 1), n = ratio ? (w->pos + 1) / ratio : 0;
     int len = win + min(512, n);
-    __shared__ const float *ptrs[640];
+    __shared__ const Stored *ptrs[640];
     __shared__ float scores[Heads][640], maxs[16];
     for (int i = t; i < len; i += 512)
         ptrs[i] = key(w, layer, src, i, win, n);
@@ -992,7 +1048,7 @@ __global__ void prefill_heads(Work *w, int layer, int src, int ratio, const floa
     __syncthreads();
     for (int i = t / 32; i < len; i += 16) {
         float dot[Heads] = {};
-        const float *k = ptrs[i];
+        const Stored *k = ptrs[i];
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             float v = k[j * 32 + t % 32];
@@ -1553,7 +1609,8 @@ extern "C" int ds41_window_only(cudaStream_t s, Work *w, const Layer *layer, int
     return cudaGetLastError();
 }
 
-void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed, int n, PromptOps *ops = nullptr) {
+void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed, int n,
+                PromptOps *ops = nullptr, int max_length = MaxContext) {
     const Layer &l = *layer;
     if (l.eg_gate) {
         unpack_rows<<<dim3(24, 1, n), 256, 0, s>>>(w, l.engram_kind);
@@ -1584,11 +1641,21 @@ void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed
         mv<4096, 1280>(s, l.iq, w->qr, w->iq, w, nullptr, false, n, ops);
         mv<32, D>(s, l.iw, w->x, w->iw, w, nullptr, false, n, ops);
         index_query<<<dim3(32, 1, n), 128, 0, s>>>(w);
-        rank_keys<<<dim3(512, 1, n), dim3(32, 4), 0, s>>>(w, src, ratio);
-        top512<<<dim3(1, 1, n), 512, 0, s>>>(w, ratio);
+        // Bound the long-context ranking scratch independently of prefill
+        // width. A stream finishes selecting each tile before reusing it.
+        // Short prompts rank entirely in each Work's local score array.
+        // Submit them in one launch even on a long-context server.
+        int tile = max_length <= LocalScores * ratio ? n : RankTile;
+        for (int r = 0; r < n; r += tile) {
+            int rows = std::min(tile, n - r);
+            rank_keys<<<dim3(512, 1, rows), dim3(32, 4), 0, s>>>(w + r, src, ratio);
+            top512<<<dim3(1, 1, rows), 512, 0, s>>>(w + r, ratio);
+        }
     }
     mv<H * 512, 1280>(s, l.qb, w->qr, w->q, w, nullptr, false, n, ops);
     query<<<dim3(H, 1, n), 512, 0, s>>>(w, ratio != 0);
+    if (ratio)
+        unpack_selected<<<dim3(128, 1, n), dim3(32, 4), 0, s>>>(w, src, ratio);
     if (n == 1 && ratio) {
         decode_partial<<<dim3(H, Parts), 512, 0, s>>>(w, i, src, ratio);
         decode_merge<<<H, 512, 0, s>>>(w, ratio, l.sink);
@@ -2030,6 +2097,8 @@ __global__ void start_prompt(Work *rows, Work *owner, int n, int overwritten) {
     if (r < n) {
         rows[r].pool = owner->pool;
         rows[r].long_keys = owner->long_keys;
+        rows[r].long_scores = owner->long_scores;
+        rows[r].ring = owner->ring;
         rows[r].expert_offset = 0;
     }
 }
@@ -2044,13 +2113,17 @@ extern "C" int ds41_prompt_cache_range(cudaStream_t s, Work *rows, Work *owner, 
     return cudaGetLastError();
 }
 extern "C" size_t ds41_page_bytes() { return 64 * sizeof(History); }
-extern "C" size_t ds41_ring_tokens() { return Ring; }
-extern "C" size_t ds41_ring_bytes(size_t pages) {
-    return Ring * sizeof(History) + pages * 64 * sizeof(SharedKeys);
+extern "C" size_t ds41_ring_bytes(size_t pages, size_t tokens) {
+    return tokens * sizeof(History) + pages * 32 * 5 * sizeof(SharedKeys);
 }
-extern "C" int ds41_bind(Work *w, History *pool, int offset, bool ring) {
-    struct { History *local; SharedKeys *keys; } binding = {
-        pool, ring ? reinterpret_cast<SharedKeys *>(pool + Ring) : nullptr};
+extern "C" size_t ds41_score_bytes(size_t context) {
+    return context > LocalScores ? size_t(RankTile) * MaxContext * sizeof(float) : 0;
+}
+extern "C" int ds41_bind(Work *w, History *pool, int offset, size_t ring, float *scores) {
+    struct { History *local; SharedKeys *keys; float *scores; size_t tokens; } binding = {
+        pool, ring ? reinterpret_cast<SharedKeys *>(pool + ring) : nullptr, scores, ring};
+    static_assert(offsetof(Work, ring) == offsetof(Work, pool) + 3 * sizeof(pool));
+    static_assert(offsetof(Work, long_scores) == offsetof(Work, pool) + 2 * sizeof(pool));
     static_assert(offsetof(Work, long_keys) == offsetof(Work, pool) + sizeof(pool));
     auto err = cudaMemcpy(&w->pool, &binding, sizeof(binding), cudaMemcpyHostToDevice);
     return err ? err : cudaMemcpy(&w->expert_offset, &offset, sizeof(offset), cudaMemcpyHostToDevice);

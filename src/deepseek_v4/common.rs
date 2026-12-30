@@ -10,6 +10,9 @@ pub(super) const E: usize = 384;
 pub(super) const F: usize = 2304;
 pub(super) const MIB: usize = 1 << 20;
 
+#[cfg(feature = "cuda")]
+pub const MAX_CONTEXT: usize = 1024 * 1024;
+#[cfg(not(feature = "cuda"))]
 pub const MAX_CONTEXT: usize = 128 * 1024;
 
 #[derive(Clone)]

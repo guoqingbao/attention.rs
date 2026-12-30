@@ -63,9 +63,9 @@ extern "C" {
     pub fn ds41_seed(w: Ptr, layer: i32, slots: i32) -> i32;
     pub fn ds41_init(w: Ptr) -> i32;
     pub fn ds41_page_bytes() -> usize;
-    pub fn ds41_ring_tokens() -> usize;
-    pub fn ds41_ring_bytes(pages: usize) -> usize;
-    pub fn ds41_bind(w: Ptr, pool: Ptr, offset: i32, ring: bool) -> i32;
+    pub fn ds41_ring_bytes(pages: usize, tokens: usize) -> usize;
+    pub fn ds41_score_bytes(context: usize) -> usize;
+    pub fn ds41_bind(w: Ptr, pool: Ptr, offset: i32, ring: usize, scores: Ptr) -> i32;
     pub fn ds41_input(s: Ptr, w: Ptr, p: i32, token: i32, pages: *const u32) -> i32;
     pub fn ds41_gather_rows(s: Ptr, w: Ptr, cache: *const u8, index: *const u32, n: i32) -> i32;
     pub fn ds41_reuse_rows(s: Ptr, w: Ptr, slot: *const u8) -> i32;
@@ -99,6 +99,7 @@ extern "C" {
         indexed: bool,
         cache: Ptr,
         n: i32,
+        max_length: i32,
         scratch: Ptr,
         handle: Ptr,
         pipeline: *const HostBranch,
