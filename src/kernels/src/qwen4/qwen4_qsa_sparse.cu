@@ -51,11 +51,12 @@ __global__ void qsa_store_groups_kernel(
     const int32_t* __restrict__ destinations,
     int count,
     int head_dim) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = count * head_dim;
-  if (x < total) {
-    int row = x / head_dim;
-    cache[(int64_t)destinations[row] * head_dim + (x % head_dim)] = groups[x];
+  const int64_t total = (int64_t)count * head_dim;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t x = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; x < total; x += stride) {
+    const int64_t row = x / head_dim;
+    const int64_t dim = x - row * head_dim;
+    cache[(int64_t)destinations[row] * head_dim + dim] = groups[x];
   }
 }
 
@@ -66,11 +67,12 @@ __global__ void qsa_gather_groups_kernel(
     const int32_t* __restrict__ sources,
     int count,
     int head_dim) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = count * head_dim;
-  if (x < total) {
-    int row = x / head_dim;
-    groups[x] = cache[(int64_t)sources[row] * head_dim + (x % head_dim)];
+  const int64_t total = (int64_t)count * head_dim;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t x = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; x < total; x += stride) {
+    const int64_t row = x / head_dim;
+    const int64_t dim = x - row * head_dim;
+    groups[x] = cache[(int64_t)sources[row] * head_dim + dim];
   }
 }
 
@@ -79,11 +81,11 @@ __global__ void qsa_mask_scores_kernel(
     const int32_t* __restrict__ visible_groups,
     int rows,
     int groups) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = rows * groups;
-  if (x < total) {
-    int row = x / groups;
-    int group = x - row * groups;
+  const int64_t total = (int64_t)rows * groups;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t x = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; x < total; x += stride) {
+    const int64_t row = x / groups;
+    const int64_t group = x - row * groups;
     if (group >= visible_groups[row]) scores[x] = -FLT_MAX;
   }
 }
@@ -94,14 +96,138 @@ __global__ void qsa_mask_scores_positions_kernel(
     int rows,
     int groups,
     int compress_ratio) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = rows * groups;
-  if (x < total) {
-    int row = x / groups;
-    int group = x - row * groups;
+  const int64_t total = (int64_t)rows * groups;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t x = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; x < total; x += stride) {
+    const int64_t row = x / groups;
+    const int64_t group = x - row * groups;
     const int64_t pos = positions[row];
     const int64_t visible = pos < 0 ? 0 : (pos + 1) / compress_ratio;
     if (group >= visible) scores[x] = -FLT_MAX;
+  }
+}
+
+// Fused ReLU + head reduction + scale + shifted causal mask for tiled QSA
+// prefill scoring. Reads [rows, n_heads, k_len] directly from cuBLAS SGEMM
+// output and writes masked [rows, k_len] scores without materializing an
+// intermediate ReLU or unscaled score buffer.
+__global__ void qsa_relu_sum_mask_scores_kernel(
+    const float* __restrict__ raw_dots,
+    const int64_t* __restrict__ positions,
+    float* __restrict__ scores,
+    int rows,
+    int n_heads,
+    int k_len,
+    int k_start,
+    int compress_ratio,
+    float score_scale) {
+  const int64_t total = (int64_t)rows * k_len;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const int64_t row = idx / k_len;
+    const int64_t local_g = idx - row * k_len;
+    const int64_t pos = positions[row];
+    const int64_t visible = pos < 0 ? 0 : (pos + 1) / compress_ratio;
+    if ((int64_t)k_start + local_g >= visible) {
+      scores[idx] = -FLT_MAX;
+      continue;
+    }
+    const int64_t base = row * (int64_t)n_heads * k_len + local_g;
+    float sum = 0.0f;
+    for (int h = 0; h < n_heads; ++h) {
+      const float v = raw_dots[base + (int64_t)h * k_len];
+      if (v > 0.0f) sum += v;
+    }
+    scores[idx] = sum * score_scale;
+  }
+}
+
+__device__ __forceinline__ bool qsa_topk_before_desc(
+    float score_a, uint32_t index_a, float score_b, uint32_t index_b) {
+  return score_a > score_b || (score_a == score_b && index_a < index_b);
+}
+
+// In-place streaming top-k merge for K-chunked QSA prefill.
+// Merges `running_k` existing global (score, index) pairs with `local_k`
+// candidates from the current K-chunk starting at `k_start`, preserving exact
+// descending-score / ascending-global-index tie-breaking.
+__global__ void qsa_merge_topk_chunk_kernel(
+    const float* __restrict__ chunk_scores,
+    const uint32_t* __restrict__ local_indices,
+    float* __restrict__ running_scores,
+    uint32_t* __restrict__ running_indices,
+    int k_len,
+    uint32_t k_start,
+    int topk,
+    int running_k,
+    int local_k,
+    int sort_len) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* row_chunk_scores = chunk_scores + (int64_t)row * k_len;
+  const uint32_t* row_local_indices =
+      local_indices ? local_indices + (int64_t)row * local_k : nullptr;
+  float* row_run_scores = running_scores + (int64_t)row * topk;
+  uint32_t* row_run_indices = running_indices + (int64_t)row * topk;
+
+  extern __shared__ char smem_raw[];
+  float* s_scores = reinterpret_cast<float*>(smem_raw);
+  uint32_t* s_indices = reinterpret_cast<uint32_t*>(s_scores + sort_len);
+
+  const int total_cand = running_k + local_k;
+  for (int i = tid; i < sort_len; i += blockDim.x) {
+    if (i < running_k) {
+      s_scores[i] = row_run_scores[i];
+      s_indices[i] = row_run_indices[i];
+    } else if (i < total_cand) {
+      const int j = i - running_k;
+      const uint32_t local_idx = row_local_indices ? row_local_indices[j] : (uint32_t)j;
+      if (local_idx < (uint32_t)k_len) {
+        s_scores[i] = row_chunk_scores[local_idx];
+        s_indices[i] = k_start + local_idx;
+      } else {
+        s_scores[i] = -FLT_MAX;
+        s_indices[i] = 0xffffffffu;
+      }
+    } else {
+      s_scores[i] = -FLT_MAX;
+      s_indices[i] = 0xffffffffu;
+    }
+  }
+  __syncthreads();
+
+  for (int width = 2; width <= sort_len; width <<= 1) {
+    for (int stride = width >> 1; stride > 0; stride >>= 1) {
+      for (int i = tid; i < sort_len; i += blockDim.x) {
+        const int partner = i ^ stride;
+        if (partner > i) {
+          const bool ascending = (i & width) == 0;
+          const bool i_before = qsa_topk_before_desc(
+              s_scores[i], s_indices[i],
+              s_scores[partner], s_indices[partner]);
+          const bool partner_before = qsa_topk_before_desc(
+              s_scores[partner], s_indices[partner],
+              s_scores[i], s_indices[i]);
+          const bool swap = ascending
+              ? (!i_before && partner_before)
+              : (i_before && !partner_before);
+          if (swap) {
+            const float score = s_scores[i];
+            const uint32_t index = s_indices[i];
+            s_scores[i] = s_scores[partner];
+            s_indices[i] = s_indices[partner];
+            s_scores[partner] = score;
+            s_indices[partner] = index;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int i = tid; i < topk; i += blockDim.x) {
+    row_run_scores[i] = s_scores[i];
+    row_run_indices[i] = s_indices[i];
   }
 }
 
@@ -826,19 +952,24 @@ void launch_sparse_attention_gqa(
   }
 }
 
+inline int qsa_grid_blocks_1d(int64_t total) {
+  const int64_t needed = (total + 255) / 256;
+  return (int)(needed > 262144 ? 262144 : needed);
+}
+
 template <typename T>
 void launch_store(const void* groups, void* cache, const int32_t* destinations,
                   int count, int dim, cudaStream_t stream) {
-  int total = count * dim;
-  qsa_store_groups_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+  const int64_t total = (int64_t)count * dim;
+  qsa_store_groups_kernel<<<qsa_grid_blocks_1d(total), 256, 0, stream>>>(
       static_cast<const T*>(groups), static_cast<T*>(cache), destinations, count, dim);
 }
 
 template <typename T>
 void launch_gather(const void* cache, void* groups, const int32_t* sources,
                    int count, int dim, cudaStream_t stream) {
-  int total = count * dim;
-  qsa_gather_groups_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+  const int64_t total = (int64_t)count * dim;
+  qsa_gather_groups_kernel<<<qsa_grid_blocks_1d(total), 256, 0, stream>>>(
       static_cast<const T*>(cache), static_cast<T*>(groups), sources, count, dim);
 }
 
@@ -873,8 +1004,8 @@ extern "C" int qwen4_qsa_mask_scores(
     int64_t stream_) {
   if (rows <= 0 || groups <= 0) return (int)cudaSuccess;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
-  int total = rows * groups;
-  qsa_mask_scores_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+  const int64_t total = (int64_t)rows * groups;
+  qsa_mask_scores_kernel<<<qsa_grid_blocks_1d(total), 256, 0, stream>>>(
       scores, visible_groups, rows, groups);
   return (int)cudaGetLastError();
 }
@@ -885,9 +1016,57 @@ extern "C" int qwen4_qsa_mask_scores_positions(
   if (rows <= 0 || groups <= 0 || compress_ratio <= 0)
     return (int)cudaSuccess;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
-  const int total = rows * groups;
-  qsa_mask_scores_positions_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+  const int64_t total = (int64_t)rows * groups;
+  qsa_mask_scores_positions_kernel<<<qsa_grid_blocks_1d(total), 256, 0, stream>>>(
       scores, positions, rows, groups, compress_ratio);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_qsa_relu_sum_mask_scores(
+    const float* raw_dots,
+    const int64_t* positions,
+    float* scores,
+    int rows,
+    int n_heads,
+    int k_len,
+    int k_start,
+    int compress_ratio,
+    float score_scale,
+    int64_t stream_) {
+  if (rows <= 0 || n_heads <= 0 || k_len <= 0 || k_start < 0 || compress_ratio <= 0)
+    return (int)cudaErrorInvalidValue;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  const int64_t total = (int64_t)rows * k_len;
+  qsa_relu_sum_mask_scores_kernel<<<qsa_grid_blocks_1d(total), 256, 0, stream>>>(
+      raw_dots, positions, scores, rows, n_heads, k_len, k_start, compress_ratio, score_scale);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_qsa_merge_topk_chunk(
+    const float* chunk_scores,
+    const uint32_t* local_indices,
+    float* running_scores,
+    uint32_t* running_indices,
+    int rows,
+    int k_len,
+    uint32_t k_start,
+    int topk,
+    int running_k,
+    int local_k,
+    int64_t stream_) {
+  if (rows <= 0 || k_len <= 0 || topk <= 0 || running_k < 0 || running_k > topk ||
+      local_k <= 0 || (local_indices == nullptr && local_k != k_len) ||
+      running_k + local_k < topk)
+    return (int)cudaErrorInvalidValue;
+  const int total_cand = running_k + local_k;
+  int sort_len = 1;
+  while (sort_len < total_cand) sort_len <<= 1;
+  if (sort_len > 4096) return (int)cudaErrorInvalidValue;
+  const size_t smem_bytes = (size_t)sort_len * (sizeof(float) + sizeof(uint32_t));
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  qsa_merge_topk_chunk_kernel<<<rows, 256, smem_bytes, stream>>>(
+      chunk_scores, local_indices, running_scores, running_indices,
+      k_len, k_start, topk, running_k, local_k, sort_len);
   return (int)cudaGetLastError();
 }
 

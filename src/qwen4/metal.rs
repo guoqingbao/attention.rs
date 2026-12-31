@@ -13,13 +13,14 @@ fn ty(t: &Tensor) -> Result<u32> {
 
 // Constants are scalar u32 words (including f32::to_bits for floats).
 // Use the layout offset even for contiguous slices of the cache and workspace.
-fn dispatch(
+fn dispatch_with_smem(
     name: &str,
     params: &[u32],
     buffers: &[Option<&Tensor>],
     x: usize,
     y: usize,
     threads: usize,
+    smem_bytes: usize,
 ) -> Result<()> {
     let device = buffers[0].unwrap().device();
     let Device::Metal(dev) = device else {
@@ -59,11 +60,25 @@ fn dispatch(
             enc.set_buffer(index, None, 0);
         }
     }
+    if smem_bytes > 0 {
+        enc.set_threadgroup_memory_length(0, smem_bytes as u64);
+    }
     enc.dispatch_thread_groups(
         MTLSize::new(x as u64, y as u64, 1),
         MTLSize::new(threads as u64, 1, 1),
     );
     Ok(())
+}
+
+fn dispatch(
+    name: &str,
+    params: &[u32],
+    buffers: &[Option<&Tensor>],
+    x: usize,
+    y: usize,
+    threads: usize,
+) -> Result<()> {
+    dispatch_with_smem(name, params, buffers, x, y, threads, 0)
 }
 
 fn offsets(cu: Option<&Tensor>, rows: usize, seqs: usize) -> Result<()> {
@@ -168,6 +183,29 @@ pub fn qsa_prepare_packed(
     Ok((q, groups))
 }
 
+const K_TILE: usize = 8192;
+const MAX_STREAMING_TOPK: usize = 2048;
+const SCORE_TILE_ELEMS: usize = 2_097_152;
+const SORT_TILE_ELEMS: usize = 1_048_576;
+
+/// Return (fixed tile bytes, bytes per packed query row) for Metal QSA selection.
+/// Both arguments count compressed groups. The paged index is budgeted separately.
+pub fn qsa_metal_workspace(topk: usize, max_groups: usize) -> (u64, u64) {
+    if topk == 0 || max_groups <= topk {
+        return (0, 0);
+    }
+    if topk <= MAX_STREAMING_TOPK {
+        // Allow two FP32 tiles for scores, local indices and allocator headroom.
+        // The running FP32 scores and U32 indices span the whole packed batch.
+        (8 * SCORE_TILE_ELEMS as u64, 8 * topk as u64)
+    } else {
+        // Full sort needs scores, sorted indices, four sort scratch buffers,
+        // partitions and a compact copy. At least one whole row must fit.
+        let elems = SORT_TILE_ELEMS.max(max_groups) as u64;
+        (elems.saturating_mul(32), (topk as u64).saturating_mul(4))
+    }
+}
+
 /// Store newly completed groups before querying the same page table.
 /// None means every causal key fits the budget, so ordinary Flash Attention
 /// can consume the KV pages. The index cache is still needed on later steps.
@@ -218,6 +256,7 @@ pub fn qsa_paged_groups_metal(
         heads as u32,
         0,
         cols as u32,
+        0,
     ];
     dispatch(
         "q4_store",
@@ -231,16 +270,22 @@ pub fn qsa_paged_groups_metal(
     if cols <= k {
         return Ok(None);
     }
-    // Limit the temporary score matrix to about 4 MiB, including on long prompts.
-    let tile = (1_048_576 / cols).clamp(1, 256);
-    let mut selected = Vec::new();
-    for start in (0..rows).step_by(tile) {
-        let n = tile.min(rows - start);
+
+    // Four SIMD groups each score four adjacent keys. Both the physical page
+    // and the K tile must start on a four-key boundary.
+    let (kernel, keys_per_group, threads) = if heads == 4 && d == 128 && gpd % 4 == 0 {
+        ("q4_scores_4x128", 16, 128)
+    } else {
+        ("q4_scores", 1, 32)
+    };
+    let mut score_tile = |start: usize, n: usize, k_start: usize, k_len: usize| -> Result<Tensor> {
         p[8] = start as u32;
-        // One SIMD group writes each score, including masked columns.
-        let scores = unsafe { Tensor::empty_((n, cols), DType::F32, q.device())? };
+        p[9] = k_len as u32;
+        p[10] = k_start as u32;
+        // Both kernels write every score, including masked columns.
+        let scores = unsafe { Tensor::empty_((n, k_len), DType::F32, q.device())? };
         dispatch(
-            "q4_scores",
+            kernel,
             &p,
             &[
                 Some(q),
@@ -250,25 +295,92 @@ pub fn qsa_paged_groups_metal(
                 Some(table),
                 Some(&scores),
             ],
-            cols,
+            k_len.div_ceil(keys_per_group),
             n,
-            32,
+            threads,
         )?;
-        let indices = if k <= 64 && cols > 4096 {
-            crate::topk::vocab_topk(&scores, k)?.1
-        } else {
-            scores
-                .arg_sort_last_dim(false)?
-                .narrow(1, 0, k)?
-                .contiguous()?
-        };
-        selected.push(indices);
+        Ok(scores)
+    };
+
+    // 2D tiled streaming top-k using radix selection + in-place threadgroup
+    // bitonic merge (up to topk=2048 -> 32 KiB threadgroup memory). Keeps
+    // temporary score buffers bounded to ~8 MiB even at million-token contexts
+    // and avoids O(N log^2 N) full-row arg_sort_last_dim.
+    if k <= MAX_STREAMING_TOPK {
+        // The first chunk has more than k keys and writes every output pair
+        // without reading the running buffers (running_k = 0).
+        let running_scores = unsafe { Tensor::empty_((rows, k), DType::F32, q.device())? };
+        let running_indices = unsafe { Tensor::empty_((rows, k), DType::U32, q.device())? };
+        for (chunk_idx, k_start) in (0..cols).step_by(K_TILE).enumerate() {
+            let k_len = K_TILE.min(cols - k_start);
+            let tile = (SCORE_TILE_ELEMS / k_len).clamp(1, rows.min(256));
+            let running_k = if chunk_idx == 0 { 0 } else { k };
+            for start in (0..rows).step_by(tile) {
+                let n = tile.min(rows - start);
+                let scores = score_tile(start, n, k_start, k_len)?;
+                let local_indices = if k_len > k {
+                    let local_idx = unsafe { Tensor::empty_((n, k), DType::U32, q.device())? };
+                    dispatch(
+                        "q4_radix_topk",
+                        &[k_len as u32, k as u32],
+                        &[Some(&scores), Some(&local_idx)],
+                        n,
+                        1,
+                        256,
+                    )?;
+                    Some(local_idx)
+                } else {
+                    None
+                };
+                let local_k = local_indices.as_ref().map_or(k_len, |_| k);
+                let sort_len = (running_k + local_k).next_power_of_two();
+                let smem_bytes =
+                    sort_len * (std::mem::size_of::<f32>() + std::mem::size_of::<u32>());
+                let run_scores_slice = running_scores.narrow(0, start, n)?;
+                let run_indices_slice = running_indices.narrow(0, start, n)?;
+                let local_buf = local_indices.as_ref().unwrap_or(&run_indices_slice);
+                dispatch_with_smem(
+                    "q4_merge_topk_chunk",
+                    &[
+                        k_len as u32,
+                        k_start as u32,
+                        k as u32,
+                        running_k as u32,
+                        local_k as u32,
+                        sort_len as u32,
+                        u32::from(local_indices.is_some()),
+                    ],
+                    &[
+                        Some(&scores),
+                        Some(local_buf),
+                        Some(&run_scores_slice),
+                        Some(&run_indices_slice),
+                    ],
+                    n,
+                    1,
+                    256,
+                    smem_bytes,
+                )?;
+            }
+        }
+        return Ok(Some(running_indices));
     }
-    Ok(Some(if selected.len() == 1 {
-        selected.pop().unwrap()
-    } else {
-        Tensor::cat(&selected, 0)?
-    }))
+
+    // Fallback for custom topk > 2048: limit the temporary score matrix to ~4 MiB.
+    let tile = (SORT_TILE_ELEMS / cols).clamp(1, 256);
+    // Copy each tile immediately. Keeping narrow views or recycled oversized
+    // buffers until a final cat can retain a full sort buffer for every tile.
+    let selected = unsafe { Tensor::empty_((rows, k), DType::U32, q.device())? };
+    for start in (0..rows).step_by(tile) {
+        let n = tile.min(rows - start);
+        let scores = score_tile(start, n, 0, cols)?;
+        let indices = scores
+            .arg_sort_last_dim(false)?
+            .narrow(1, 0, k)?
+            .contiguous()?;
+        selected.slice_set(&indices, 0, start)?;
+    }
+    Ok(Some(selected))
 }
 
 pub fn ple_conv_update_slots(
@@ -699,6 +811,210 @@ mod tests {
         assert_eq!(ids[3], [1, 0]);
         assert_eq!(ids[5], [1, 2]);
         assert_eq!(ids[7][0], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn four_head_scores_match_scalar_across_tiles_and_pages() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        // Cross both tile boundaries and end in the middle of a four-key vector.
+        let (rows, cols, groups) = (257usize, K_TILE + 3, 8usize);
+        let pages = cols.div_ceil(groups);
+        let cu = Tensor::new(&[0u32, 128, rows as u32], &dev)?;
+        let positions = (0..rows)
+            .map(|r| match r {
+                0 => -1,
+                256 => (cols * 4) as i64,
+                _ => (4 * ((r * 97) % cols)) as i64,
+            })
+            .collect::<Vec<_>>();
+        let pos = Tensor::from_vec(positions, rows, &dev)?;
+        let table: Vec<u32> = (0..pages as u32).chain((0..pages as u32).rev()).collect();
+        // One key per page forces the scalar kernel with identical physical keys.
+        let scalar: Vec<u32> = table
+            .iter()
+            .flat_map(|&p| (0..groups as u32).map(move |g| p * groups as u32 + g))
+            .collect();
+        let table = Tensor::from_vec(table, (2, pages), &dev)?;
+        let scalar = Tensor::from_vec(scalar, (2, pages * groups), &dev)?;
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 17 + i / 131) % 23) as f32 - 11.)
+                .collect::<Vec<_>>()
+        };
+        let q = Tensor::from_vec(data(rows * 512), (rows, 4, 128), &dev)?;
+        let cache = Tensor::from_vec(data(pages * groups * 128), (pages, groups, 128), &dev)?;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let q = q.to_dtype(dtype)?;
+            let cache = cache.to_dtype(dtype)?;
+            let keys = Tensor::zeros((rows, 128), dtype, &dev)?;
+            let select = |cache: &Tensor, table: &Tensor| -> Result<Vec<Vec<u32>>> {
+                qsa_paged_groups_metal(
+                    &q,
+                    &keys,
+                    cache,
+                    &pos,
+                    Some(&cu),
+                    table,
+                    4,
+                    2048,
+                    cols * 4 + 1,
+                )?
+                .unwrap()
+                .to_vec2()
+            };
+            let expected = select(&cache.reshape((pages * groups, 1, 128))?, &scalar)?;
+            let actual = select(&cache, &table)?;
+            for r in 0..rows {
+                assert_eq!(actual[r], expected[r], "{dtype:?} row {r}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_topk_copies_each_sort_tile_into_the_output() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let (rows, cols, k) = (257usize, 4097usize, MAX_STREAMING_TOPK + 1);
+        let q = Tensor::ones((rows, 1, 1), DType::F32, &dev)?;
+        let keys = Tensor::zeros((rows, 1), DType::F32, &dev)?;
+        let cache = Tensor::arange(0u32, cols as u32, &dev)?
+            .to_dtype(DType::F32)?
+            .reshape((1, cols, 1))?;
+        let pos = Tensor::from_vec(vec![(cols * 4 - 2) as i64; rows], rows, &dev)?;
+        let cu = Tensor::new(&[0u32, rows as u32], &dev)?;
+        let table = Tensor::new(&[[0u32]], &dev)?;
+        let result = qsa_paged_groups_metal(
+            &q,
+            &keys,
+            &cache,
+            &pos,
+            Some(&cu),
+            &table,
+            4,
+            k * 4,
+            cols * 4,
+        )?
+        .unwrap()
+        .to_vec2::<u32>()?;
+        let expected: Vec<_> = (0..cols as u32 - 1).rev().take(k).collect();
+        for row in result {
+            assert_eq!(row, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paged_selection_streaming_long_context_matches_reference() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        // 16500 groups > 2 * K_TILE (8192) -> 3 K-chunks with final tail chunk
+        // k_len = 116 < topk (512), exercising both radix top-k and direct-tail merge.
+        let ratio = 4usize;
+        let page_groups = 16usize;
+        let total_groups = 16_500usize;
+        let total_pages = total_groups.div_ceil(page_groups);
+        let head_dim = 4usize;
+        let heads = 2usize;
+        let budget = 512 * ratio; // topk = 512
+        let topk = budget / ratio;
+
+        // Deterministic per-group keys with intentional score ties and unique peaks
+        // scattered across all 3 K-chunks (including the short tail chunk).
+        let mut cache_data = vec![0f32; total_pages * page_groups * head_dim];
+        let mut key_score = vec![0f32; total_groups];
+        for g in 0..total_groups {
+            // Physical page permutation to verify page-table indirection
+            let page = g / page_groups;
+            let phys = total_pages - 1 - page;
+            let within = g % page_groups;
+            let v = if g % 97 == 0 {
+                5.0 + (g as f32) * 1e-5
+            } else if g % 31 == 0 {
+                2.0 // exact tie across chunks!
+            } else {
+                ((g * 37) % 100) as f32 * 0.01
+            };
+            cache_data[(phys * page_groups + within) * head_dim] = v;
+            key_score[g] = v;
+        }
+        let cache = Tensor::from_vec(
+            cache_data,
+            (total_pages, page_groups, head_dim),
+            &dev,
+        )?;
+        let table_vec: Vec<u32> = (0..total_pages)
+            .map(|p| (total_pages - 1 - p) as u32)
+            .collect();
+        let table = Tensor::from_vec(table_vec, (1, total_pages), &dev)?;
+
+        // Query rows covering: negative pos, < topk visible, chunk-0 boundary,
+        // chunk-1 boundary, and full 16,500-group visibility.
+        let pos_vec: Vec<i64> = vec![
+            -2,
+            11,                                     // 3 visible groups (< topk)
+            (8192 * ratio - 1) as i64,              // exact end of chunk 0
+            (10_000 * ratio - 1) as i64,            // mid chunk 1
+            (total_groups * ratio - 1) as i64,      // full context incl. tail chunk
+        ];
+        let rows = pos_vec.len();
+        let pos = Tensor::from_vec(pos_vec.clone(), (rows,), &dev)?;
+        let cu = Tensor::new(&[0u32, rows as u32], &dev)?;
+        let mut q_data = vec![0f32; rows * heads * head_dim];
+        for r in 0..rows {
+            for h in 0..heads {
+                q_data[(r * heads + h) * head_dim] = 1.0;
+            }
+        }
+        let q = Tensor::from_vec(q_data, (rows, heads, head_dim), &dev)?;
+        // Dummy groups tensor with pos values that don't overwrite cache (we only
+        // care about selection here; re-write exact same key values at completed slots).
+        let mut g_data = vec![0f32; rows * head_dim];
+        for (r, &p) in pos_vec.iter().enumerate() {
+            if p >= 0 && ((p + 1) as usize) % ratio == 0 {
+                let g = ((p + 1) as usize) / ratio - 1;
+                if g < total_groups {
+                    g_data[r * head_dim] = key_score[g];
+                }
+            }
+        }
+        let groups_t = Tensor::from_vec(g_data, (rows, head_dim), &dev)?;
+
+        let actual = qsa_paged_groups_metal(
+            &q,
+            &groups_t,
+            &cache,
+            &pos,
+            Some(&cu),
+            &table,
+            ratio,
+            budget,
+            total_groups * ratio,
+        )?
+        .unwrap()
+        .to_vec2::<u32>()?;
+
+        // Exact CPU reference with identical (score desc, group asc) ordering.
+        for (r, &p) in pos_vec.iter().enumerate() {
+            let visible = if p < 0 {
+                0usize
+            } else {
+                ((p + 1) as usize / ratio).min(total_groups)
+            };
+            let mut scored: Vec<(f32, u32)> = (0..total_groups)
+                .map(|g| {
+                    let s = if g < visible {
+                        // heads * relu(1.0 * v) * rsqrt(head_dim)
+                        (heads as f32) * key_score[g].max(0.0) / (head_dim as f32).sqrt()
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    (s, g as u32)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let expected: Vec<u32> = scored.into_iter().take(topk).map(|(_, i)| i).collect();
+            assert_eq!(actual[r], expected, "Metal streaming top-k mismatch on row {r} (pos={p})");
+        }
         Ok(())
     }
 

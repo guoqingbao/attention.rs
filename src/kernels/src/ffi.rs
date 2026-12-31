@@ -5093,6 +5093,33 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_qsa_relu_sum_mask_scores(
+        raw_dots: *const f32,
+        positions: *const i64,
+        scores: *mut f32,
+        rows: c_int,
+        n_heads: c_int,
+        k_len: c_int,
+        k_start: c_int,
+        compress_ratio: c_int,
+        score_scale: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_qsa_merge_topk_chunk(
+        chunk_scores: *const f32,
+        local_indices: *const u32,
+        running_scores: *mut f32,
+        running_indices: *mut u32,
+        rows: c_int,
+        k_len: c_int,
+        k_start: u32,
+        topk: c_int,
+        running_k: c_int,
+        local_k: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn qwen4_qsa_sparse_attention(
         query: *const c_void,
         key_cache: *const c_void,
