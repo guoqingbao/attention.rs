@@ -165,6 +165,56 @@ kernel void q4_scores(
     if (!lane) scores[ulong(id.y) * p.cols + col] = score;
 }
 
+// Four adjacent groups share a physical page. Reuse each key across the four
+// heads and each query across four keys, preserving the scalar reduction order.
+template <typename T>
+inline float4 q4_score4(device const T *q, device const T *k) {
+    float4 keys[4];
+    for (uint i = 0; i < 4; ++i) {
+        device const T *v = k + i * 32;
+        keys[i] = float4(float(v[0]), float(v[128]), float(v[256]), float(v[384]));
+    }
+    float4 scores = 0;
+    for (uint h = 0; h < 4; ++h) {
+        float4 dots = 0;
+        for (uint i = 0; i < 4; ++i)
+            dots = fma(float4(float(q[h * 128 + i * 32])), keys[i], dots);
+        scores += max(simd_sum(dots), 0.0f);
+    }
+    return scores * rsqrt(128.0f);
+}
+
+kernel void q4_scores_4x128(
+    constant Pages& p [[buffer(0)]], device const uchar *q [[buffer(1)]],
+    device const uchar *cache [[buffer(2)]], device const long *pos [[buffer(3)]],
+    device const uint *cu [[buffer(4)]], device const uint *table [[buffer(5)]],
+    device float *scores [[buffer(6)]],
+    uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint row = p.start + id.y, col = id.x * 16 + sg * 4;
+    if (col >= p.cols) return;
+    uint global_col = p.k_start + col;
+    long position = pos[row];
+    ulong visible = position < 0 ? 0ul : (ulong(position) + 1ul) / ulong(p.ratio);
+    float4 score = -INFINITY;
+    if (global_col < visible) {
+        uint group = physical_group(table, seq_for(row, cu, p.seqs), global_col, p);
+        if (group != UINT_MAX) {
+            ulong qi = ulong(row) * 512 + lane, ki = ulong(group) * 128 + lane;
+            if (p.ty == 0)
+                score = q4_score4((device const half*)q + qi, (device const half*)cache + ki);
+            else if (p.ty == 1)
+                score = q4_score4((device const bfloat16_t*)q + qi, (device const bfloat16_t*)cache + ki);
+            else
+                score = q4_score4((device const float*)q + qi, (device const float*)cache + ki);
+        }
+    }
+    if (!lane) {
+        for (uint i = 0; i < 4 && col + i < p.cols; ++i)
+            scores[ulong(id.y) * p.cols + col + i] = global_col + i < visible ? score[i] : -INFINITY;
+    }
+}
+
 inline uint q4_float_to_sortable(float f) {
     uint u = as_type<uint>(f);
     uint mask = (u >> 31) ? 0xffffffffu : 0x80000000u;

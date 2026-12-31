@@ -4,7 +4,7 @@
 pub(crate) mod metal;
 #[cfg(feature = "metal")]
 pub use self::metal::{
-    hc_write, ple_conv_update_slots, qsa_paged_groups_metal, qsa_prepare_packed,
+    hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal, qsa_prepare_packed,
     qsa_sparse_attention,
 };
 
