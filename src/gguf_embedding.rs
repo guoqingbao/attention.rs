@@ -39,6 +39,78 @@ pub fn supported(device: &Device, dtype: GgmlDType, width: usize) -> bool {
     }
 }
 
+/// Fill a fresh shared Metal buffer with selected host rows in their original
+/// GGUF representation. The caller controls I/O, row caching and ordering.
+/// Plain rows already in the requested dtype need no compute dispatch.
+#[cfg(feature = "metal")]
+pub fn from_host_rows(
+    shape: (usize, usize),
+    format: GgmlDType,
+    output: DType,
+    device: &Device,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<Tensor> {
+    use candle_core::MetalStorage;
+    use metal::{MTLResourceOptions, MTLSize};
+    let dev = device.as_metal_device()?;
+    let (rows, width) = shape;
+    let (plain, name) = match format {
+        GgmlDType::F32 => (Some(DType::F32), ""),
+        GgmlDType::F16 => (Some(DType::F16), ""),
+        GgmlDType::BF16 => (Some(DType::BF16), ""),
+        GgmlDType::Q8_0 => (None, "q8_0"),
+        GgmlDType::IQ4_NL => (None, "iq4_nl"),
+        _ => candle_core::bail!("Unsupported host row format {format:?}"),
+    };
+    let suffix = match output {
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => candle_core::bail!("Unsupported host row output {output:?}"),
+    };
+    let max = dev.device().max_buffer_length() as usize;
+    let Some(count) = rows.checked_mul(width).filter(|&n| {
+        width > 0
+            && width % format.block_size() == 0
+            && n <= u32::MAX as usize
+            && n <= max / output.size_in_bytes()
+    }) else {
+        candle_core::bail!("Invalid host embedding shape {shape:?}");
+    };
+    if count == 0 {
+        return Tensor::zeros(shape, output, device);
+    }
+    let len = (count / format.block_size())
+        .checked_mul(format.type_size())
+        .filter(|&n| n <= max && n <= isize::MAX as usize)
+        .ok_or_else(|| candle_core::Error::Msg("Host rows exceed Metal buffer limit".into()))?;
+    let packed = dev
+        .device()
+        .new_buffer(len as u64, MTLResourceOptions::StorageModeShared);
+    // SAFETY: fresh, zero-initialized CPU-visible allocation, exclusively owned
+    // here until the callback returns. Metal command buffers retain their inputs.
+    fill(unsafe { std::slice::from_raw_parts_mut(packed.contents().cast::<u8>(), len) })?;
+    if let Some(dtype) = plain {
+        let storage = MetalStorage::new(packed.into(), dev.clone(), count, dtype);
+        return Tensor::from_storage(Storage::Metal(storage), shape)?.to_dtype(output);
+    }
+    let pipeline = crate::metal_kernels::Kernels::default()
+        .load_pipeline(dev.device(), format!("unpack_rows_{name}_{suffix}"))
+        .map_err(candle_core::Error::wrap)?;
+    let dst = dev.new_buffer(count, output, "unpack_rows")?;
+    let guard = dev.command_encoder()?;
+    let encoder = guard.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_buffer(0, Some(&packed), 0);
+    encoder.set_buffer(1, Some(&dst), 0);
+    encoder.dispatch_threads(
+        MTLSize::new((count / 4) as u64, 1, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    let storage = MetalStorage::new(dst, dev.clone(), count, output);
+    Tensor::from_storage(Storage::Metal(storage), shape)
+}
+
 /// Returns FP32 with shape [..ids.shape, embedding_width], like dequantize + embedding.
 pub fn get_rows(table: &QTensor, ids: &Tensor) -> Result<Tensor> {
     let (rows, width) = table.shape().dims2()?;
@@ -264,6 +336,53 @@ fn gather(
 mod tests {
     use super::*;
     use candle_core::quantized::ggml_file::qtensor_from_ggml;
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn host_rows_match_reference_without_index_upload() -> Result<()> {
+        use GgmlDType::*;
+        let dev = Device::new_metal(0)?;
+        for format in [Q8_0, IQ4_NL, BF16, F16, F32] {
+            let mut bytes = vec![0u8; 3 * 128 / format.block_size() * format.type_size()];
+            for (i, block) in bytes.chunks_mut(format.type_size()).enumerate() {
+                block[0] = (i % 13) as u8;
+                block[1] = 0x27 + (i % 9) as u8;
+                for (j, q) in block[2..].iter_mut().enumerate() {
+                    *q = if format == F32 {
+                        0x3c
+                    } else {
+                        (i * 113 + j * 29) as u8
+                    };
+                }
+            }
+            let table = qtensor_from_ggml(format, &bytes, vec![3, 128], &dev)?;
+            let ids = Tensor::new(&[0u32, 1, 2], &dev)?;
+            let reference = get_rows(&table, &ids)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let actual = from_host_rows((3, 128), format, dtype, &dev, |dst| {
+                    dst.copy_from_slice(&bytes);
+                    Ok(())
+                })?;
+                assert_eq!(actual.dtype(), dtype);
+                let read = |t: Tensor| t.to_dtype(DType::F32)?.to_vec2::<f32>();
+                assert_eq!(
+                    read(actual)?,
+                    read(reference.to_dtype(dtype)?)?,
+                    "{format:?} {dtype:?}"
+                );
+            }
+        }
+        assert!(from_host_rows((1, 31), Q8_0, DType::F32, &dev, |_| unreachable!()).is_err());
+        assert!(from_host_rows(
+            (usize::MAX, 128),
+            Q8_0,
+            DType::F32,
+            &dev,
+            |_| unreachable!()
+        )
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn packed_rows_match_dense() -> Result<()> {
