@@ -4,8 +4,10 @@
 // Chunked GDN for a single long prompt. A warp owns eight value
 // columns of FP32 state across all 16-token chunks. No inter-warp state
 // exchange is needed. K and Q are the normalized BF16 model inputs.
+// build.rs sets NO_BF16_KERNEL for SM70/75 in both compilation passes.
+// __CUDA_ARCH__ alone leaves the host launcher referencing missing kernels.
 namespace gdn_chunk {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(NO_BF16_KERNEL) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
 using B = __nv_bfloat16;
 // e_i = product of decays through i, r_ij = product after j through i.
 // T = inverse(I + tril(beta_i * r_ij * K_i.K_j, -1)).
@@ -213,7 +215,7 @@ extern "C" int gdn_chunk_bf16(const unsigned *q, const unsigned *k, const __nv_b
                               const float *g, const float *b, float *s, __nv_bfloat16 *o,
                               void *workspace, const int64_t *slots, int capacity, int n, int h, int kh,
                               float scale, cudaStream_t stream) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(NO_BF16_KERNEL) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
     static_assert(sizeof(gdn_chunk::Tile) == 576 * sizeof(float));
     auto *tmp = static_cast<gdn_chunk::Tile *>(workspace);
     gdn_chunk::prepare<<<dim3(n / 16, h), 256, 0, stream>>>(q, k, g, b, tmp, h, kh);
