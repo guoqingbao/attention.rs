@@ -29,7 +29,7 @@ struct Layer {
     unsigned long long bytes[3];
     int slots, resident, engram_kind;
 };
-struct Cache {
+struct alignas(16) Cache {
     uint32_t slot[E], expert[E], age[E], tick, miss[K], dst[K], count;
     unsigned long long stats[2];
 };
@@ -51,7 +51,7 @@ struct alignas(16) SharedKeys {
 };
 static_assert(sizeof(SharedKeys) == 368);
 struct alignas(16) History {
-    Stored window[40][512];
+    // Followed by one 512-element window row per target layer.
     SharedKeys keys[4];
     float pair[3][2][512];
 };
@@ -85,7 +85,7 @@ struct Work {
     History *pool;
     SharedKeys *long_keys;
     float *long_scores;
-    size_t ring;
+    size_t ring, stride;
     uint32_t pages[MaxContext / 64];
     int expert_offset;
     alignas(16) float iq[4096], ik[128], iw[32], draft_rank[V / 8], latent[512];
@@ -113,7 +113,11 @@ struct Work {
         float logits[V];
         QuantTile panel[256];
     };
-    Cache layers[40];
+    // Only cache owners have a prefix of Cache records. Work arrays
+    // stay contiguous for batched kernels, independent of model depth.
+    __host__ __device__ Cache &cache(int i) const {
+        return reinterpret_cast<Cache *>(const_cast<Work *>(this))[-1 - i];
+    }
     alignas(16) float taps[3 * D];
     int chain[6];
     float confidence[5];
@@ -132,7 +136,11 @@ __device__ __forceinline__ int physical(Work *w, int p) {
     return w->pages[p >> 6] * 64 + (p & 63);
 }
 __device__ __forceinline__ History &at(Work *w, int p) {
-    return w->pool[w->long_keys ? unsigned(p) % unsigned(w->ring) : physical(w, p)];
+    size_t slot = w->long_keys ? unsigned(p) % unsigned(w->ring) : physical(w, p);
+    return *reinterpret_cast<History *>(reinterpret_cast<char *>(w->pool) + slot * w->stride);
+}
+__device__ __forceinline__ Stored *window_row(Work *w, int p, int layer) {
+    return reinterpret_cast<Stored *>(&at(w, p) + 1) + layer * 512;
 }
 // Sources 0..2 produce one row per pair. Source 3 produces both.
 // Each pair is contained within a physical 64-token scheduler page.
@@ -141,7 +149,7 @@ __host__ __device__ constexpr size_t key_slot(size_t index, int src) {
 }
 __device__ __forceinline__ SharedKeys &keys(Work *w, int p, int src) {
     int index = physical(w, p);
-    return w->long_keys ? w->long_keys[key_slot(index, src)] : w->pool[index].keys[src];
+    return w->long_keys ? w->long_keys[key_slot(index, src)] : at(w, p).keys[src];
 }
 static_assert(offsetof(Work, x) % 16 == 0 && offsetof(Work, qr) % 16 == 0 && offsetof(Work, eg) % 16 == 0 &&
               offsetof(Work, iq) % 16 == 0 && offsetof(SharedKeys, index) % 16 == 0 &&
@@ -693,7 +701,7 @@ __global__ void window(Work *w, int layer, bool yarn, const float *weight) {
     int j = threadIdx.x;
     float v = w->kv[j];
     float inv = rsqrtf(reduce(v * v) / 512 + 1.e-20f);
-    at(w, w->pos).window[layer][j] = round8(rotate(v * inv * weight[j], j - 448, w->pos, yarn));
+    window_row(w, w->pos, layer)[j] = round8(rotate(v * inv * weight[j], j - 448, w->pos, yarn));
 }
 __global__ void compress(Work *w, int layer, int ratio, const float *weight, int parity = -1) {
     w += blockIdx.z;
@@ -869,10 +877,11 @@ __global__ void top512(Work *w, int ratio) {
 
 // Decode only selected rows, once per query, sharing them across all
 // heads and both attention passes. Reuse the local ranking workspace.
-__global__ void unpack_selected(Work *w, int src, int ratio) {
+__global__ void unpack_selected(Work *w, int src, int ratio, bool short_only = false) {
     w += blockIdx.z;
     int n = (w->pos + 1) / ratio;
     int i = blockIdx.x * 4 + threadIdx.y;
+    if (short_only && n > 512) return;
     if (i >= min(n, 512)) return;
     int k = n > 512 ? w->pick[i] : i;
     const auto &row = keys(w, (k + 1) * ratio - 1, src);
@@ -887,7 +896,7 @@ __global__ void unpack_selected(Work *w, int src, int ratio) {
 }
 __device__ const Stored *key(Work *w, int layer, int src, int i, int win, int n) {
     if (i < win)
-        return at(w, w->pos - ((w->pos - i) & 127)).window[layer];
+        return window_row(w, w->pos - ((w->pos - i) & 127), layer);
     return w->selected[i - win];
 }
 __global__ void query(Work *w, bool yarn) {
@@ -1171,7 +1180,7 @@ void apply_experts(cudaStream_t s, Work *w, const Layer &l, const uint32_t *ids)
 // A file-backed cache has no mapped host banks. The Rust loader fills
 // only the missed slots between the routing graph and the expert graph.
 extern "C" int ds41_misses(cudaStream_t s, Work *w, int layer, uint32_t *out) {
-    auto &c = w->layers[layer];
+    auto &c = w->cache(layer);
     static_assert(offsetof(Cache, count) - offsetof(Cache, miss) == 2 * K * sizeof(uint32_t));
     return cudaMemcpyAsync(out, c.miss, (2 * K + 1) * sizeof(uint32_t), cudaMemcpyDeviceToHost, s);
 }
@@ -1184,7 +1193,7 @@ extern "C" void ds41_apply_experts(cudaStream_t s, Work *w, const Layer *l) {
 // owns one slot and all six experts of this token are protected together.
 // The router emits six distinct IDs. No stream synchronization is needed.
 __global__ void small_cache(Work *w, int layer, int slots) {
-    auto &c = w->layers[layer];
+    auto &c = w->cache(layer);
     // Only age[0..slots) is live for a cache of <=32 slots. Keep the
     // decode clock and byte counters in the otherwise unused suffix.
     static_assert((E - 33) * sizeof(uint32_t) >= E);
@@ -1251,7 +1260,7 @@ __global__ void small_cache(Work *w, int layer, int slots) {
 // replacement slots so concurrent routes cannot evict each other's weights.
 __global__ void translate_slots(Work *w, int i, int keep) {
     int t = threadIdx.x;
-    auto &c = w->layers[i];
+    auto &c = w->cache(i);
     if (t < K && w->slots[t] >= keep)
         w->slots[t] += w->expert_offset;
     if (t < c.count)
@@ -1265,7 +1274,7 @@ void moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *cache) {
     route<<<1, 512, 0, s>>>(w, l.bias);
     const uint32_t *ids = w->ids;
     if (l.slots < E) {
-        auto &c = cache->layers[i];
+        auto &c = cache->cache(i);
         if (l.slots <= 32 && l.resident == 0 && l.host[0] && w == cache) {
             small_cache<<<1, 32, 0, s>>>(w, i, l.slots);
         } else {
@@ -1526,7 +1535,7 @@ void grouped_moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *owner, in
         const uint32_t *ids = list->ids + start;
         route_jobs<<<1, 128, 0, s>>>(list, start, count);
         if (l.slots < E) {
-            auto &c = owner->layers[i];
+            auto &c = owner->cache(i);
             expert_lru_ensure_partial(ids, count, c.slot, c.expert, c.age, &c.tick, l.slots, l.resident,
                                       a.slots, a.miss, a.dst, &a.count, c.stats, (int64_t)s);
             uint8_t *dst[] = {(uint8_t *)l.gate.data, (uint8_t *)l.up.data, (uint8_t *)l.down.data};
@@ -1576,7 +1585,7 @@ void batch_moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *owner, int 
         Work *r = w + start;
         const uint32_t *ids = r->ids;
         if (l.slots < E) {
-            auto &c = owner->layers[i];
+            auto &c = owner->cache(i);
             auto &a = r->routes;
             collect_routes<K><<<1, 128, 0, s>>>(r, count);
             expert_lru_ensure_partial(a.ids, count * K, c.slot, c.expert, c.age, &c.tick, l.slots, l.resident,
@@ -1595,7 +1604,7 @@ void batch_moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *owner, int 
     post<<<dim3(D / 256, 1, n), 256, 0, s>>>(w, w->f, true);
 }
 
-// Boundary rows of layers 21..39 supply local KV to the next tile but
+// Boundary rows of layers after the final compressor supply local KV to the next tile but
 // need neither a query nor residuals for the next layer. The shared
 // compressor and index have already been populated by layer 20.
 extern "C" int ds41_window_only(cudaStream_t s, Work *w, const Layer *layer, int i, int n,
@@ -1790,7 +1799,7 @@ extern "C" int ds41_hybrid(cudaStream_t s, Work *w, const Layer *layer, int i, b
     before_moe(s, w, layer, i, indexed, n);
     router_shared(s, w, l, n);
     auto &a = w->routes;
-    hybrid_routes<<<1, E, 0, s>>>(w, &owner->layers[i], n, l.slots, cpu->freq + i * E);
+    hybrid_routes<<<1, E, 0, s>>>(w, &owner->cache(i), n, l.slots, cpu->freq + i * E);
     auto &b = cpu->branch;
     auto rc = cudaEventRecord(b.begin, s);
     if (!rc) rc = cudaStreamWaitEvent(b.other, b.begin);
@@ -2003,7 +2012,7 @@ extern "C" int ds41_draft(cudaStream_t s, Work *block, float *history, const Lay
         }
         const uint32_t *ids = block->ids;
         if (!cpu && l.host[0]) {
-            auto &c = block->layers[i];
+            auto &c = block->cache(i);
             auto &a = block->routes;
             collect_routes<3><<<1, 32, 0, s>>>(block, 5);
             expert_lru_ensure_partial(a.ids, 15, c.slot, c.expert, c.age, &c.tick, l.slots, 0,
@@ -2067,17 +2076,18 @@ extern "C" void ds41_unpack(const uint8_t *src, const uint8_t *sc, int type, int
 }
 extern "C" size_t ds41_layer_size() { return sizeof(Layer); }
 extern "C" size_t ds41_work_size() { return sizeof(Work); }
-extern "C" int ds41_init(Work *w) {
-    auto err = cudaMemset(w, 0, sizeof(Work));
-    for (int i = 0; i < 40 && !err; i++)
-        err = cudaMemset(w->layers[i].slot, 255, 2 * E * sizeof(uint32_t));
+extern "C" size_t ds41_cache_bytes(size_t layers) { return layers * sizeof(Cache); }
+extern "C" int ds41_init(Work *w, int layers) {
+    auto err = cudaMemset(&w->cache(layers - 1), 0, ds41_cache_bytes(layers) + sizeof(Work));
+    for (int i = 0; i < layers && !err; i++)
+        err = cudaMemset(w->cache(i).slot, 255, 2 * E * sizeof(uint32_t));
     return err;
 }
 extern "C" int ds41_seed(Work *w, int layer, int slots) {
     uint32_t initial[E];
     for (int i = 0; i < E; i++)
         initial[i] = i < slots ? i : ~0u;
-    auto &c = w->layers[layer];
+    auto &c = w->cache(layer);
     auto err = cudaMemcpy(c.slot, initial, sizeof(initial), cudaMemcpyHostToDevice);
     return err ? err : cudaMemcpy(c.expert, initial, sizeof(initial), cudaMemcpyHostToDevice);
 }
@@ -2085,11 +2095,11 @@ extern "C" int ds41_seed(Work *w, int layer, int slots) {
 // allocation on one stream. Invalidate all overwritten weights before the
 // first prompt write. The persistent recency clock and frequency table
 // survive. Each prompt layer starts empty and reuses the same staging bank.
-__global__ void start_prompt(Work *rows, Work *owner, int n, int overwritten) {
+__global__ void start_prompt(Work *rows, Work *owner, int n, int overwritten, int layers) {
     int i = blockIdx.x, t = threadIdx.x;
-    if (i < 40) {
-        auto &src = owner->layers[i];
-        auto &dst = rows->layers[i];
+    if (i < layers) {
+        auto &src = owner->cache(i);
+        auto &dst = rows->cache(i);
         if (t < E) {
             if (i < overwritten) src.slot[t] = src.expert[t] = ~0u;
             dst.slot[t] = dst.expert[t] = ~0u;
@@ -2106,29 +2116,34 @@ __global__ void start_prompt(Work *rows, Work *owner, int n, int overwritten) {
         rows[r].long_keys = owner->long_keys;
         rows[r].long_scores = owner->long_scores;
         rows[r].ring = owner->ring;
+        rows[r].stride = owner->stride;
         rows[r].expert_offset = 0;
     }
 }
-__global__ void finish_prompt(const Work *rows, Work *owner) {
-    int i = threadIdx.x;
-    owner->layers[i].stats[0] += rows->layers[i].stats[0];
-    owner->layers[i].stats[1] += rows->layers[i].stats[1];
+__global__ void finish_prompt(const Work *rows, Work *owner, int layers) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= layers) return;
+    owner->cache(i).stats[0] += rows->cache(i).stats[0];
+    owner->cache(i).stats[1] += rows->cache(i).stats[1];
 }
-extern "C" int ds41_prompt_cache_range(cudaStream_t s, Work *rows, Work *owner, int n, int overwritten) {
-    if (n) start_prompt<<<std::max(40, (n + 511) / 512), 512, 0, s>>>(rows, owner, n, overwritten);
-    else finish_prompt<<<1, 40, 0, s>>>(rows, owner);
+extern "C" int ds41_prompt_cache_range(cudaStream_t s, Work *rows, Work *owner, int n, int overwritten, int layers) {
+    if (n) start_prompt<<<std::max(layers, (n + 511) / 512), 512, 0, s>>>(rows, owner, n, overwritten, layers);
+    else finish_prompt<<<(layers + 127) / 128, 128, 0, s>>>(rows, owner, layers);
     return cudaGetLastError();
 }
-extern "C" size_t ds41_page_bytes() { return 64 * sizeof(History); }
-extern "C" size_t ds41_ring_bytes(size_t pages, size_t tokens) {
-    return tokens * sizeof(History) + pages * 32 * 5 * sizeof(SharedKeys);
+size_t history_bytes(size_t layers) { return sizeof(History) + layers * 512 * sizeof(Stored); }
+extern "C" size_t ds41_page_bytes(size_t layers) { return 64 * history_bytes(layers); }
+extern "C" size_t ds41_ring_bytes(size_t pages, size_t tokens, size_t layers) {
+    return tokens * history_bytes(layers) + pages * 32 * 5 * sizeof(SharedKeys);
 }
 extern "C" size_t ds41_score_bytes(size_t context) {
     return context > LocalScores ? size_t(RankTile) * MaxContext * sizeof(float) : 0;
 }
-extern "C" int ds41_bind(Work *w, History *pool, int offset, size_t ring, float *scores) {
-    struct { History *local; SharedKeys *keys; float *scores; size_t tokens; } binding = {
-        pool, ring ? reinterpret_cast<SharedKeys *>(pool + ring) : nullptr, scores, ring};
+extern "C" int ds41_bind(Work *w, History *pool, int offset, size_t ring, float *scores, size_t layers) {
+    size_t stride = history_bytes(layers);
+    struct { History *local; SharedKeys *keys; float *scores; size_t tokens, stride; } binding = {
+        pool, ring ? reinterpret_cast<SharedKeys *>(reinterpret_cast<char *>(pool) + ring * stride) : nullptr, scores, ring, stride};
+    static_assert(offsetof(Work, stride) == offsetof(Work, ring) + sizeof(size_t));
     static_assert(offsetof(Work, ring) == offsetof(Work, pool) + 3 * sizeof(pool));
     static_assert(offsetof(Work, long_scores) == offsetof(Work, pool) + 2 * sizeof(pool));
     static_assert(offsetof(Work, long_keys) == offsetof(Work, pool) + sizeof(pool));
@@ -2204,28 +2219,47 @@ extern "C" int ds41_rows(cudaStream_t s, Work *w, const uint8_t *src) {
 extern "C" int ds41_output(cudaStream_t s, Work *w, float *dst) {
     return cudaMemcpyAsync(dst, w->logits, sizeof(w->logits), cudaMemcpyDeviceToDevice, s);
 }
-extern "C" int ds41_exchange(cudaStream_t s, Work *w, float *data, bool send) {
+// Stages after the last compressor need its exact packed row, including
+// the index scales. Each token's page table has already been uploaded.
+__global__ void exchange_rows(Work *w, uint4 *data, bool send, bool shared) {
+    constexpr int state = sizeof(State) / sizeof(uint4);
+    int width = state + (shared ? sizeof(SharedKeys) / sizeof(uint4) : 0);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    w += blockIdx.y;
+    auto &remote = data[blockIdx.y * width + i];
+    auto &local = i < state ? reinterpret_cast<uint4 *>(&w->state)[i]
+                            : reinterpret_cast<uint4 *>(&keys(w, w->pos, 3))[i - state];
+    if (send) remote = local;
+    else local = remote;
+}
+extern "C" int ds41_exchange(cudaStream_t s, Work *w, float *data, bool send, int n, bool shared) {
     static_assert(sizeof(State) == (4 * D + 4) * sizeof(float));
-    if (send)
-        return cudaMemcpyAsync(data, &w->state, sizeof(State), cudaMemcpyDeviceToDevice, s);
-    return cudaMemcpyAsync(&w->state, data, sizeof(State), cudaMemcpyDeviceToDevice, s);
+    size_t bytes = sizeof(State) + (shared ? sizeof(SharedKeys) : 0);
+    exchange_rows<<<dim3((bytes + 4095) / 4096, n), 256, 0, s>>>(w, reinterpret_cast<uint4 *>(data), send, shared);
+    // Short prompts skip reranking. Reconstruct their selected rows once
+    // after all keys in this wave are visible on the receiving device.
+    if (shared && !send)
+        unpack_selected<<<dim3(128, 1, n), dim3(32, 4), 0, s>>>(w, 3, 1, true);
+    return cudaGetLastError();
 }
 // Sample just two totals on the caller's stream. The pinned result is
 // consumed after the existing logits fence, never a per-layer CPU sync.
-__global__ void sample_routes(const Work *w, unsigned long long *out) {
+__global__ void sample_routes(const Work *w, unsigned long long *out, int layers) {
     int t = threadIdx.x;
-    unsigned long long sum = t < 40 ? w->layers[t].stats[threadIdx.y] : 0;
+    unsigned long long sum = 0;
+    for (int i = t; i < layers; i += blockDim.x) sum += w->cache(i).stats[threadIdx.y];
     for (int step = 16; step; step >>= 1) sum += __shfl_down_sync(~0u, sum, step);
     __shared__ unsigned long long partial[2];
     if (t == 32) partial[threadIdx.y] = sum;
     __syncthreads();
     if (t == 0) out[threadIdx.y] = sum + partial[threadIdx.y];
 }
-extern "C" int ds41_route_sample(cudaStream_t s, const Work *w, unsigned long long *out) {
-    sample_routes<<<1, dim3(64, 2), 0, s>>>(w, out);
+extern "C" int ds41_route_sample(cudaStream_t s, const Work *w, unsigned long long *out, int layers) {
+    sample_routes<<<1, dim3(64, 2), 0, s>>>(w, out, layers);
     return cudaGetLastError();
 }
 extern "C" int ds41_stats(Work *w, int layer, unsigned long long *out) {
-    return cudaMemcpy(out, w->layers[layer].stats, 16, cudaMemcpyDeviceToHost);
+    return cudaMemcpy(out, w->cache(layer).stats, 16, cudaMemcpyDeviceToHost);
 }
 } // namespace ds41

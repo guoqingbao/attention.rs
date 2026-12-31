@@ -15,16 +15,20 @@ mod cpu_experts;
 mod cpu_pool;
 
 impl Plan {
-    // The GPU directory and queued packet copies share one stream. Only
-    // the first rank runs Engram, independently of the KV layout.
+    // Split the configured budget across the ranks owning Engram tables.
     pub fn engram_cache_bytes(&self) -> Result<usize> {
-        if self.parallelism != 1 || !self.local_layers.contains(&1) {
+        let tables = ENGRAM_LAYERS
+            .iter()
+            .filter(|&i| self.local_layers.contains(i))
+            .count();
+        if self.parallelism != 1 || tables == 0 {
             return Ok(0);
         }
         self.engram_cache_mib
             .unwrap_or(500)
             .checked_mul(MIB)
             .context("Engram GPU cache size overflow")
+            .map(|bytes| bytes / (ENGRAM_LAYERS.len() / tables))
     }
 
     // All rows in one prompt wave coexist with the preceding window.
@@ -48,7 +52,6 @@ impl Plan {
         self.parallelism == 1
             && self.num_blocks * BLOCK_SIZE > self.window_tokens(draft, budget)
             && gguf
-            && self.layers == 40
     }
 
     // Reserve a bounded rolling window and grow the long-range rows in
@@ -77,7 +80,7 @@ impl Plan {
             available / MIB
         );
         let fixed = if ring {
-            a + b - unsafe { ds41_ring_bytes(self.num_blocks, 0) }
+            a + b - unsafe { ds41_ring_bytes(self.num_blocks, 0, self.layers) }
         } else {
             0
         };
@@ -96,9 +99,12 @@ impl Plan {
         let (target, draft_tokens) = if compact {
             let budget = self.vram_mib.unwrap_or(usize::MAX).saturating_mul(MIB);
             let tokens = self.window_tokens(draft, budget);
-            (unsafe { ds41_ring_bytes(self.num_blocks, tokens) }, tokens)
+            (
+                unsafe { ds41_ring_bytes(self.num_blocks, tokens, self.layers) },
+                tokens,
+            )
         } else {
-            (page_bytes() * self.num_blocks, tokens)
+            (page_bytes(self.layers) * self.num_blocks, tokens)
         };
         (target, if draft { draft_tokens * 3 * 512 * 4 } else { 0 })
     }
@@ -223,7 +229,7 @@ impl Weights {
         if draft {
             return Ok(l);
         }
-        if matches!(i, 2 | 8 | 14 | 20) {
+        if KV_SOURCES.contains(&i) {
             l.cn = v(
                 d,
                 "attn_compressor_norm",
@@ -239,7 +245,7 @@ impl Weights {
                 l.ikn = v(d, "indexer.k_norm", "attn.indexer.k_norm.weight", &[128])?;
             }
         }
-        if indexed && matches!(i, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36) {
+        if indexed && index_source(i) {
             l.iq = m(d, "indexer.attn_q_b", "attn.indexer.wq_b", 4096, 1280)?;
             l.iw = m(d, "indexer.proj", "attn.indexer.weights_proj", 32, D)?;
         }
@@ -616,10 +622,10 @@ impl Draft {
             "expected BF16 or F16 Markov matrices"
         );
         let history = d.alloc(history_bytes, false)?;
-        let block = d.alloc(5 * unsafe { ds41_work_size() }, false)?;
+        let block = d.alloc_owner(5, layers.len())?;
         if slots > 0 && slots < 128 {
             // Only the first work item owns the drafter's cache metadata.
-            check(unsafe { ds41_init(block) })?;
+            check(unsafe { ds41_init(block, layers.len() as i32) })?;
             eprintln!("DSpark-3 offload, {slots}/128 GPU slots per layer");
         }
         let cpu = if threads > 0 {
@@ -673,8 +679,8 @@ enum TileAction {
 // The last layer retains a window for decode. Each preceding layer must
 // supply a further 127 positions for the next layer's first query. Round
 // to two tiles so even an unaligned query end has complete inputs.
-fn suffix_action(layer: usize, following: usize) -> TileAction {
-    let keep = (40 - layer) * 128;
+fn suffix_action(layers: usize, layer: usize, following: usize) -> TileAction {
+    let keep = (layers - layer) * 128;
     if following < keep {
         TileAction::Full
     } else if following < keep + 128 {
@@ -690,14 +696,15 @@ fn suffix_windows_cover_every_read() {
     // For each layer track the first initialized KV and residual.
     for len in (1..=2800).chain([4096, 8192, 15872, 16384, 65537, MAX_CONTEXT]) {
         let mut previous_start = 0;
-        for layer in 21..40 {
+        let layers = 44;
+        for layer in LAST_COMPRESSOR + 1..layers {
             let mut window_start = len;
             let mut full_start = len;
             for start in (0..len).step_by(TILE) {
                 let action = if start + TILE > len {
                     TileAction::Full
                 } else {
-                    suffix_action(layer, len - start - TILE)
+                    suffix_action(layers, layer, len - start - TILE)
                 };
                 if action != TileAction::Done {
                     window_start = window_start.min(start);
@@ -776,13 +783,34 @@ fn upload_inputs(d: &Device, work: &[Ptr], rows: &[Token<'_>]) -> Result<()> {
     Ok(())
 }
 
-// The layer-20 boundary carries one residual state per position. Keep
-// those copies on the stage stream, ordered with input uploads and graphs.
-fn exchange_states(d: &Device, work: &[Ptr], data: *mut f32, send: bool) -> Result<()> {
-    for (r, &w) in work.iter().enumerate() {
-        check(unsafe { ds41_exchange(d.stream, w, data.add(r * STATE), send) })?;
-    }
-    Ok(())
+// Batched workspaces are contiguous. Each boundary after the final
+// compressor also transports the current packed KV/index row verbatim.
+fn state_width(boundary: usize) -> usize {
+    STATE
+        + if boundary > LAST_COMPRESSOR {
+            368 / size_of::<f32>()
+        } else {
+            0
+        }
+}
+
+fn exchange_states(
+    d: &Device,
+    work: &[Ptr],
+    data: *mut f32,
+    send: bool,
+    boundary: usize,
+) -> Result<()> {
+    check(unsafe {
+        ds41_exchange(
+            d.stream,
+            work[0],
+            data,
+            send,
+            work.len() as i32,
+            boundary > LAST_COMPRESSOR,
+        )
+    })
 }
 
 impl Tiles {
@@ -796,6 +824,14 @@ impl Tiles {
     ) -> Result<Self> {
         let bytes = unsafe { ds41_work_size() };
         let scratch_bytes = unsafe { ds41_prompt_bytes() };
+        // Overlay mode uses the first prompt row as a temporary cache owner.
+        let arena = arena
+            .map(|(base, capacity)| {
+                let prefix = unsafe { ds41_cache_bytes(d.layers) };
+                ensure!(capacity >= prefix);
+                Ok::<_, anyhow::Error>((unsafe { base.add(prefix) }, capacity - prefix))
+            })
+            .transpose()?;
         let buf = match arena {
             Some((ptr, capacity)) => {
                 ensure!(width * bytes + scratch_bytes <= capacity);
@@ -807,7 +843,7 @@ impl Tiles {
         for r in 0..width {
             let w = unsafe { buf.add(r * bytes) };
             if arena.is_none() {
-                check(unsafe { ds41_bind(w, pool, 0, ring, d.long_scores) })?;
+                check(unsafe { ds41_bind(w, pool, 0, ring, d.long_scores, d.layers) })?;
             }
             work.push(w);
         }
@@ -879,7 +915,14 @@ impl Tiles {
         let buf = self.work[0];
         let owner = if self.borrowed.is_some() {
             check(unsafe {
-                ds41_prompt_cache_range(d.stream, buf, d.w, n as i32, self.overwritten as i32)
+                ds41_prompt_cache_range(
+                    d.stream,
+                    buf,
+                    d.w,
+                    n as i32,
+                    self.overwritten as i32,
+                    d.layers as i32,
+                )
             })?;
             buf
         } else {
@@ -887,7 +930,7 @@ impl Tiles {
         };
         upload_inputs(d, &self.work, rows)?;
         if let Some(src) = input {
-            exchange_states(d, &self.work[..n], src, false)?;
+            exchange_states(d, &self.work[..n], src, false, stage.start)?;
         } else {
             unsafe { ds41_embed(d.stream, buf, stage.emb.unwrap(), n as i32) };
         }
@@ -909,9 +952,9 @@ impl Tiles {
                 d.transfer_tile(&self.work[..n], |r| lookup(r, usize::from(i == 14)))?;
             }
             let mut first = 0;
-            if i >= 21 && n >= TILE && rows[0].uncached_following > 0 {
+            if i > LAST_COMPRESSOR && n >= TILE && rows[0].uncached_following > 0 {
                 while first < n {
-                    match suffix_action(i, following + n - first - TILE) {
+                    match suffix_action(d.layers, i, following + n - first - TILE) {
                         TileAction::Full => break,
                         TileAction::Window => {
                             let (scratch, blas) = self
@@ -941,10 +984,10 @@ impl Tiles {
             }
             let buf = self.work[first];
             let active = n - first;
-            if stage.draft.is_some() && i >= 37 {
+            if stage.draft.is_some() && i >= d.layers - DSPARK_TAPS {
                 debug_assert!(draft_start >= first);
                 for &w in &self.work[draft_start..n] {
-                    unsafe { ds41_tap(d.stream, w, (i - 37) as i32) };
+                    unsafe { ds41_tap(d.stream, w, (i + DSPARK_TAPS - d.layers) as i32) };
                 }
             }
             if n > TILE {
@@ -979,7 +1022,13 @@ impl Tiles {
             }
         }
         let Some((norm, head)) = stage.head else {
-            exchange_states(d, &self.work[..n], dst, true)?;
+            exchange_states(
+                d,
+                &self.work[..n],
+                dst,
+                true,
+                stage.start + stage.layers.len(),
+            )?;
             return d.sync();
         };
         if let Some(ds) = stage.draft.as_ref().filter(|_| draft_start < n) {
@@ -1004,7 +1053,7 @@ impl Tiles {
             }
         }
         if self.borrowed.is_some() {
-            check(unsafe { ds41_prompt_cache_range(d.stream, buf, d.w, 0, 0) })?;
+            check(unsafe { ds41_prompt_cache_range(d.stream, buf, d.w, 0, 0, d.layers as i32) })?;
         }
         d.sync()
     }
@@ -1014,6 +1063,8 @@ impl Tiles {
 // cache transaction per layer, and each dense projection reads a panel of
 // input rows. Ordinary prompt execution never enters these graphs.
 struct Verification {
+    start: usize,
+    end: usize,
     work: Vec<Ptr>,
     graphs: Vec<Vec<(usize, usize)>>,
 }
@@ -1029,11 +1080,12 @@ impl Verification {
         draft: Option<&Draft>,
         cpu: Option<&cpu_experts::Host>,
     ) -> Result<Self> {
+        let end = start + layers.len();
         let buf = work[0];
         let mut graphs = Vec::new();
         for n in 2..=WAVE {
             let mut parts = Vec::new();
-            for (lo, hi) in [(0, 1), (1, 14), (14, 40)] {
+            for (lo, hi) in [(0, 1), (1, 14), (14, end)] {
                 let lo = lo.max(start);
                 let hi = hi.min(start + layers.len());
                 if lo >= hi {
@@ -1045,9 +1097,9 @@ impl Verification {
                         ds41_embed(s, buf, emb.unwrap(), n as i32);
                     }
                     for i in lo..hi {
-                        if draft.is_some() && i >= 37 {
+                        if draft.is_some() && i >= end - DSPARK_TAPS {
                             for &w in &work[..n] {
-                                ds41_tap(s, w, (i - 37) as i32);
+                                ds41_tap(s, w, (i + DSPARK_TAPS - end) as i32);
                             }
                         }
                         if let Some(host) = cpu {
@@ -1067,7 +1119,7 @@ impl Verification {
                             );
                         }
                     }
-                    if hi == 40 {
+                    if hi == end && draft.is_some() {
                         let draft = draft.unwrap();
                         let head = head.unwrap();
                         ds41_context(
@@ -1088,6 +1140,8 @@ impl Verification {
             graphs.push(parts);
         }
         Ok(Self {
+            start,
+            end,
             work: work[..WAVE].to_vec(),
             graphs,
         })
@@ -1105,7 +1159,7 @@ impl Verification {
         let workspace = |r: usize| self.work[r];
         upload_inputs(d, &self.work, rows)?;
         if let Some(src) = input {
-            exchange_states(d, &self.work[..rows.len()], src, false)?;
+            exchange_states(d, &self.work[..rows.len()], src, false, self.start)?;
         }
         for &(lo, g) in &self.graphs[rows.len() - 2] {
             if matches!(lo, 1 | 14) {
@@ -1117,7 +1171,7 @@ impl Verification {
             d.launch(g)?;
         }
         if !last {
-            exchange_states(d, &self.work[..rows.len()], dst, true)?;
+            exchange_states(d, &self.work[..rows.len()], dst, true, self.end)?;
             return d.sync();
         }
         for (r, t) in rows.iter().enumerate() {
@@ -1157,7 +1211,7 @@ impl Placement {
     }
     fn enqueue(&self, d: &Device) -> Result<()> {
         if self.ticks == 0 {
-            check(unsafe { ds41_route_sample(d.stream, d.w, self.sample) })?;
+            check(unsafe { ds41_route_sample(d.stream, d.w, self.sample, d.layers as i32) })?;
         }
         Ok(())
     }
@@ -1207,6 +1261,7 @@ struct Lane {
 // the scheduler's physical block ID, just like the long keys on device.
 // Pageable anonymous storage commits RAM only for completed pages.
 struct Windows {
+    target_bytes: usize,
     ring_pages: usize,
     host: memmap2::MmapMut,
     pool: Ptr,
@@ -1215,7 +1270,7 @@ struct Windows {
 }
 impl Windows {
     fn stride(&self) -> usize {
-        page_bytes()
+        self.target_bytes
             + if self.draft.is_some() {
                 BLOCK_SIZE * 3 * 512 * 4
             } else {
@@ -1230,7 +1285,7 @@ impl Windows {
         let stride = self.stride();
         let slot = logical % self.ring_pages;
         let base = &mut self.host[page * stride..(page + 1) * stride];
-        let (target, draft) = base.split_at_mut(page_bytes());
+        let (target, draft) = base.split_at_mut(self.target_bytes);
         runtime::page_copy(self.pool, slot, target, restore)?;
         if let Some(pool) = self.draft {
             runtime::page_copy(pool, slot, draft, restore)?;
@@ -1271,7 +1326,7 @@ impl Stage {
             unsafe { ds41_layer_size() } == std::mem::size_of::<Layer>(),
             "DeepSeek CUDA layer layout mismatch, rebuild the kernels crate"
         );
-        let mut dev = Device::new(id)?;
+        let mut dev = Device::new(id, o.layers)?;
         let indexed = o.max_context > 512;
         let device_budget = o
             .vram_mib
@@ -1327,9 +1382,10 @@ impl Stage {
             layers.push(w.layer(&mut dev, i, indexed, false)?);
             strides.push((i, w.slot_size(i)?));
         }
-        let can_tile = o.layers == 40 && w.gguf && o.parallelism == 1 && !o.demand_experts;
+        let can_tile = w.gguf && o.parallelism == 1 && !o.demand_experts;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let auto = can_tile && start == 0 && end == 40 && cpu_draft::supported() && threads >= 32;
+        let auto =
+            can_tile && start == 0 && end == o.layers && cpu_draft::supported() && threads >= 32;
         let bytes: usize = strides.iter().map(|x| x.1).sum();
         // Charge the cache before sizing KV, the drafter and expert slots.
         let hot = o.engram_cache_bytes()?;
@@ -1416,8 +1472,8 @@ impl Stage {
         let pool = dev.alloc(pool_bytes, false)?;
         let draft = if let Some(weights) = w.draft.as_deref() {
             ensure!(
-                end == 40,
-                "DSpark must run on the stage containing layers 37 through 39"
+                end == o.layers && end - start >= DSPARK_TAPS,
+                "DSpark requires the final target layers on the head stage"
             );
             let draft = Draft::load(
                 weights,
@@ -1428,14 +1484,23 @@ impl Stage {
                 slots,
                 draft_threads,
             )?;
-            check(unsafe { ds41_bind(draft.block, pool, 0, ring_tokens, dev.long_scores) })?;
+            check(unsafe {
+                ds41_bind(
+                    draft.block,
+                    pool,
+                    0,
+                    ring_tokens,
+                    dev.long_scores,
+                    dev.layers,
+                )
+            })?;
             Some(draft)
         } else {
             None
         };
         let windows = if ring && !o.uncached_single {
             let draft = draft.as_ref().map(|d| d.history);
-            let stride = page_bytes()
+            let stride = page_bytes(o.layers)
                 + if draft.is_some() {
                     BLOCK_SIZE * 3 * 512 * 4
                 } else {
@@ -1446,6 +1511,7 @@ impl Stage {
                 stride * o.num_blocks / MIB
             );
             Some(Windows {
+                target_bytes: page_bytes(o.layers),
                 ring_pages: ring_tokens / BLOCK_SIZE,
                 host: memmap2::MmapMut::map_anon(stride * o.num_blocks)?,
                 pool,
@@ -1508,14 +1574,15 @@ impl Stage {
         let available = budget.saturating_sub(dev.device_bytes);
         let overlay = ring
             && start == 0
-            && end == 40
+            && end == o.layers
             && budget < 32 * 1024 * MIB
             && can_tile
             && width > TILE
             && available / bytes < E
             && available / bytes * bytes
-                >= unsafe { width * ds41_work_size() + ds41_prompt_bytes() }
-                    + PROMPT_SLOTS * strides.iter().map(|x| x.1).max().unwrap_or(0);
+                >= unsafe {
+                    ds41_cache_bytes(o.layers) + width * ds41_work_size() + ds41_prompt_bytes()
+                } + PROMPT_SLOTS * strides.iter().map(|x| x.1).max().unwrap_or(0);
         let reserve = if !overlay && width > TILE {
             unsafe { (width - TILE) * ds41_work_size() + ds41_prompt_bytes() }
         } else {
@@ -1551,7 +1618,7 @@ impl Stage {
         // five additional workspaces and the multi-position graphs.
         let shared_cache = !demand_mode
             && start == 0
-            && end == 40
+            && end == o.layers
             && w.gguf
             && (slots >= 48 || (draft.is_some() && o.parallelism == 1));
         let parallelism = if shared_cache {
@@ -1630,7 +1697,7 @@ impl Stage {
         };
         let cpu_experts = if target_threads > 0 {
             ensure!(
-                can_tile && start == 0 && end == 40 && slots < E && resident == 0,
+                can_tile && start == 0 && end == o.layers && slots < E && resident == 0,
                 "CPU experts require a single GGUF sequence, mapped experts and a partial cache"
             );
             Some(cpu_experts::Host::new(&mut dev, w, target_threads)?)
@@ -1642,7 +1709,7 @@ impl Stage {
         for lane in 0..parallelism {
             let mut dev = match first.take() {
                 Some(d) => d,
-                None => Device::new(id)?,
+                None => Device::new(id, o.layers)?,
             };
             if lane > 0 && score_bytes > 0 {
                 dev.long_scores = dev.alloc(score_bytes, false)?;
@@ -1654,6 +1721,7 @@ impl Stage {
                     (lane * per_lane) as i32,
                     ring_tokens,
                     dev.long_scores,
+                    dev.layers,
                 )
             })?;
             for (j, l) in layers.iter_mut().enumerate() {
@@ -1690,8 +1758,8 @@ impl Stage {
                             ds41_embed(s, work, emb.unwrap(), 1);
                         }
                         for i in lo..hi {
-                            if draft.is_some() && i >= 37 {
-                                ds41_tap(s, work, (i - 37) as i32);
+                            if draft.is_some() && i >= end - DSPARK_TAPS {
+                                ds41_tap(s, work, (i + DSPARK_TAPS - end) as i32);
                             }
                             if let Some(host) = cpu {
                                 status =
@@ -1702,7 +1770,7 @@ impl Stage {
                             } else {
                                 ds41_layer(s, work, &layers[i - start], i as i32, indexed, work);
                             }
-                            if let Some(d) = draft.as_ref().filter(|_| i == 39) {
+                            if let Some(d) = draft.as_ref().filter(|_| i + 1 == end) {
                                 ds41_context(
                                     s,
                                     work,
@@ -1751,7 +1819,7 @@ impl Stage {
         let mut gpu_verification = None;
         let verification = match tiles.as_ref() {
             // The first stage verifies positions supplied by the last stage.
-            Some(t) if end == 20 || draft.is_some() => {
+            Some(t) if end < o.layers || draft.is_some() => {
                 // Verification uses the decoded expert slots. It cannot
                 // alias the prompt buffer that borrows those same slots.
                 let d = &mut lanes[0].dev;
@@ -1761,7 +1829,9 @@ impl Stage {
                     let ptr = d.alloc(WAVE * bytes, false)?;
                     for r in 0..WAVE {
                         let w = unsafe { ptr.add(r * bytes) };
-                        check(unsafe { ds41_bind(w, pool, 0, ring_tokens, d.long_scores) })?;
+                        check(unsafe {
+                            ds41_bind(w, pool, 0, ring_tokens, d.long_scores, d.layers)
+                        })?;
                         separate.push(w);
                     }
                     &separate
@@ -1842,8 +1912,8 @@ impl Drop for Stage {
 // and require exclusive access to the mutable decoder.
 unsafe impl Send for Stage {}
 
-pub fn page_bytes() -> usize {
-    unsafe { ds41_page_bytes() }
+pub fn page_bytes(layers: usize) -> usize {
+    unsafe { ds41_page_bytes(layers) }
 }
 
 /// Exclusive storage while graph streams fill a batch. Consumers can only
@@ -1876,7 +1946,10 @@ impl Decoder {
         device: &candle_core::Device,
         progress: impl FnMut(usize),
     ) -> Result<Self> {
-        ensure!((1..=40).contains(&o.layers) && (1..=MAX_CONTEXT).contains(&o.max_context));
+        ensure!(
+            (1..=i32::MAX as usize).contains(&o.layers)
+                && (1..=MAX_CONTEXT).contains(&o.max_context)
+        );
         ensure!(
             o.num_blocks > 0
                 && o.num_blocks <= u32::MAX as usize / BLOCK_SIZE
@@ -1885,10 +1958,10 @@ impl Decoder {
         let id = i32::try_from(device.as_cuda_device()?.cuda_device().ordinal())?;
         let Range { start, end } = o.local_layers.clone();
         ensure!(
-            (start == 0 || start == 20)
+            (start == 0 || index_source(start))
                 && start < end
                 && end <= o.layers
-                && (end == 20 || end == o.layers),
+                && (index_source(end) || end == o.layers),
             "invalid layer partition"
         );
         let mut o = o.clone();
@@ -1914,8 +1987,14 @@ impl Decoder {
     pub fn logits(&self, rows: usize) -> Result<Output> {
         self.output(rows, V)
     }
+    pub fn input_width(&self) -> usize {
+        state_width(self.stage.start)
+    }
     pub fn activations(&self, rows: usize) -> Result<Output> {
-        self.output(rows, STATE)
+        self.output(
+            rows,
+            state_width(self.stage.start + self.stage.layers.len()),
+        )
     }
 
     pub fn cached_rows(&self, key: EngramKey) -> Option<EngramRows> {
@@ -1970,7 +2049,7 @@ impl Decoder {
         ensure!(if self.last {
             width == V
         } else {
-            width == STATE && n == tokens.len()
+            width == state_width(self.stage.start + self.stage.layers.len()) && n == tokens.len()
         });
         ensure!(self.first == input.is_none());
         let state = if let Some(xs) = input {
@@ -1978,7 +2057,7 @@ impl Decoder {
                 xs.device().same_device(&self.device)
                     && xs.is_contiguous()
                     && xs.dtype() == candle_core::DType::F32
-                    && xs.dims2()? == (tokens.len(), STATE)
+                    && xs.dims2()? == (tokens.len(), state_width(self.stage.start))
             );
             self.device.synchronize()?;
             Some(super::get_cuda_ptr(xs)? as *mut f32)
@@ -2040,9 +2119,6 @@ impl Decoder {
                 let index = chunk * self.parallelism + lane_id;
                 let lane = &mut stage.lanes[lane_id];
                 let d = &lane.dev;
-                if let Some(src) = state {
-                    check(unsafe { ds41_exchange(d.stream, d.w, src.add(index * STATE), false) })?;
-                }
                 check(unsafe {
                     ds41_input(
                         d.stream,
@@ -2052,6 +2128,15 @@ impl Decoder {
                         t.pages.as_ptr(),
                     )
                 })?;
+                if let Some(src) = state {
+                    exchange_states(
+                        d,
+                        &[d.w],
+                        unsafe { src.add(index * state_width(stage.start)) },
+                        false,
+                        stage.start,
+                    )?;
+                }
                 if is_prefill {
                     if let Some(emb) = stage.emb {
                         unsafe { ds41_embed(d.stream, d.w, emb, 1) };
@@ -2062,8 +2147,8 @@ impl Decoder {
                             let data = rows(index, usize::from(i == 14))?;
                             d.transfer_rows(d.w, data)?;
                         }
-                        if stage.draft.is_some() && i >= 37 {
-                            unsafe { ds41_tap(d.stream, d.w, (i - 37) as i32) };
+                        if stage.draft.is_some() && i >= d.layers - DSPARK_TAPS {
+                            unsafe { ds41_tap(d.stream, d.w, (i + DSPARK_TAPS - d.layers) as i32) };
                         }
                         unsafe { ds41_layer(d.stream, d.w, layer, i as i32, stage.indexed, d.w) };
                         if let Some(experts) = stage.demand.get(idx) {
@@ -2098,7 +2183,13 @@ impl Decoder {
                     }
                 }
                 if !self.last {
-                    check(unsafe { ds41_exchange(d.stream, d.w, dst.add(index * STATE), true) })?;
+                    exchange_states(
+                        d,
+                        &[d.w],
+                        unsafe { dst.add(index * width) },
+                        true,
+                        stage.start + stage.layers.len(),
+                    )?;
                 } else if let (Some(h), Some(row)) = (lane.head, t.output) {
                     if is_prefill {
                         let (norm, head) = stage.head.unwrap();
@@ -2331,6 +2422,7 @@ mod runtime {
     }
 
     pub(super) struct Device {
+        pub layers: usize,
         pub long_scores: Ptr,
         hot: RefCell<Option<HotRows>>,
         pub id: i32,
@@ -2342,9 +2434,10 @@ mod runtime {
         graphs: Vec<Ptr>,
     }
     impl Device {
-        pub fn new(id: i32) -> Result<Self> {
+        pub fn new(id: i32, layers: usize) -> Result<Self> {
             check(unsafe { cudaSetDevice(id) })?;
             let mut d = Self {
+                layers,
                 long_scores: null_mut(),
                 hot: RefCell::new(None),
                 id,
@@ -2356,9 +2449,15 @@ mod runtime {
                 graphs: vec![],
             };
             check(unsafe { cudaStreamCreateWithFlags(&mut d.stream, 1) })?;
-            d.w = d.alloc(unsafe { ds41_work_size() }, false)?;
-            check(unsafe { ds41_init(d.w) })?;
+            d.w = d.alloc_owner(1, layers)?;
+            check(unsafe { ds41_init(d.w, layers as i32) })?;
             Ok(d)
+        }
+        pub fn alloc_owner(&mut self, rows: usize, layers: usize) -> Result<Ptr> {
+            let prefix = unsafe { ds41_cache_bytes(layers) };
+            let size = unsafe { rows * ds41_work_size() };
+            let base = self.alloc(prefix + size, false)?;
+            Ok(unsafe { base.add(prefix) })
         }
         pub fn enable_engram(&mut self, bytes: usize) -> Result<()> {
             let n = bytes / PACKET;

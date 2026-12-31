@@ -15,6 +15,17 @@ pub const MAX_CONTEXT: usize = 1024 * 1024;
 #[cfg(not(feature = "cuda"))]
 pub const MAX_CONTEXT: usize = 128 * 1024;
 
+// V4.1's compressor and Engram layout is independent of backbone depth.
+// After the final compressor, every fourth layer reranks its shared keys.
+pub const KV_SOURCES: [usize; 4] = [2, 8, 14, 20];
+pub const LAST_COMPRESSOR: usize = KV_SOURCES[3];
+pub const ENGRAM_LAYERS: [usize; 2] = [1, 14];
+pub const DSPARK_TAPS: usize = 3;
+
+pub fn index_source(layer: usize) -> bool {
+    KV_SOURCES.contains(&layer) || (layer > LAST_COMPRESSOR && (layer - LAST_COMPRESSOR) % 4 == 0)
+}
+
 #[derive(Clone)]
 pub struct Plan {
     pub auto_context: bool,

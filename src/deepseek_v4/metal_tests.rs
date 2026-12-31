@@ -302,7 +302,7 @@ fn synthetic_three_layer_forward_and_dspark() -> Result<()> {
     }
     assert_eq!(decoder.stats()?, [36, 36, 0]);
     // Reuse the synthetic projections for the three draft layers. Attach
-    // them separately since the public loader requires all 40 target layers.
+    // them separately so the same fixture can also test ordinary decoding.
     let d = device.as_metal_device()?.device();
     for i in 0..3 {
         for (name, n, c) in [("gate", F, D), ("up", F, D), ("down", D, F)] {

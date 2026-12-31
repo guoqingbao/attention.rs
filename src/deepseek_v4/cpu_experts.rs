@@ -41,10 +41,10 @@ impl Host {
         let output = d.alloc(WAVE * TOP * D * 4, true)?;
         unsafe { std::ptr::write_bytes(output, 0, WAVE * TOP * D * 4) };
         let ids = d.alloc(WAVE * TOP * 4, true)?;
-        let freq = d.copy(&vec![0; 40 * E * 4])?;
+        let freq = d.copy(&vec![0; d.layers * E * 4])?;
         let failed = Arc::new(AtomicBool::new(false));
         let mut jobs = Vec::new();
-        for i in 0..40 {
+        for i in 0..d.layers {
             let banks = [
                 w.bank(i, 0)?.clone(),
                 w.bank(i, 1)?.clone(),

@@ -475,7 +475,7 @@ impl Loader<'_> {
             sink: self.vector(&key("attn_sinks"), &[64])?,
             oa: self.dense(&key("attn_output_a"), 8192, 4096)?,
             ob: self.dense(&key("attn_output_b"), D, 8192)?,
-            compressor: if !draft && matches!(i, 2 | 8 | 14 | 20) {
+            compressor: if !draft && KV_SOURCES.contains(&i) {
                 Some(Compressor {
                     kv: self.dense(&key("attn_compressor_kv"), 512, D)?,
                     gate: if i < 20 {
@@ -490,7 +490,7 @@ impl Loader<'_> {
             } else {
                 None
             },
-            index: if !draft && matches!(i, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36) {
+            index: if !draft && index_source(i) {
                 Some((
                     self.dense(&key("indexer.attn_q_b"), 4096, 1280)?,
                     self.dense(&key("indexer.proj"), 32, D)?,
@@ -517,12 +517,9 @@ impl Loader<'_> {
 
 // One per physical token: a local key for each layer, three half-rate
 // compressor pairs and four sets of shared keys and index keys.
-fn page_size(layers: usize) -> usize {
-    let sources = [2, 8, 14, 20].iter().filter(|&&i| i < layers).count();
+pub fn page_bytes(layers: usize) -> usize {
+    let sources = KV_SOURCES.iter().filter(|&&i| i < layers).count();
     BLOCK_SIZE * 4 * (layers * 512 + sources.min(3) * 512 + sources * (512 + 128))
-}
-pub fn page_bytes() -> usize {
-    page_size(40)
 }
 
 struct Keys {
@@ -861,11 +858,11 @@ impl Decoder {
         mut progress: impl FnMut(usize),
     ) -> Result<Self> {
         ensure!(
-            w.gguf && (w.draft.is_none() || plan.layers == 40),
-            "Metal requires a GGUF backbone and all 40 layers for DSpark"
+            w.gguf && (w.draft.is_none() || plan.layers >= DSPARK_TAPS),
+            "Metal requires a GGUF backbone and the final target layers for DSpark"
         );
         ensure!(
-            (1..=40).contains(&plan.layers) && plan.local_layers == (0..plan.layers),
+            plan.layers > 0 && plan.local_layers == (0..plan.layers),
             "expected one Metal device"
         );
         ensure!(
@@ -930,7 +927,7 @@ impl Decoder {
         // Reserve space for the six-expert staging area even when most
         // layers fit. Leave 64 MiB for per-position scratch and logits.
         let fixed = loader.bytes + stage.iter().sum::<usize>() + 64 * MIB;
-        let page = page_size(plan.layers)
+        let page = page_bytes(plan.layers)
             + if draft.is_some() {
                 BLOCK_SIZE * 3 * 512 * 4
             } else {
@@ -992,7 +989,7 @@ impl Decoder {
         let draft = draft.map(|ds| Draft::new(ds, d, tokens));
         let pool = |width: usize| d.new_buffer((tokens * width * 4) as u64, SHARED);
         let windows = (0..plan.layers).map(|_| pool(512)).collect();
-        let keys = [2, 8, 14, 20]
+        let keys = KV_SOURCES
             .into_iter()
             .filter(|&i| i < plan.layers)
             .map(|i| Keys {
@@ -1100,8 +1097,9 @@ impl Decoder {
         )?;
         for (i, l) in self.layers.iter().enumerate() {
             if let Some(ds) = &self.draft {
-                if i >= 37 {
-                    ds.tap(&p, w, i - 37)?;
+                let first = self.layers.len() - DSPARK_TAPS;
+                if i >= first {
+                    ds.tap(&p, w, i - first)?;
                 }
             }
             if let Some(e) = &l.engram {

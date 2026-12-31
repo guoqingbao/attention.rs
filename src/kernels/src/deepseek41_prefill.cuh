@@ -275,7 +275,7 @@ extern "C" int ds41_prompt_layer(cudaStream_t s, Work *w, const Layer *layer, in
     before_moe(s, w, layer, i, indexed, n, &ops, max_length);
     router_shared(s, w, l, n, &ops);
     if (ops.status) return ops.status;
-    sort_prompt<<<1, 512, 0, s>>>(w, p, n, l.slots == E ? nullptr : owner->layers[i].stats, pipeline != nullptr);
+    sort_prompt<<<1, 512, 0, s>>>(w, p, n, l.slots == E ? nullptr : owner->cache(i).stats, pipeline != nullptr);
     scatter_routes<<<E, ScatterThreads, 0, s>>>(p, n);
     Segments plan;
     // Only the small segment table crosses to the CPU. We need its exact
@@ -289,7 +289,7 @@ extern "C" int ds41_prompt_layer(cudaStream_t s, Work *w, const Layer *layer, in
     if (capacity < K) return cudaErrorInvalidValue;
     auto stage = [&](const uint32_t *ids, int count) -> const uint32_t * {
         if (l.slots == E) return ids;
-        auto &c = owner->layers[i];
+        auto &c = owner->cache(i);
         auto &a = w->routes;
         expert_lru_ensure_partial(ids, count, c.slot, c.expert, c.age, &c.tick, l.slots, l.resident,
                                   a.slots, a.miss, a.dst, &a.count, c.stats, (int64_t)s);

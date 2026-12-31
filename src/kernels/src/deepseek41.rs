@@ -57,15 +57,30 @@ pub struct DraftCpu {
     pub jobs: [Ptr; 3],
 }
 extern "C" {
-    pub fn ds41_prompt_cache_range(s: Ptr, rows: Ptr, owner: Ptr, n: i32, overwritten: i32) -> i32;
+    pub fn ds41_prompt_cache_range(
+        s: Ptr,
+        rows: Ptr,
+        owner: Ptr,
+        n: i32,
+        overwritten: i32,
+        layers: i32,
+    ) -> i32;
     pub fn ds41_layer_size() -> usize;
     pub fn ds41_work_size() -> usize;
     pub fn ds41_seed(w: Ptr, layer: i32, slots: i32) -> i32;
-    pub fn ds41_init(w: Ptr) -> i32;
-    pub fn ds41_page_bytes() -> usize;
-    pub fn ds41_ring_bytes(pages: usize, tokens: usize) -> usize;
+    pub fn ds41_cache_bytes(layers: usize) -> usize;
+    pub fn ds41_init(w: Ptr, layers: i32) -> i32;
+    pub fn ds41_page_bytes(layers: usize) -> usize;
+    pub fn ds41_ring_bytes(pages: usize, tokens: usize, layers: usize) -> usize;
     pub fn ds41_score_bytes(context: usize) -> usize;
-    pub fn ds41_bind(w: Ptr, pool: Ptr, offset: i32, ring: usize, scores: Ptr) -> i32;
+    pub fn ds41_bind(
+        w: Ptr,
+        pool: Ptr,
+        offset: i32,
+        ring: usize,
+        scores: Ptr,
+        layers: usize,
+    ) -> i32;
     pub fn ds41_input(s: Ptr, w: Ptr, p: i32, token: i32, pages: *const u32) -> i32;
     pub fn ds41_inputs(
         s: Ptr,
@@ -79,8 +94,8 @@ extern "C" {
     pub fn ds41_reuse_rows(s: Ptr, w: Ptr, slot: *const u8) -> i32;
     pub fn ds41_rows(s: Ptr, w: Ptr, src: *const u8) -> i32;
     pub fn ds41_output(s: Ptr, w: Ptr, dst: *mut f32) -> i32;
-    pub fn ds41_exchange(s: Ptr, w: Ptr, data: *mut f32, send: bool) -> i32;
-    pub fn ds41_route_sample(s: Ptr, w: Ptr, out: Ptr) -> i32;
+    pub fn ds41_exchange(s: Ptr, w: Ptr, data: *mut f32, send: bool, n: i32, shared: bool) -> i32;
+    pub fn ds41_route_sample(s: Ptr, w: Ptr, out: Ptr, layers: i32) -> i32;
     pub fn ds41_stats(w: Ptr, layer: i32, out: *mut u64) -> i32;
     pub fn ds41_layer(s: Ptr, w: Ptr, l: *const Layer, i: i32, indexed: bool, cache: Ptr);
     pub fn ds41_window_only(
