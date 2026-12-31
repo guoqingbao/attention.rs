@@ -64,34 +64,85 @@ __global__ void expand(const QkvzTile* tiles, uint2* w) {
     w[i + 8 * 512] = make_uint2(a.y, a.w);
 }
 
-__global__ void project(const uint2* x, const QkvzTile* tiles, B* out, int rows) {
+// Four additional tiles handle the dense beta/alpha projection. They
+// use one warp each to preserve the serial tensor-core accumulation order.
+__global__ void project(const uint2* x, const QkvzTile* tiles, const uint2* ba,
+                        B* qkv, B* z, B* beta, B* alpha, int rows) {
 #if __CUDA_ARCH__ >= 800
     const int lane = threadIdx.x, warp = threadIdx.y, g = lane / 4, c = lane % 4;
     // Pad the last batch to eight rows in registers.
     x += (g < rows ? g : 0) * 512;
     float d[4] = {};
-    #pragma unroll 4
-    for (int j = warp; j < 128; j += 4) {
-        uint4 a = fragment_q8(tiles[blockIdx.x], j, lane);
-        uint2 b = x[j * 4 + c];
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+    if (blockIdx.x < 4) {
+        // Share the loads across all four warps, then accumulate in K order.
+        constexpr int stages = 16;
+        __shared__ uint2 staged[3][stages][32];
+        ba += (blockIdx.x * 16 + g) * 512;
+        #pragma unroll 1
+        for (int base = 0; base < 128; base += stages) {
+            #pragma unroll
+            for (int j = warp; j < stages; j += 4) {
+                const int k = (base + j) * 4 + c;
+                staged[0][j][lane] = ba[k];
+                staged[1][j][lane] = ba[k + 8 * 512];
+                staged[2][j][lane] = x[k];
+            }
+            __syncthreads();
+            if (warp == 0) {
+                #pragma unroll
+                for (int j = 0; j < stages; ++j) {
+                    const auto u = staged[0][j][lane], v = staged[1][j][lane];
+                    const auto a = make_uint4(u.x, v.x, u.y, v.y);
+                    const auto b = staged[2][j][lane];
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+                }
+            }
+            __syncthreads();
+        }
+        if (warp != 0) return;
+    } else {
+        #pragma unroll 4
+        for (int j = warp; j < 128; j += 4) {
+            const auto a = fragment_q8(tiles[blockIdx.x - 4], j, lane);
+            uint2 b = x[j * 4 + c];
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+        }
+        __shared__ float4 sm[4][32];
+        sm[warp][lane] = make_float4(d[0], d[1], d[2], d[3]);
+        __syncthreads();
+        if (warp != 0) return;
+        #pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            const auto p = sm[i][lane];
+            d[0] += p.x; d[1] += p.y; d[2] += p.z; d[3] += p.w;
+        }
     }
-    __shared__ float4 sm[4][32];
-    sm[warp][lane] = make_float4(d[0], d[1], d[2], d[3]);
-    __syncthreads();
-    if (warp != 0) return;
-    #pragma unroll
-    for (int i = 1; i < 4; ++i) {
-        const auto p = sm[i][lane];
-        d[0] += p.x; d[1] += p.y; d[2] += p.z; d[3] += p.w;
+    int tile = blockIdx.x;
+    B* out;
+    int stride;
+    if (tile < 4) {
+        out = tile < 2 ? beta : alpha;
+        stride = 32;
+        tile %= 2;
+    } else if (tile < 516) {
+        out = qkv;
+        stride = 8192;
+        tile -= 4;
+    } else {
+        out = z;
+        stride = 4096;
+        tile -= 516;
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int r = 2 * c + i % 2;
-        if (r < rows) out[r * 12288 + blockIdx.x * 16 + g + i / 2 * 8] = __float2bfloat16(d[i]);
+        if (r < rows) out[r * stride + tile * 16 + g + i / 2 * 8] = __float2bfloat16(d[i]);
     }
 #endif
 }
@@ -102,9 +153,52 @@ extern "C" int gdn_q8_pack(const BlockQ8* w, QkvzTile* tiles, cudaStream_t strea
     return cudaGetLastError();
 }
 
-extern "C" int gdn_q8_project(const uint2* x, const QkvzTile* tiles, void* out,
-                              int rows, cudaStream_t stream) {
-    if (rows == 0) expand<<<dim3(768, 16), 256, 0, stream>>>(tiles, static_cast<uint2*>(out));
-    else project<<<768, dim3(32, 4), 0, stream>>>(x, tiles, static_cast<B*>(out), rows);
+extern "C" int gdn_q8_expand(const QkvzTile* tiles, uint2* out, cudaStream_t stream) {
+    expand<<<dim3(768, 16), 256, 0, stream>>>(tiles, out);
+    return cudaGetLastError();
+}
+
+extern "C" int gdn_q8_project(const uint2* x, const QkvzTile* tiles, const uint2* ba,
+                              B* qkv, B* z, B* beta, B* alpha, int rows, cudaStream_t stream) {
+    project<<<772, dim3(32, 4), 0, stream>>>(x, tiles, ba, qkv, z, beta, alpha, rows);
+    return cudaGetLastError();
+}
+
+// One launch restores every GDN layer after a partial verification.
+// Passing the addresses by value avoids a host-to-device pointer upload.
+namespace {
+struct GdnRestore {
+    struct Layer {
+        const B* conv;
+        const float4* recurrent;
+        float* conv_dst;
+        float4* recurrent_dst;
+    } layers[64];
+};
+
+__global__ void restore_gdn(GdnRestore batch) {
+    const auto& layer = batch.layers[blockIdx.y];
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < 524288 / 4) {
+        layer.recurrent_dst[i] = layer.recurrent[i];
+    } else {
+        const int j = i - 524288 / 4;
+        layer.conv_dst[j] = __bfloat162float(layer.conv[j]);
+    }
+}
+}
+
+extern "C" int gdn_restore_rows(const void* const* ptrs, int count, cudaStream_t stream) {
+    if (count <= 0 || count > 64) return cudaErrorInvalidValue;
+    GdnRestore batch{};
+    for (int i = 0; i < count; ++i) {
+        batch.layers[i] = {
+            static_cast<const B*>(ptrs[4*i]),
+            static_cast<const float4*>(ptrs[4*i+1]),
+            static_cast<float*>(const_cast<void*>(ptrs[4*i+2])),
+            static_cast<float4*>(const_cast<void*>(ptrs[4*i+3]))
+        };
+    }
+    restore_gdn<<<dim3((524288 / 4 + 24576) / 256, count), 256, 0, stream>>>(batch);
     return cudaGetLastError();
 }

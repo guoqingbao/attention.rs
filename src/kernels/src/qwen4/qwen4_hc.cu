@@ -792,13 +792,17 @@ __device__ __forceinline__ float ple_sum(const float (&v)[4], float* partial) {
     return result;
 }
 
+template<typename T>
 __device__ __forceinline__ float ple_round(float x) {
-    return __bfloat162float(__float2bfloat16(x));
+    T y;
+    hc_from_f32(x, &y);
+    return hc_to_f32(y);
 }
 
-__global__ void ple_gate(const BF* key, const BF* value, const BF* query,
-                         const BF* wk, const BF* wq, const BF* wc,
-                         BF* gated, BF* conv, int groups, float eps) {
+template<typename T>
+__global__ void ple_gate(const T* key, const T* value, const T* query,
+                         const T* wk, const T* wq, const T* wc,
+                         T* gated, T* conv, int groups, float eps) {
     __shared__ float partial[16];
     const size_t base = size_t(blockIdx.x) * 2048 + 4 * threadIdx.x;
     const size_t vbase = size_t(blockIdx.x / groups) * 2048 + 4 * threadIdx.x;
@@ -808,39 +812,91 @@ __global__ void ple_gate(const BF* key, const BF* value, const BF* query,
     for (int j = 0; j < 4; ++j) {
         k[j] = hc_to_f32(key[base + j]);
         q[j] = hc_to_f32(query[base + j]);
-        a[j] = k[j] * k[j];
-        b[j] = q[j] * q[j];
+        // Candle materializes the products before reducing, even for FP32.
+        a[j] = __fmul_rn(k[j], k[j]);
+        b[j] = __fmul_rn(q[j], q[j]);
     }
     const float krms = __fsqrt_rn(ple_sum(a, partial) / 2048.f + eps);
     const float qrms = __fsqrt_rn(ple_sum(b, partial) / 2048.f + eps);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int w = wbase + j;
-        const float kn = ple_round(__fdiv_rn(k[j], krms) * (1.f + hc_to_f32(wk[w])));
-        const float qn = ple_round(__fdiv_rn(q[j], qrms) * (1.f + hc_to_f32(wq[w])));
-        a[j] = ple_round(kn * qn);
+        const float kn = ple_round<T>(__fdiv_rn(k[j], krms) * (1.f + hc_to_f32(wk[w])));
+        const float qn = ple_round<T>(__fdiv_rn(q[j], qrms) * (1.f + hc_to_f32(wq[w])));
+        a[j] = ple_round<T>(__fmul_rn(kn, qn));
     }
-    const float dot = ple_round(ple_sum(a, partial));
-    const float d = ple_round(dot * 0.02209708691207961f);
-    const float mag = ple_round(__fsqrt_rn(fmaxf(fabsf(d), 1e-6f)));
-    const float gate = ple_round(__fdiv_rn(1.f, 1.f + expf(-((d > 0) - (d < 0)) * mag)));
+    const float dot = ple_round<T>(ple_sum(a, partial));
+    const float d = ple_round<T>(dot * 0.02209708691207961f);
+    const float mag = ple_round<T>(__fsqrt_rn(fmaxf(fabsf(d), 1e-6f)));
+    const float gate = ple_round<T>(__fdiv_rn(1.f, 1.f + expf(-((d > 0) - (d < 0)) * mag)));
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        g[j] = ple_round(gate * hc_to_f32(value[vbase + j]));
-        gated[base + j] = __float2bfloat16(g[j]);
-        a[j] = g[j] * g[j];
+        g[j] = ple_round<T>(gate * hc_to_f32(value[vbase + j]));
+        hc_from_f32(g[j], gated + base + j);
+        a[j] = __fmul_rn(g[j], g[j]);
     }
     const float rms = __fsqrt_rn(ple_sum(a, partial) / 2048.f + eps);
     #pragma unroll
     for (int j = 0; j < 4; ++j)
-        conv[base + j] = __float2bfloat16(__fdiv_rn(g[j], rms) * (1.f + hc_to_f32(wc[wbase + j])));
+        hc_from_f32(__fdiv_rn(g[j], rms) * (1.f + hc_to_f32(wc[wbase + j])), conv + base + j);
 }
 } // namespace
 
-extern "C" int qwen4_ple_gate(const BF* key, const BF* value, const BF* query,
-                              const BF* wk, const BF* wq, const BF* wc, BF* gated,
-                              BF* conv, int rows, int groups, float eps, int64_t stream) {
-    ple_gate<<<rows, 512, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        key, value, query, wk, wq, wc, gated, conv, groups, eps);
+extern "C" int qwen4_ple_gate(const void* key, const void* value, const void* query,
+                              const void* wk, const void* wq, const void* wc, void* gated,
+                              void* conv, int rows, int groups, float eps, int dtype, int64_t stream) {
+    auto launch = [&](auto scalar) {
+        using T = decltype(scalar);
+        ple_gate<T><<<rows, 512, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+            static_cast<const T*>(key), static_cast<const T*>(value), static_cast<const T*>(query),
+            static_cast<const T*>(wk), static_cast<const T*>(wq), static_cast<const T*>(wc),
+            static_cast<T*>(gated), static_cast<T*>(conv), groups, eps);
+    };
+    if (dtype == 0) launch(BF{});
+    else if (dtype == 1) launch(__half{});
+    else if (dtype == 2) launch(float{});
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+
+// Read the concatenated history without committing any proposals. Preserve
+// separate FP32 products and sums, then round to the model dtype before SiLU.
+namespace {
+template<typename T>
+__global__ void ple_short_conv(const T* input, const float* weight, T* output,
+                                int width, int taps, int dilation, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const size_t stride = size_t(dilation) * width;
+    const float* w = weight + (i % width) * taps;
+    float sum;
+    if (taps == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(w);
+        sum = __fmul_rn(hc_to_f32(input[i]), v.x);
+        sum = __fadd_rn(sum, __fmul_rn(hc_to_f32(input[i + stride]), v.y));
+        sum = __fadd_rn(sum, __fmul_rn(hc_to_f32(input[i + 2 * stride]), v.z));
+        sum = __fadd_rn(sum, __fmul_rn(hc_to_f32(input[i + 3 * stride]), v.w));
+    } else {
+        sum = __fmul_rn(hc_to_f32(input[i]), w[0]);
+        for (int t = 1; t < taps; ++t)
+            sum = __fadd_rn(sum, __fmul_rn(hc_to_f32(input[i + t * stride]), w[t]));
+    }
+    const float z = ple_round<T>(sum);
+    hc_from_f32(z * __fdiv_rn(1.f, 1.f + expf(-z)), output + i);
+}
+}
+
+extern "C" int qwen4_ple_short_conv(const void* input, const float* weight, void* output,
+                                    int rows, int width, int taps, int dilation, int dtype, int64_t stream) {
+    const size_t count = size_t(rows) * width;
+    auto launch = [&](auto scalar) {
+        using T = decltype(scalar);
+        ple_short_conv<T><<<(count + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+            static_cast<const T*>(input), weight, static_cast<T*>(output), width, taps, dilation, count);
+    };
+    if (dtype == 0) launch(BF{});
+    else if (dtype == 1) launch(__half{});
+    else if (dtype == 2) launch(float{});
+    else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }

@@ -92,7 +92,9 @@ pub fn has_gguf_prefill(dtype: GgmlDType) -> bool {
 
 /// F32 activations `[..., K]` × packed GGUF weight `[N, K]` → F32 `[..., N]`.
 ///
-/// Uses packed dot products with Q8_1 activations.
+/// Uses packed dot products with Q8_1 activations. For up to 32 rows on
+/// CUDA, the small-M formats also accept contiguous BF16 activations and
+/// widen to FP32 inside the quantizer.
 pub fn gguf_matmul(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
     gguf_matmul_impl(input, weight, false)
 }
@@ -112,8 +114,13 @@ fn gguf_matmul_impl(input: &Tensor, weight: &QTensor, prefill: bool) -> Result<T
     }
     #[cfg(feature = "cuda")]
     {
-        if input.dtype() != DType::F32 || !input.device().same_device(&weight.device()) {
-            candle_core::bail!("GGUF matmul needs F32 activations on the weight device");
+        let direct = !prefill
+            && input.dtype() == DType::BF16
+            && has_small_m_gguf_kernel(weight.dtype())
+            && input.elem_count() <= 32 * input.dim(candle_core::D::Minus1)?;
+        if (!direct && input.dtype() != DType::F32) || !input.device().same_device(&weight.device())
+        {
+            candle_core::bail!("GGUF matmul needs FP32 or supported small-batch BF16 activations on the weight device");
         }
         if weight.dtype().is_extended_gguf() {
             return extended_cuda(input, weight, None);
@@ -264,12 +271,16 @@ impl GgufIqMatMul {
         if x.dtype() == DType::F16 {
             return self.prefill(x, x_l, size_m, output_shape);
         }
-        let input = x.as_cuda_slice::<f32>()?;
-        let input = input.slice(x_l.start_offset()..x_l.start_offset() + x_l.shape().elem_count());
+        let range = x_l.start_offset()..x_l.start_offset() + x_l.shape().elem_count();
+        let bf16 = x.dtype() == DType::BF16;
+        let input_ptr = if bf16 {
+            *x.as_cuda_slice::<half::bf16>()?.slice(range).device_ptr()
+        } else {
+            *x.as_cuda_slice::<f32>()?.slice(range).device_ptr()
+        };
         let dev = x.device().clone();
         let output = unsafe { dev.alloc::<f32>(output_shape.elem_count()) }.w()?;
         let stream = *dev.cu_stream() as i64;
-        let input_ptr = *input.device_ptr() as *const f32;
         let weight_ptr = self.weight_ptr as *const std::ffi::c_void;
         let output_ptr = *output.device_ptr() as *mut f32;
 
@@ -279,7 +290,8 @@ impl GgufIqMatMul {
             let use_multi = size_m <= 32 && matches!(self.dtype, 0 | 1 | 4 | 5);
             if use_multi {
                 crate::kernels::ffi::gguf_gemm_multi(
-                    input_ptr,
+                    input_ptr as *const _,
+                    bf16 as i32,
                     weight_ptr,
                     output_ptr,
                     size_m as i32,
@@ -290,7 +302,7 @@ impl GgufIqMatMul {
                 );
             } else {
                 gguf_gemm(
-                    input_ptr,
+                    input_ptr as *const f32,
                     weight_ptr,
                     output_ptr,
                     size_m as i32,
@@ -617,6 +629,50 @@ fn q6_k_decodes_each_signed_byte_independently() -> Result<()> {
             "Q6_K rows {start}..{} max error {err}",
             start + 8
         );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn small_batch_bf16_quantizes_like_explicit_fp32_cast() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    let weights = Tensor::rand(-0.5f32, 0.5, (17, 512), &dev)?;
+    let x = Tensor::randn(0f32, 1., (33, 512), &dev)?.to_dtype(DType::BF16)?;
+    for dtype in [
+        GgmlDType::Q8_0,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+    ] {
+        let packed = QTensor::quantize_on_device(&weights, dtype, &dev)?;
+        for m in [1, 3, 8, 16, 32] {
+            let input = x.narrow(0, 1, m)?;
+            let y = gguf_matmul(&input, &packed)?;
+            let reference = gguf_matmul(&input.to_dtype(DType::F32)?, &packed)?;
+            assert_eq!((y - reference)?.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn small_batch_q8_reads_both_payload_alignments() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    for k in [96, 512] {
+        let w = Tensor::rand(-1f32, 1., (17, k), &dev)?;
+        let w = QTensor::quantize_on_device(&w, GgmlDType::Q8_0, &dev)?;
+        let expected = w.dequantize(&dev)?.t()?.contiguous()?;
+        let eye = Tensor::eye(k, DType::BF16, &dev)?;
+        for start in (0..k).step_by(8) {
+            let y = gguf_matmul(&eye.narrow(0, start, 8)?, &w)?;
+            let e = (y - expected.narrow(0, start, 8)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(e < 1e-6, "K={k} start={start} err={e}");
+        }
     }
     Ok(())
 }

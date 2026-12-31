@@ -3588,11 +3588,9 @@ impl Q8Qkvz {
         let dev = self.0.device();
         let w = cuda_full_write_output((12288, 2048), DType::BF16, dev)?;
         let rc = unsafe {
-            ffi::gdn_q8_project(
-                std::ptr::null(),
+            ffi::gdn_q8_expand(
                 crate::qwen4::get_cuda_ptr(&self.0)?,
                 get_cuda_mut_ptr(&w)?,
-                0,
                 *dev.as_cuda_device()?.cu_stream() as i64,
             )
         };
@@ -3602,21 +3600,47 @@ impl Q8Qkvz {
         Ok(w)
     }
 
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    pub fn forward(&self, x: &Tensor, ba: &Tensor) -> Result<[Tensor; 4]> {
         let dev = self.0.device();
         let (rows, k) = x.dims2()?;
-        if !dev.same_device(x.device()) || x.dtype() != DType::BF16 || k != 2048 {
-            candle_core::bail!("GDN Q8_0 input must be BF16 [tokens,2048] on the weight device");
+        if k != 2048
+            || ba.dims() != [64, 2048]
+            || [x, ba]
+                .iter()
+                .any(|t| !dev.same_device(t.device()) || t.dtype() != DType::BF16)
+        {
+            candle_core::bail!(
+                "GDN Q8_0 requires BF16 [tokens,2048] and [64,2048] on the weight device"
+            );
         }
-        if !(1..=8).contains(&rows) || !x.is_contiguous() || x.layout().start_offset() % 4 != 0 {
-            return x.matmul(&self.expand()?.t()?);
+        if !(1..=8).contains(&rows)
+            || [x, ba]
+                .iter()
+                .any(|t| !t.is_contiguous() || t.layout().start_offset() % 4 != 0)
+        {
+            let qkvz = x.matmul(&self.expand()?.t()?)?;
+            let ba = x.matmul(&ba.t()?)?;
+            if let Some(outputs) = try_unpack_projected(&qkvz, &ba, 8192, 4096, 32)? {
+                return Ok(outputs);
+            }
+            return Ok([
+                qkvz.narrow(1, 0, 8192)?.contiguous()?,
+                qkvz.narrow(1, 8192, 4096)?.contiguous()?,
+                ba.narrow(1, 0, 32)?.contiguous()?,
+                ba.narrow(1, 32, 32)?.contiguous()?,
+            ]);
         }
-        let y = cuda_full_write_output((rows, 12288), DType::BF16, dev)?;
+        let alloc = |w: usize| cuda_full_write_output((rows, w), DType::BF16, dev);
+        let y = [alloc(8192)?, alloc(4096)?, alloc(32)?, alloc(32)?];
         let rc = unsafe {
             ffi::gdn_q8_project(
                 get_cuda_const_ptr(x)?,
                 crate::qwen4::get_cuda_ptr(&self.0)?,
-                get_cuda_mut_ptr(&y)?,
+                get_cuda_const_ptr(ba)?,
+                get_cuda_mut_ptr(&y[0])?,
+                get_cuda_mut_ptr(&y[1])?,
+                get_cuda_mut_ptr(&y[2])?,
+                get_cuda_mut_ptr(&y[3])?,
                 rows as i32,
                 *dev.as_cuda_device()?.cu_stream() as i64,
             )
@@ -3659,7 +3683,13 @@ fn q8_qkvz_preserves_weights_and_bf16_projection() -> Result<()> {
     );
     for n in [1, 2, 3, 4, 5, 6, 7, 8, 11] {
         let x = Tensor::randn(0f32, 0.5, (n, 2048), &dev)?.to_dtype(DType::BF16)?;
-        let y = packed.forward(&x)?;
+        let ba = Tensor::randn(0f32, 0.05, (64, 2048), &dev)?.to_dtype(DType::BF16)?;
+        let [qkv, z, b, a] = packed.forward(&x, &ba)?;
+        let y = Tensor::cat(&[qkv, z], 1)?;
+        let ba_diff = (Tensor::cat(&[b, a], 1)?.to_dtype(DType::F32)?
+            - x.matmul(&ba.t()?)?.to_dtype(DType::F32)?)?
+        .abs()?;
+        assert!(ba_diff.max_all()?.to_scalar::<f32>()? <= 0.03125);
         let reference = x.matmul(&expected.t()?)?;
         let diff = (y.to_dtype(DType::F32)? - reference.to_dtype(DType::F32)?)?.abs()?;
         let max = diff.max_all()?.to_scalar::<f32>()?;
@@ -3692,6 +3722,105 @@ fn tiled_prefill_conv_matches_snapshot_path() -> Result<()> {
                 .to_scalar::<f32>()?,
             0.
         );
+    }
+    Ok(())
+}
+
+/// Gather the selected convolution and recurrent snapshots into a single
+/// launch. Return false before touching the cache for other model layouts.
+#[cfg(feature = "cuda")]
+pub fn try_restore_rows(
+    cache: &mut crate::mamba_cache::MambaCache,
+    layers: &[(usize, &Tensor, &Tensor)],
+    slot: usize,
+    index: usize,
+) -> Result<bool> {
+    if cache.num_gdn_layers() != layers.len() || !(1..=64).contains(&layers.len()) {
+        return Ok(false);
+    }
+    let dev = layers[0].1.device();
+    if !dev.is_cuda() {
+        return Ok(false);
+    }
+    let mut ptrs = Vec::with_capacity(layers.len() * 4);
+    for (i, &(layer, conv, rec)) in layers.iter().enumerate() {
+        if layer != i {
+            return Ok(false);
+        }
+        let dst = cache.conv_state(layer);
+        let state = cache.recurrent_state(layer);
+        for (t, row, width, dtype) in [
+            (conv, index, 24576, DType::BF16),
+            (rec, index, 524288, DType::F32),
+            (dst, slot, 24576, DType::F32),
+            (state, slot, 524288, DType::F32),
+        ] {
+            let n = t.dim(0)?;
+            if row >= n
+                || t.elem_count() / n != width
+                || t.dtype() != dtype
+                || !t.is_contiguous()
+                || !dev.same_device(t.device())
+            {
+                return Ok(false);
+            }
+            let base = crate::qwen4::get_cuda_ptr(t)?;
+            if (base as usize) % 16 != 0 {
+                return Ok(false);
+            }
+            ptrs.push(base.wrapping_byte_add(row * width * dtype.size_in_bytes()));
+        }
+    }
+    let status = unsafe {
+        crate::kernels::ffi::gdn_restore_rows(
+            ptrs.as_ptr(),
+            layers.len() as i32,
+            crate::qwen4::get_cuda_stream(dev)?,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("GDN rollback launch failed: {status}");
+    }
+    Ok(true)
+}
+
+#[cfg(all(feature = "cuda", test))]
+#[test]
+fn restore_only_selected_slot_and_snapshot() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let mut cache = crate::mamba_cache::MambaCache::new(
+        2,
+        2,
+        8192,
+        4,
+        32,
+        128,
+        128,
+        DType::F32,
+        DType::F32,
+        &dev,
+    )?;
+    let conv = Tensor::randn(0f32, 1., (4, 8192, 3), &dev)?.to_dtype(DType::BF16)?;
+    let rec = Tensor::randn(0f32, 1., (4, 32, 128, 128), &dev)?;
+    let layers = [(0, &conv, &rec), (1, &conv, &rec)];
+    assert!(!try_restore_rows(&mut cache, &layers, 1, 4)?);
+    for row in [2, 0, 3] {
+        assert!(try_restore_rows(&mut cache, &layers, 1, row)?);
+        for i in 0..2 {
+            for (dst, src) in [
+                (cache.conv_state(i), &conv),
+                (cache.recurrent_state(i), &rec),
+            ] {
+                assert_eq!(dst.get(0)?.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+                assert_eq!(
+                    (dst.get(1)? - src.get(row)?.to_dtype(DType::F32)?)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?,
+                    0.
+                );
+            }
+        }
     }
     Ok(())
 }

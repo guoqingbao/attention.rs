@@ -741,7 +741,8 @@ extern "C" {
     // Small-M GGUF matmul (decode batches, M <= 32). Unpacks each weight
     // subblock once and reuses it across all tokens.
     pub fn gguf_gemm_multi(
-        input: *const f32,
+        input: *const c_void,
+        bf16: i32,
         weights: *const c_void,
         output: *mut f32,
         size_m: i32,
@@ -2906,10 +2907,16 @@ extern "C" {
 
     // Grouped-Query varlen recurrence (num_k_heads != num_v_heads, fused q_scale)
     pub fn gdn_q8_pack(weight: *const c_void, tiles: *mut c_void, stream: i64) -> i32;
+    pub fn gdn_restore_rows(layers: *const *const c_void, count: i32, stream: i64) -> i32;
+    pub fn gdn_q8_expand(tiles: *const c_void, out: *mut c_void, stream: i64) -> i32;
     pub fn gdn_q8_project(
         x: *const c_void,
         tiles: *const c_void,
-        out: *mut c_void,
+        ba: *const c_void,
+        qkv: *mut c_void,
+        z: *mut c_void,
+        beta: *mut c_void,
+        alpha: *mut c_void,
         rows: i32,
         stream: i64,
     ) -> i32;
@@ -5060,6 +5067,18 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn qwen4_ple_short_conv(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        rows: c_int,
+        width: c_int,
+        taps: c_int,
+        dilation: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn qwen4_ple_gate(
         key: *const c_void,
         value: *const c_void,
@@ -5072,6 +5091,7 @@ extern "C" {
         rows: c_int,
         groups: c_int,
         eps: f32,
+        dtype: c_int,
         stream: i64,
     ) -> c_int;
 

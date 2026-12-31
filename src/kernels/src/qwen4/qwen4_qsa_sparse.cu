@@ -944,15 +944,6 @@ __device__ __forceinline__ unsigned qsa_pack(float a, float b) {
          (unsigned(__bfloat16_as_ushort(__float2bfloat16(b))) << 16);
 }
 
-// Pair addresses use the BF16 layout. Q8_0 packs 16 pairs per scale.
-template<bool Q8>
-__device__ __forceinline__ unsigned qsa_pair(const unsigned* cache, int64_t pair) {
-  if constexpr (!Q8) return cache[pair];
-  const auto& b = reinterpret_cast<const QsaQ8Block*>(cache)[pair / 16];
-  const int j = (pair % 16) * 2;
-  const float scale = __half2float(b.scale);
-  return qsa_pack(scale * b.data[j], scale * b.data[j + 1]);
-}
 #endif
 
 __device__ __forceinline__ int qsa_value_column(int i, int g) {
@@ -1017,7 +1008,17 @@ __global__ void qsa_gqa_mma(
       for (int h = 0; h < 2; ++h) {
         const int64_t p = off[h] + c + 8 * t;
         if (off[h] < 0) x[h] = {};
-        else if constexpr (Q8) x[h] = make_uint2(qsa_pair<true>(keys,p),qsa_pair<true>(keys,p+1));
+        else if constexpr (Q8) {
+          // Each token starts on a block boundary. off includes c in
+          // [0,3], so shifting by four recovers its first Q8_0 block.
+          const auto& block = reinterpret_cast<const QsaQ8Block*>(keys)[(off[h] >> 4) + t / 2];
+          const float d = __half2float(block.scale);
+          const auto* src = reinterpret_cast<const unsigned short*>(block.data + (t % 2) * 16 + c * 4);
+          const unsigned code = src[0] | (unsigned(src[1]) << 16);
+          const auto* bytes = reinterpret_cast<const int8_t*>(&code);
+          x[h] = make_uint2(qsa_pack(bytes[0] * d, bytes[1] * d),
+                            qsa_pack(bytes[2] * d, bytes[3] * d));
+        }
         else x[h] = *reinterpret_cast<const uint2*>(keys + p);
       }
       qsa_mma(s, x[0].x,x[1].x,x[0].y,x[1].y,q[2*t],q[2*t+1]);
@@ -1062,12 +1063,15 @@ __global__ void qsa_gqa_mma(
         const int64_t p = off[h] + 3 * c + 16 * t;
         if (off[h] < 0) x[h] = {};
         else if constexpr (Q8) {
-          const auto& block = reinterpret_cast<const QsaQ8Block*>(values)[p / 16];
+          const auto& block = reinterpret_cast<const QsaQ8Block*>(values)[(off[h] >> 4) + t];
           const float d = __half2float(block.scale);
+          const auto* src = reinterpret_cast<const unsigned short*>(block.data + c * 8);
+          const uint2 code = make_uint2(src[0] | (unsigned(src[1]) << 16), src[2] | (unsigned(src[3]) << 16));
+          const auto* bytes = reinterpret_cast<const int8_t*>(&code);
           unsigned* words = reinterpret_cast<unsigned*>(&x[h]);
           #pragma unroll
           for (int j = 0; j < 4; ++j)
-            words[j] = qsa_pack(block.data[c * 8 + 2 * j] * d, block.data[c * 8 + 2 * j + 1] * d);
+            words[j] = qsa_pack(bytes[2 * j] * d, bytes[2 * j + 1] * d);
         } else x[h] = *reinterpret_cast<const uint4*>(values + p);
       }
       #pragma unroll

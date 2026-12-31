@@ -191,6 +191,7 @@ pub fn try_gguf_experts(
         || !(1..=65536).contains(&experts)
         || gate.shape() != up.shape()
         || down.shape().dims() != [experts, 2048, 512]
+        || (down_fmt == 5 && down.device_ptr()? as usize % 4 != 0)
     {
         return Ok(None);
     }
@@ -1809,7 +1810,7 @@ pub fn qsa_sparse_attention(
     candle_core::bail!("Qwen4 QSA sparse attention requires cuda feature")
 }
 
-/// Fused PLE gate for the BF16 2048-wide Qwen4 hyper-connection groups.
+/// Fused PLE gate for 2048-wide Qwen4 hyper-connection groups.
 #[cfg(feature = "cuda")]
 pub fn try_ple_gate(
     key: &Tensor,
@@ -1820,7 +1821,9 @@ pub fn try_ple_gate(
 ) -> Result<Option<(Tensor, Tensor)>> {
     let (tokens, groups, width) = query.dims3()?;
     let device = query.device();
-    if !device.is_cuda()
+    let dtype = query.dtype();
+    if !matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+        || !device.is_cuda()
         || width != 2048
         || tokens == 0
         || groups == 0
@@ -1828,15 +1831,17 @@ pub fn try_ple_gate(
         || key.dims() != query.dims()
         || value.dims() != [tokens, width]
         || norms.iter().any(|w| w.dims() != [groups, width])
-        || [key, value, query].into_iter().chain(norms).any(|x| {
-            x.dtype() != DType::BF16 || !x.is_contiguous() || !device.same_device(x.device())
-        })
+        || [key, value, query]
+            .into_iter()
+            .chain(norms)
+            .any(|x| x.dtype() != dtype || !x.is_contiguous() || !device.same_device(x.device()))
     {
         return Ok(None);
     }
     let shape = (tokens, groups * width);
-    let gated = Tensor::zeros(shape, DType::BF16, device)?;
-    let conv = Tensor::zeros_like(&gated)?;
+    // One block fills all 2048 channels of a token and group.
+    let gated = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let conv = unsafe { Tensor::empty_(shape, dtype, device)? };
     let status = unsafe {
         crate::kernels::ffi::qwen4_ple_gate(
             get_cuda_ptr(key)?,
@@ -1850,6 +1855,7 @@ pub fn try_ple_gate(
             (tokens * groups) as i32,
             groups as i32,
             eps,
+            dtype_code(dtype)?,
             get_cuda_stream(device)?,
         )
     };
@@ -2491,52 +2497,54 @@ fn qsa_q8_matches_unpacking_physical_pages() -> Result<()> {
 
 #[cfg(all(test, feature = "cuda"))]
 #[test]
-fn ple_gate_matches_bf16_boundaries() -> Result<()> {
+fn ple_gate_matches_model_rounding() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    let dtype = DType::BF16;
-    let (tokens, groups, h) = (128, 4, 2048);
-    let random = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &dev)?.to_dtype(dtype);
-    let key = random(&[tokens, groups, h])?;
-    let query = random(&[tokens, groups, h])?;
-    let value = random(&[tokens, h])?;
-    let wk = random(&[groups, h])?;
-    let wq = random(&[groups, h])?;
-    let wc = random(&[groups, h])?;
-    let eps = 1e-6;
-    let norm = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
-        let x = x.to_dtype(DType::F32)?;
-        let var = x.sqr()?.mean_keepdim(2)?;
-        x.broadcast_div(&(var + eps)?.sqrt()?)?
-            .broadcast_mul(&(w.to_dtype(DType::F32)? + 1.)?)?
-            .to_dtype(dtype)
-    };
-    let kn = norm(&key, &wk)?.to_dtype(DType::F32)?;
-    let qn = norm(&query, &wq)?.to_dtype(DType::F32)?;
-    let dot = (kn * qn)?
-        .to_dtype(dtype)?
-        .to_dtype(DType::F32)?
-        .sum_keepdim(2)?
-        .to_dtype(dtype)?;
-    let d = (dot.to_dtype(DType::F32)? / (h as f64).sqrt())?
-        .to_dtype(dtype)?
-        .to_dtype(DType::F32)?;
-    let zeros = d.zeros_like()?;
-    let sign = (d.gt(&zeros)?.to_dtype(DType::F32)? - d.lt(&zeros)?.to_dtype(DType::F32)?)?;
-    let mag = d.abs()?.maximum(1e-6f64)?.sqrt()?.to_dtype(dtype)?;
-    let g = candle_nn::ops::sigmoid(&(sign * mag.to_dtype(DType::F32)?)?)?.to_dtype(dtype)?;
-    let gated = g
-        .to_dtype(DType::F32)?
-        .broadcast_mul(&value.unsqueeze(1)?.to_dtype(DType::F32)?)?
-        .to_dtype(dtype)?;
-    let conv = norm(&gated, &wc)?;
-    let (got, got_conv) = try_ple_gate(&key, &value, &query, [&wk, &wq, &wc], eps as f32)?.unwrap();
-    for (label, actual, expected) in [("gated", got, gated), ("conv", got_conv, conv)] {
-        let diff = (actual.to_dtype(DType::F32)?
-            - expected.flatten_from(1)?.to_dtype(DType::F32)?)?
-        .abs()?;
-        let max = diff.max_all()?.to_scalar::<f32>()?;
-        let mean = diff.mean_all()?.to_scalar::<f32>()?;
-        assert_eq!(max, 0., "{label} max {max} mean {mean}");
+    for dtype in [DType::BF16, DType::F16, DType::F32] {
+        let (tokens, groups, h) = (128, 4, 2048);
+        let random = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &dev)?.to_dtype(dtype);
+        let key = random(&[tokens, groups, h])?;
+        let query = random(&[tokens, groups, h])?;
+        let value = random(&[tokens, h])?;
+        let wk = random(&[groups, h])?;
+        let wq = random(&[groups, h])?;
+        let wc = random(&[groups, h])?;
+        let eps = 1e-6;
+        let norm = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
+            let x = x.to_dtype(DType::F32)?;
+            let var = x.sqr()?.mean_keepdim(2)?;
+            x.broadcast_div(&(var + eps)?.sqrt()?)?
+                .broadcast_mul(&(w.to_dtype(DType::F32)? + 1.)?)?
+                .to_dtype(dtype)
+        };
+        let kn = norm(&key, &wk)?.to_dtype(DType::F32)?;
+        let qn = norm(&query, &wq)?.to_dtype(DType::F32)?;
+        let dot = (kn * qn)?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?
+            .sum_keepdim(2)?
+            .to_dtype(dtype)?;
+        let d = (dot.to_dtype(DType::F32)? / (h as f64).sqrt())?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?;
+        let zeros = d.zeros_like()?;
+        let sign = (d.gt(&zeros)?.to_dtype(DType::F32)? - d.lt(&zeros)?.to_dtype(DType::F32)?)?;
+        let mag = d.abs()?.maximum(1e-6f64)?.sqrt()?.to_dtype(dtype)?;
+        let g = candle_nn::ops::sigmoid(&(sign * mag.to_dtype(DType::F32)?)?)?.to_dtype(dtype)?;
+        let gated = g
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&value.unsqueeze(1)?.to_dtype(DType::F32)?)?
+            .to_dtype(dtype)?;
+        let conv = norm(&gated, &wc)?;
+        let (got, got_conv) =
+            try_ple_gate(&key, &value, &query, [&wk, &wq, &wc], eps as f32)?.unwrap();
+        for (label, actual, expected) in [("gated", got, gated), ("conv", got_conv, conv)] {
+            let diff = (actual.to_dtype(DType::F32)?
+                - expected.flatten_from(1)?.to_dtype(DType::F32)?)?
+            .abs()?;
+            let max = diff.max_all()?.to_scalar::<f32>()?;
+            let mean = diff.mean_all()?.to_scalar::<f32>()?;
+            assert_eq!(max, 0., "{dtype:?} {label} max {max} mean {mean}");
+        }
     }
     Ok(())
 }
@@ -2692,6 +2700,97 @@ fn prefill_row_matches_cast_and_shared_scale() -> Result<()> {
                 .to_scalar::<f32>()?,
             0.
         );
+    }
+    Ok(())
+}
+
+/// Apply a dilated depthwise convolution and SiLU to a sequence preceded
+/// by its history. The caller decides which rows to commit after verification.
+#[cfg(feature = "cuda")]
+pub fn try_ple_short_conv(
+    input: &Tensor,
+    weight: &Tensor,
+    rows: usize,
+    dilation: usize,
+) -> Result<Option<Tensor>> {
+    let dev = input.device();
+    let Ok((width, taps)) = weight.dims2() else {
+        return Ok(None);
+    };
+    let dtype = input.dtype();
+    if !dev.is_cuda()
+        || !matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+        || [rows, width, taps, dilation]
+            .iter()
+            .any(|&s| s == 0 || s > i32::MAX as usize)
+        || rows.saturating_mul(width).div_ceil(256) > i32::MAX as usize
+        || input.dims() != [rows + (taps - 1) * dilation, width]
+        || !input.is_contiguous()
+        || weight.dtype() != DType::F32
+        || !weight.is_contiguous()
+        || (taps == 4 && weight.layout().start_offset() % 4 != 0)
+        || !dev.same_device(weight.device())
+    {
+        return Ok(None);
+    }
+    // Each thread writes one channel of one output row.
+    let y = unsafe { Tensor::empty_((rows, width), dtype, dev)? };
+    let rc = unsafe {
+        crate::kernels::ffi::qwen4_ple_short_conv(
+            get_cuda_ptr(input)?,
+            get_cuda_ptr(weight)?,
+            get_cuda_ptr_mut(&y)?,
+            rows as i32,
+            width as i32,
+            taps as i32,
+            dilation as i32,
+            dtype_code(dtype)?,
+            get_cuda_stream(dev)?,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("PLE convolution failed: {rc}");
+    }
+    Ok(Some(y))
+}
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn ple_short_conv_matches_separate_taps() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for dtype in [DType::BF16, DType::F16, DType::F32] {
+        for (n, d, h, k) in [
+            (2, 1, 8192, 4),
+            (8, 3, 8192, 4),
+            (257, 3, 8192, 4),
+            (19, 2, 513, 3),
+        ] {
+            let w = Tensor::randn(0f32, 0.5, (h, k), &dev)?;
+            let len = n + (k - 1) * d;
+            let x = Tensor::randn(0f32, 1., (len + 1, h), &dev)?
+                .to_dtype(dtype)?
+                .narrow(0, 1, len)?;
+            let y = try_ple_short_conv(&x, &w, n, d)?.unwrap();
+            let x = x.to_dtype(DType::F32)?;
+            let tap = |i| {
+                x.narrow(0, i * d, n)?
+                    .broadcast_mul(&w.narrow(1, i, 1)?.reshape(h)?)
+            };
+            let mut acc = tap(0)?;
+            for i in 1..k {
+                acc = (acc + tap(i)?)?;
+            }
+            let z = acc.to_dtype(dtype)?.to_dtype(DType::F32)?;
+            let reference = (&z * candle_nn::ops::sigmoid(&z)?)?.to_dtype(dtype)?;
+            assert_eq!(
+                (y - reference)?
+                    .to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?,
+                0.,
+                "{dtype:?} {n} rows"
+            );
+        }
     }
     Ok(())
 }

@@ -355,7 +355,7 @@ extern "C" int qwen4_gguf_experts(const float* x, const void* gate, const void* 
         expert_down<block_q5_K, 16, vec_dot_q5_K_q8_1><<<dim3(512, routes), 128, 0, stream>>>(
             (const block_q5_K*)down, q, ids, scores, out, experts);
     else
-        expert_down<block_q6_K, 32, vec_dot_q6_K_q8_1><<<dim3(512, routes), 128, 0, stream>>>(
+        expert_down<block_q6_K, 32, dot_q6_blocks<true>><<<dim3(512, routes), 128, 0, stream>>>(
             (const block_q6_K*)down, q, ids, scores, out, experts);
     return cudaGetLastError();
 }

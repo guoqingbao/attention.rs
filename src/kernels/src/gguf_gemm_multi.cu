@@ -16,6 +16,7 @@
  */
 #include "gguf/gguf.cuh"
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -195,8 +196,19 @@ __global__ void gguf_gemm_multi_kernel(
             const uint8_t *wrow = weights + static_cast<size_t>(row) * w_row_bytes;
             if constexpr (FMT == FMT_Q8_0) {
                 const block_q8_0 *b = reinterpret_cast<const block_q8_0 *>(wrow) + sub;
-                load_words8<2>(reinterpret_cast<const uint8_t *>(b->qs),
-                               reinterpret_cast<int *>(w[r]));
+                // Two Q8_0 blocks occupy 17 aligned words. A shifted
+                // load on the first payload can read the next scale.
+                if ((size_k % 64) == 0 && (reinterpret_cast<uintptr_t>(wrow) & 3) == 0) {
+                    const auto* pair = reinterpret_cast<const uint32_t*>(wrow) + (sub / 2) * 17;
+                    const int offset = (sub & 1) * 8;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        w[r][i] = __funnelshift_rc(pair[offset + i], pair[offset + i + 1],
+                                                   16 + (sub & 1) * 16);
+                } else {
+                    load_words8<2>(reinterpret_cast<const uint8_t*>(b->qs),
+                                   reinterpret_cast<int*>(w[r]));
+                }
                 scale[r] = __half2float(b->d);
                 minv[r] = 0.0f;
             } else {
@@ -258,8 +270,9 @@ __global__ void gguf_gemm_multi_kernel(
     }
 }
 
+template<typename T>
 __global__ void gguf_quantize_q8_1_multi(
-    const float *__restrict__ x, void *__restrict__ vy, int kx, int kx_padded) {
+    const T *__restrict__ x, void *__restrict__ vy, int kx, int kx_padded) {
     const int ix = blockDim.x * blockIdx.x + threadIdx.x;
     if (ix >= kx_padded) return;
     const int iy = blockDim.y * blockIdx.y + threadIdx.y;
@@ -268,7 +281,7 @@ __global__ void gguf_quantize_q8_1_multi(
     const int ib = i_padded / QK8_1;
     const int iqs = i_padded % QK8_1;
 
-    const float xi = ix < kx ? x[iy * kx + ix] : 0.0f;
+    const float xi = ix < kx ? float(x[iy * kx + ix]) : 0.0f;
     float amax = fabsf(xi);
     float sum = xi;
     amax = warp_reduce_max(amax);
@@ -284,7 +297,7 @@ __global__ void gguf_quantize_q8_1_multi(
 } // namespace
 
 extern "C" void gguf_gemm_multi(
-    const float *inputs, const void *weights, float *outputs, int size_m, int size_n,
+    const void *inputs, int bf16, const void *weights, float *outputs, int size_m, int size_n,
     int size_k, int quant_type, cudaStream_t stream) {
     constexpr int k_row_padding = 512;
     if (size_m <= 0 || size_n <= 0 || size_k <= 0 || (size_k % Q8_BLOCK) != 0) return;
@@ -298,8 +311,13 @@ extern "C" void gguf_gemm_multi(
     }
     constexpr int quant_threads = 256;
     dim3 qgrid((k_padded + quant_threads - 1) / quant_threads, size_m, 1);
-    gguf_quantize_q8_1_multi<<<qgrid, dim3(quant_threads, 1, 1), 0, stream>>>(
-        inputs, input_q8, size_k, k_padded);
+    if (bf16) {
+        gguf_quantize_q8_1_multi<<<qgrid, quant_threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(inputs), input_q8, size_k, k_padded);
+    } else {
+        gguf_quantize_q8_1_multi<<<qgrid, quant_threads, 0, stream>>>(
+            static_cast<const float*>(inputs), input_q8, size_k, k_padded);
+    }
 
     const dim3 block(WARP, WARPS_PER_BLOCK, 1);
     const q8_block_p *y = reinterpret_cast<const q8_block_p *>(input_q8);
