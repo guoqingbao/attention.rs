@@ -12,6 +12,33 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+// Copy whole packed rows in aligned words where possible. Some GGUF blocks
+// have a byte size that is not a multiple of four.
+template <typename T>
+static __global__ void gguf_gather_rows(const T *table, const uint32_t *ids,
+                                        T *output, size_t stride, uint32_t rows) {
+    const uint32_t token = ids[blockIdx.x];
+    const size_t row = token < rows ? token : rows - 1;
+    const T *src = table + row * stride;
+    T *dst = output + blockIdx.x * stride;
+    for (size_t i = threadIdx.x; i < stride; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+extern "C" int gguf_gather_rows_cuda(const uint8_t *table, const uint32_t *ids,
+                                     uint8_t *output, size_t row_bytes, uint32_t rows,
+                                     uint32_t count, cudaStream_t stream) {
+    if (row_bytes % sizeof(uint32_t) == 0) {
+        gguf_gather_rows<<<count, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t *>(table), ids,
+            reinterpret_cast<uint32_t *>(output), row_bytes / sizeof(uint32_t), rows);
+    } else {
+        gguf_gather_rows<<<count, 128, 0, stream>>>(table, ids, output, row_bytes, rows);
+    }
+    return cudaGetLastError();
+}
+
 constexpr int MATRIX_ROW_PADDING = 512;
 
 constexpr int pad(int size, int padding) {

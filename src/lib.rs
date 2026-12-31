@@ -13,6 +13,7 @@ pub mod moe;
 pub mod moe_w2;
 pub mod paged_attention;
 pub mod scale_update;
+pub mod scaled_embedding;
 #[cfg(feature = "cuda")]
 pub use graph_workspace::{set_graph_workspace_domain, GraphWorkspaceDomain, GraphWorkspaceGuard};
 #[cfg(feature = "cuda")]
@@ -41,6 +42,7 @@ pub mod deepseek_v4;
 pub mod expert_cache;
 pub mod fp8_linear;
 pub mod gdn;
+pub mod gguf_embedding;
 pub mod gguf_linear;
 #[cfg(feature = "cuda")]
 pub mod ihc;
