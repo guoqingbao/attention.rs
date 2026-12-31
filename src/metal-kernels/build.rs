@@ -109,6 +109,31 @@ fn compile(platform: Platform) -> Result<(), String> {
     Ok(())
 }
 
+// Share the Metal codebooks with the Arm CPU kernels. Rust checks each
+// table length at compile time, including when a codebook changes.
+fn generate_iq_tables() {
+    let source = include_str!("src/gguf_utils.metal");
+    let mut tables = String::new();
+    for (name, ty, n) in [
+        ("ksigns_iq2xs", "u8", 128),
+        ("iq2xxs_grid", "u64", 256),
+        ("iq2xs_grid", "u64", 512),
+        ("iq2s_grid", "u64", 1024),
+        ("iq3xxs_grid", "u32", 256),
+        ("iq3s_grid", "u32", 512),
+    ] {
+        let (_, rest) = source
+            .split_once(&format!(" {name}[{n}] = {{"))
+            .expect(name);
+        let (values, _) = rest.split_once('}').expect(name);
+        let values = values.replace("ULL", "").replace('U', "");
+        let name = name.to_ascii_uppercase();
+        tables.push_str(&format!("static {name}: [{ty}; {n}] = [{values}];\n"));
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("iq_tables.rs"), tables).unwrap();
+}
+
 fn main() -> Result<(), String> {
     for src in METAL_SOURCES {
         println!("cargo::rerun-if-changed=src/{src}.metal");
@@ -117,6 +142,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rerun-if-changed=src/gguf_utils.metal");
     println!("cargo::rerun-if-changed=build.rs");
 
+    generate_iq_tables();
     compile(Platform::MacOS)?;
     compile(Platform::Ios)?;
 

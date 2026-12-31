@@ -616,3 +616,42 @@ fn gdn_scan_matches_snapshot_path_across_chunk_boundary() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn arm_gguf_gemv_matches_metal_rows() -> Result<()> {
+    use metal_kernels::arm_gguf;
+    let dev = Device::new_metal(0)?;
+    let (rows, cols) = (7, 768);
+    let ids = Tensor::arange(0u32, rows as u32, &dev)?;
+    let x: Vec<f32> = (0..cols).map(|i| (i % 7) as f32 - 3.).collect();
+    for ty in [IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2K, Q3K] {
+        let mut bytes: Vec<_> = (0..1 + rows * cols / 256 * ty.type_size())
+            .map(|i| (i * 73 + i / 3) as u8)
+            .collect();
+        // The CPU path also accepts odd shard offsets.
+        let packed = &mut bytes[1..];
+        for block in packed.chunks_exact_mut(ty.type_size()) {
+            let off = match ty {
+                Q2K => 80,
+                Q3K => 108,
+                _ => 0,
+            };
+            block[off..off + 2].copy_from_slice(&half::f16::from_f32(0.125).to_le_bytes());
+            if ty == Q2K {
+                block[82..84].copy_from_slice(&half::f16::from_f32(0.0625).to_le_bytes());
+            }
+        }
+        let weight = qtensor_from_ggml(ty, packed, vec![rows, cols], &dev)?;
+        let decoded = crate::gguf_embedding::get_rows(&weight, &ids)?.to_vec2::<f32>()?;
+        let mut y = vec![0.; rows];
+        arm_gguf::gemv(ty, packed, &x, &mut y)?;
+        for (row, actual) in decoded.iter().zip(&y) {
+            let expected: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert_eq!(*actual, expected, "{ty:?}");
+        }
+        assert!(arm_gguf::gemv(ty, &packed[1..], &x, &mut y).is_err());
+    }
+    assert!(!arm_gguf::supports(Q4K));
+    Ok(())
+}

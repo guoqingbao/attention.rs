@@ -7,6 +7,8 @@ use once_cell::sync::OnceCell;
 use std::sync::{OnceLock, RwLock};
 use std::{collections::HashMap, ffi::c_void};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod arm_gguf;
 pub mod utils;
 use utils::EncoderProvider;
 
