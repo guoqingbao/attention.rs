@@ -4,7 +4,7 @@
 pub(crate) mod metal;
 #[cfg(feature = "metal")]
 pub use self::metal::{
-    hc_write, ple_conv_update_slots, qsa_paged_groups_metal, qsa_prepare_packed,
+    hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal, qsa_prepare_packed,
     qsa_sparse_attention,
 };
 
@@ -1080,6 +1080,165 @@ pub fn qsa_mask_scores_positions(
     Ok(())
 }
 
+/// Fused ReLU + head-sum + scaling + shifted causal masking for tiled QSA
+/// prefill scoring. Accepts raw F32 dot products with shape
+/// `[rows * n_heads, k_len]` or `[rows, n_heads, k_len]` and returns masked
+/// `[rows, k_len]` F32 scores for the K-chunk starting at `k_start`.
+#[cfg(feature = "cuda")]
+pub fn qsa_relu_sum_mask_scores(
+    raw_dots: &Tensor,
+    positions: &Tensor,
+    n_heads: usize,
+    k_start: usize,
+    compress_ratio: usize,
+    score_scale: f32,
+) -> Result<Tensor> {
+    if n_heads == 0 || compress_ratio == 0 {
+        candle_core::bail!("QSA fused scorer expects nonzero n_heads and compress_ratio");
+    }
+    let (rows, k_len) = match raw_dots.dims() {
+        [m, k] if m % n_heads == 0 => (m / n_heads, *k),
+        [r, h, k] if *h == n_heads => (*r, *k),
+        other => candle_core::bail!(
+            "QSA fused scorer expects [rows*n_heads, k_len] or [rows, n_heads, k_len], got {other:?} for n_heads={n_heads}"
+        ),
+    };
+    if rows == 0
+        || k_len == 0
+        || rows > i32::MAX as usize
+        || n_heads > i32::MAX as usize
+        || k_len > i32::MAX as usize
+        || k_start > i32::MAX as usize
+        || compress_ratio > i32::MAX as usize
+    {
+        candle_core::bail!("QSA fused scorer received invalid or out-of-range dimensions");
+    }
+    if raw_dots.dtype() != DType::F32
+        || positions.dims() != [rows]
+        || positions.dtype() != DType::I64
+        || !raw_dots.device().same_device(positions.device())
+    {
+        candle_core::bail!("QSA fused scorer shape, dtype, or device mismatch");
+    }
+    let raw_dots = raw_dots.contiguous()?;
+    let positions = positions.contiguous()?;
+    // The kernel writes every [rows, k_len] element unconditionally.
+    let scores = unsafe { Tensor::empty_((rows, k_len), DType::F32, raw_dots.device()) }?;
+    let stream = get_cuda_stream(raw_dots.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_relu_sum_mask_scores(
+            get_cuda_ptr(&raw_dots)? as *const f32,
+            get_cuda_i64_ptr(&positions)?,
+            get_cuda_ptr_mut(&scores)? as *mut f32,
+            rows as i32,
+            n_heads as i32,
+            k_len as i32,
+            k_start as i32,
+            compress_ratio as i32,
+            score_scale,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_relu_sum_mask_scores CUDA error: {}", ret);
+    }
+    Ok(scores)
+}
+
+/// Merge K-chunk top-k candidates into running `(running_scores, running_indices)`
+/// in-place, preserving exact descending-score / ascending-global-index ordering.
+/// Pass `running_k = 0` on the first chunk to initialize the running buffers.
+/// Pass `local_indices = None` when `k_len <= topk` to inspect every column of
+/// `chunk_scores` directly without an intermediate top-k pass.
+#[cfg(feature = "cuda")]
+pub fn qsa_merge_topk_chunk(
+    chunk_scores: &Tensor,
+    local_indices: Option<&Tensor>,
+    running_scores: &Tensor,
+    running_indices: &Tensor,
+    k_start: usize,
+    running_k: usize,
+) -> Result<()> {
+    let (rows, k_len) = chunk_scores.dims2()?;
+    let (run_rows, topk) = running_scores.dims2()?;
+    if rows == 0
+        || k_len == 0
+        || topk == 0
+        || run_rows != rows
+        || running_indices.dims() != [rows, topk]
+        || running_k > topk
+        || rows > i32::MAX as usize
+        || k_len > i32::MAX as usize
+        || topk > i32::MAX as usize
+    {
+        candle_core::bail!("QSA top-k merge received invalid dimensions");
+    }
+    let Some(k_end) = k_start.checked_add(k_len) else {
+        candle_core::bail!("QSA top-k merge k_start overflow");
+    };
+    if k_end >= u32::MAX as usize {
+        candle_core::bail!("QSA top-k merge global group index exceeds u32 range");
+    }
+    if chunk_scores.dtype() != DType::F32
+        || running_scores.dtype() != DType::F32
+        || running_indices.dtype() != DType::U32
+        || !chunk_scores.device().same_device(running_scores.device())
+        || !chunk_scores.device().same_device(running_indices.device())
+    {
+        candle_core::bail!("QSA top-k merge dtype or device mismatch");
+    }
+    if !running_scores.is_contiguous() || !running_indices.is_contiguous() {
+        candle_core::bail!("QSA top-k merge requires contiguous running_scores and running_indices");
+    }
+    let (local_idx_owned, local_k) = match local_indices {
+        Some(idx) => {
+            let (idx_rows, lk) = idx.dims2()?;
+            if idx_rows != rows
+                || lk == 0
+                || idx.dtype() != DType::U32
+                || !idx.device().same_device(chunk_scores.device())
+            {
+                candle_core::bail!("QSA top-k merge local_indices shape, dtype, or device mismatch");
+            }
+            (Some(idx.contiguous()?), lk)
+        }
+        None => (None, k_len),
+    };
+    let total_cand = running_k.saturating_add(local_k);
+    if total_cand < topk || total_cand.next_power_of_two() > 4096 {
+        candle_core::bail!(
+            "QSA top-k merge candidate count {} out of supported range [{}..=4096]",
+            total_cand,
+            topk
+        );
+    }
+    let chunk_scores = chunk_scores.contiguous()?;
+    let local_ptr = match local_idx_owned.as_ref() {
+        Some(idx) => get_cuda_ptr(idx)? as *const u32,
+        None => std::ptr::null(),
+    };
+    let stream = get_cuda_stream(chunk_scores.device())?;
+    let ret = unsafe {
+        crate::kernels::ffi::qwen4_qsa_merge_topk_chunk(
+            get_cuda_ptr(&chunk_scores)? as *const f32,
+            local_ptr,
+            get_cuda_ptr_mut(running_scores)? as *mut f32,
+            get_cuda_ptr_mut(running_indices)? as *mut u32,
+            rows as i32,
+            k_len as i32,
+            k_start as u32,
+            topk as i32,
+            running_k as i32,
+            local_k as i32,
+            stream,
+        )
+    };
+    if ret != 0 {
+        candle_core::bail!("qwen4_qsa_merge_topk_chunk CUDA error: {}", ret);
+    }
+    Ok(())
+}
+
 /// Select group IDs for each QSA query row. Scores are modified in-place by
 /// `qsa_mask_scores` first so top-k cannot select future groups.
 #[cfg(feature = "cuda")]
@@ -1453,6 +1612,30 @@ pub fn qsa_mask_scores_positions(
 }
 
 #[cfg(not(feature = "cuda"))]
+pub fn qsa_relu_sum_mask_scores(
+    _raw_dots: &Tensor,
+    _positions: &Tensor,
+    _n_heads: usize,
+    _k_start: usize,
+    _compress_ratio: usize,
+    _score_scale: f32,
+) -> Result<Tensor> {
+    candle_core::bail!("Qwen4 QSA selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn qsa_merge_topk_chunk(
+    _chunk_scores: &Tensor,
+    _local_indices: Option<&Tensor>,
+    _running_scores: &Tensor,
+    _running_indices: &Tensor,
+    _k_start: usize,
+    _running_k: usize,
+) -> Result<()> {
+    candle_core::bail!("Qwen4 QSA selection requires cuda feature")
+}
+
+#[cfg(not(feature = "cuda"))]
 pub fn qsa_select_topk(_scores: &Tensor, _topk: usize) -> Result<Tensor> {
     candle_core::bail!("Qwen4 QSA selection requires cuda feature")
 }
@@ -1798,6 +1981,84 @@ fn shared_decode_matches_bf16_mlp() -> Result<()> {
         assert!(try_shared_decode(&x, &gate, &up, &gate, &router)?.is_none());
         assert!(try_shared_decode(&x.repeat((2, 1))?, &gate, &up, &down, &router)?.is_none());
         assert!(try_shared_decode(&x.to_dtype(DType::F16)?, &gate, &up, &down, &router)?.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", test))]
+#[test]
+fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let (rows, n_heads, head_dim, groups, compress_ratio) = (17usize, 4usize, 128usize, 600usize, 4usize);
+    let q = Tensor::rand(-1.0f32, 1.0, (rows, n_heads, head_dim), &dev)?;
+    let k = Tensor::rand(-1.0f32, 1.0, (groups, head_dim), &dev)?;
+    // Cover rows with negative positions, fewer visible groups than topk,
+    // exact topk visibility, partial chunks, and full visibility.
+    let pos_vec: Vec<i64> = (0..rows)
+        .map(|i| match i {
+            0 => -2,              // negative position -> 0 visible groups
+            1 => 7,               // 2 visible groups (< topk)
+            2 => 63,              // 16 visible groups
+            3 => 259,             // 65 visible groups
+            _ => ((i * 150 + 50).min(groups * compress_ratio - 1)) as i64,
+        })
+        .collect();
+    let positions = Tensor::from_vec(pos_vec, (rows,), &dev)?;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    // Dense reference (same float32 score_scale multiplication as the fused kernel)
+    let dense_dots = q.reshape((rows * n_heads, head_dim))?.matmul(&k.t()?)?;
+    let dense_scores = (dense_dots
+        .relu()?
+        .reshape((rows, n_heads, groups))?
+        .sum(1)?
+        * (scale as f64))?;
+    qsa_mask_scores_positions(&dense_scores, &positions, compress_ratio)?;
+
+    // Test both topk=16 (bitonic/small-k selector) and topk=64 (radix selector),
+    // with tail chunks both > topk and < topk.
+    for (topk, tile_ks) in [(16usize, [192usize, 196usize]), (64usize, [192usize, 190usize])] {
+        let expected = qsa_select_topk(&dense_scores, topk)?.to_vec2::<u32>()?;
+        for tile_k in tile_ks {
+            let running_scores = Tensor::zeros((rows, topk), DType::F32, &dev)?;
+            let running_indices = Tensor::zeros((rows, topk), DType::U32, &dev)?;
+            for (chunk_idx, k_start) in (0..groups).step_by(tile_k).enumerate() {
+                let k_len = tile_k.min(groups - k_start);
+                let k_chunk_t = k.narrow(0, k_start, k_len)?.t()?;
+                let q_tile = 7usize;
+                for row_start in (0..rows).step_by(q_tile) {
+                    let r = q_tile.min(rows - row_start);
+                    let dots = q
+                        .narrow(0, row_start, r)?
+                        .reshape((r * n_heads, head_dim))?
+                        .matmul(&k_chunk_t)?;
+                    let pos_slice = positions.narrow(0, row_start, r)?;
+                    let scores = qsa_relu_sum_mask_scores(
+                        &dots,
+                        &pos_slice,
+                        n_heads,
+                        k_start,
+                        compress_ratio,
+                        scale,
+                    )?;
+                    let local_idx = if k_len > topk {
+                        Some(qsa_select_topk(&scores, topk)?)
+                    } else {
+                        None
+                    };
+                    qsa_merge_topk_chunk(
+                        &scores,
+                        local_idx.as_ref(),
+                        &running_scores.narrow(0, row_start, r)?,
+                        &running_indices.narrow(0, row_start, r)?,
+                        k_start,
+                        if chunk_idx == 0 { 0 } else { topk },
+                    )?;
+                }
+            }
+            let actual = running_indices.to_vec2::<u32>()?;
+            assert_eq!(actual, expected, "mismatch for topk={topk} tile_k={tile_k}");
+        }
     }
     Ok(())
 }
