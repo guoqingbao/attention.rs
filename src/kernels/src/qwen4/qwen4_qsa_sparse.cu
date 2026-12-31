@@ -832,6 +832,43 @@ __global__ void qsa_sparse_attention_gqa_tiled_kernel(
   }
 }
 
+// Fixed-size verification split. Compute one exponential per split and
+// retain the original FP32 accumulation order across splits.
+__global__ void qsa_gqa_reduce_65(const float* partials, __nv_bfloat16* out) {
+  const int tid = threadIdx.x;
+  const int64_t row = (int64_t)blockIdx.x * gridDim.y + blockIdx.y;
+  partials += row * 65 * 258;
+  __shared__ float weights[65], sums[65], peak, denom;
+  if (tid < 32) {
+    float m = fmaxf(partials[tid * 258 + 256], partials[(tid + 32) * 258 + 256]);
+    if (!tid) m = fmaxf(m, partials[64 * 258 + 256]);
+    #pragma unroll
+    for (int n = 16; n; n >>= 1)
+      m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, n));
+    if (!tid) peak = m;
+  }
+  __syncthreads();
+  if (tid < 65) {
+    float sum = partials[tid * 258 + 257];
+    sums[tid] = sum;
+    weights[tid] = sum > 0.f && peak > -FLT_MAX ? expf(partials[tid * 258 + 256] - peak) : 0.f;
+  }
+  __syncthreads();
+  float value = 0.f;
+  if (!tid) {
+    float d = 0.f;
+    #pragma unroll
+    for (int s = 0; s < 65; ++s)
+      d += weights[s] * sums[s];
+    denom = d;
+  }
+  #pragma unroll
+  for (int s = 0; s < 65; ++s)
+    value += weights[s] * partials[s * 258 + tid];
+  __syncthreads();
+  out[row * 256 + tid] = __float2bfloat16(denom > 0.f ? value / denom : 0.f);
+}
+
 template <typename Q>
 __global__ void qsa_sparse_attention_reduce_splits_kernel(
     const float* __restrict__ partials,
@@ -1300,7 +1337,11 @@ extern "C" int qwen4_qsa_sparse_attention(
           is_prefill ? cu_seqlens_q : nullptr, positions, selected_groups, static_cast<__nv_bfloat16*>(output),
           num_seqs, num_kv_heads, page_size, max_pages, topk, compress_ratio,
           softmax_scale, partials, split_size);
-      if (num_splits > 1) {
+      if (num_splits == 65) {
+        // qsa_gqa_mma writes zero accumulators for all empty splits.
+        qsa_gqa_reduce_65<<<dim3(total_queries, num_heads), 256, 0, stream>>>(
+            partials, static_cast<__nv_bfloat16*>(output));
+      } else if (num_splits > 1) {
         qsa_sparse_attention_reduce_splits_kernel<__nv_bfloat16>
             <<<dim3(total_queries, num_heads), 256, 0, stream>>>(
                 partials, static_cast<__nv_bfloat16*>(output), total_queries,

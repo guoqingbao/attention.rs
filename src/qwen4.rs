@@ -2794,3 +2794,38 @@ fn ple_short_conv_matches_separate_taps() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn qsa_verify_split_merge_matches_generic() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    // 512 groups of four plus the trailing tokens give 65 splits. Padding
+    // the group list to 520 selects the generic merge with one empty split.
+    let q = Tensor::rand(-1f32, 1., (3, 8, 256), &dev)?.to_dtype(DType::BF16)?;
+    let k = Tensor::rand(-1f32, 1., (33, 64, 1, 256), &dev)?.to_dtype(DType::BF16)?;
+    let v = Tensor::rand(-1f32, 1., k.shape(), &dev)?.to_dtype(DType::BF16)?;
+    let pages = Tensor::arange(0u32, 33, &dev)?
+        .reshape((1, 33))?
+        .repeat((3, 1))?;
+    let lens = Tensor::new(&[1u32, 128, 2051], &dev)?;
+    let pos = Tensor::new(&[0u32, 127, 2050], &dev)?;
+    let run = |topk: u32| {
+        let groups = Tensor::arange(0u32, topk, &dev)?
+            .reshape((1, topk as usize))?
+            .repeat((3, 1))?;
+        qsa_sparse_attention(
+            &q, &k, &v, &groups, &pos, &pages, &lens, None, None, None, None, None, 1, 4, 0.0625,
+            false,
+        )?
+        .to_dtype(DType::F32)
+    };
+    let error = (run(512)? - run(520)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert_eq!(error, 0.0);
+    Ok(())
+}
