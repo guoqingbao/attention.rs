@@ -611,6 +611,16 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn gguf_gather_rows_cuda(
+        table: *const u8,
+        ids: *const u32,
+        output: *mut u8,
+        row_bytes: usize,
+        rows: u32,
+        count: u32,
+        stream: i64,
+    ) -> c_int;
+
     pub fn gguf_unpack_f16_cuda(
         weights: *const c_void,
         output: *mut c_void,
