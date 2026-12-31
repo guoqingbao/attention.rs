@@ -25,7 +25,7 @@ inline void unpack(device const block_q4_K &b, uint i, thread half4 *values) {
     const uint s = i / 32;
     const uint scale = s < 4 ? b.scales[s] & 63 : (b.scales[4 + s] & 15) | ((b.scales[s - 4] >> 6) << 4);
     const uint bias = s < 4 ? b.scales[4 + s] & 63 : (b.scales[4 + s] >> 4) | ((b.scales[s] >> 6) << 4);
-    const float d = float(s % 2 ? b.dm[0] / 16.h : b.dm[0]) * scale;
+    const float d = float(b.dm[0]) * (s % 2 ? 1.f / 16.f : 1.f) * scale;
     const float z = float(b.dm[1]) * bias;
 #pragma unroll
     for (uint j = 0; j < 4; j++) {

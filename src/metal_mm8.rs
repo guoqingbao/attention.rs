@@ -233,6 +233,40 @@ fn metal_gguf_mm8_matches_candle() -> Result<()> {
 
 #[cfg(test)]
 #[test]
+fn metal_gguf_q4k_preserves_small_high_nibble_scales() -> Result<()> {
+    use candle_core::{
+        quantized::{ggml_file::qtensor_from_ggml, QMatMul},
+        Device, Module,
+    };
+    let dev = Device::new_metal(0)?;
+    // One active group of 32 high nibbles. The block scale is 279 * 2^-24.
+    // Dividing it by 16 in half precision would round it to 272 * 2^-24.
+    let mut block = [0u8; 144];
+    block[..2].copy_from_slice(&0x0117u16.to_le_bytes());
+    block[5] = 2;
+    block[16..48].fill(0x80);
+    let weight = std::sync::Arc::new(qtensor_from_ggml(
+        GgmlDType::Q4K,
+        &block.repeat(64),
+        vec![64, 256],
+        &dev,
+    )?);
+    let eager = QMatMul::from_arc(weight.clone())?;
+    let expected = 32. * 8. * 2. * 279. / 16777216.;
+    for m in [2, 64] {
+        let x = Tensor::ones((m, 256), DType::F32, &dev)?;
+        for out in [
+            eager.forward(&x)?,
+            try_gguf_projection(&x, &weight)?.unwrap(),
+        ] {
+            assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, vec![expected; m * 64]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn metal_bf16_mm8_matches_candle() -> Result<()> {
     let dev = candle_core::Device::new_metal(0)?;
     let x = Tensor::randn(0f32, 1., (8, 2560), &dev)?.to_dtype(DType::BF16)?;
