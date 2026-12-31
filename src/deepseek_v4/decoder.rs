@@ -48,7 +48,7 @@ impl Plan {
         self.parallelism == 1
             && self.num_blocks * BLOCK_SIZE > self.window_tokens(draft, budget)
             && gguf
-            && self.local_layers == (0..40)
+            && self.layers == 40
     }
 
     // Reserve a bounded rolling window and grow the long-range rows in
@@ -776,6 +776,15 @@ fn upload_inputs(d: &Device, work: &[Ptr], rows: &[Token<'_>]) -> Result<()> {
     Ok(())
 }
 
+// The layer-20 boundary carries one residual state per position. Keep
+// those copies on the stage stream, ordered with input uploads and graphs.
+fn exchange_states(d: &Device, work: &[Ptr], data: *mut f32, send: bool) -> Result<()> {
+    for (r, &w) in work.iter().enumerate() {
+        check(unsafe { ds41_exchange(d.stream, w, data.add(r * STATE), send) })?;
+    }
+    Ok(())
+}
+
 impl Tiles {
     fn new(
         d: &mut Device,
@@ -859,6 +868,7 @@ impl Tiles {
         &self,
         stage: &Stage,
         rows: &[Token<'_>],
+        input: Option<*mut f32>,
         dst: *mut f32,
         mut lookup: impl FnMut(usize, usize) -> Result<EngramRows>,
     ) -> Result<()> {
@@ -876,7 +886,11 @@ impl Tiles {
             d.w
         };
         upload_inputs(d, &self.work, rows)?;
-        unsafe { ds41_embed(d.stream, buf, stage.emb.unwrap(), n as i32) };
+        if let Some(src) = input {
+            exchange_states(d, &self.work[..n], src, false)?;
+        } else {
+            unsafe { ds41_embed(d.stream, buf, stage.emb.unwrap(), n as i32) };
+        }
         let max_length = rows.iter().map(|t| t.position + 1).max().unwrap();
         let following = rows[n - 1].uncached_following;
         // The draft attends to the last 128 committed tokens and its
@@ -890,6 +904,7 @@ impl Tiles {
             .iter()
             .enumerate()
         {
+            let i = i + stage.start;
             if matches!(i, 1 | 14) {
                 d.transfer_tile(&self.work[..n], |r| lookup(r, usize::from(i == 14)))?;
             }
@@ -963,7 +978,10 @@ impl Tiles {
                 };
             }
         }
-        let (norm, head) = stage.head.unwrap();
+        let Some((norm, head)) = stage.head else {
+            exchange_states(d, &self.work[..n], dst, true)?;
+            return d.sync();
+        };
         if let Some(ds) = stage.draft.as_ref().filter(|_| draft_start < n) {
             unsafe {
                 ds41_context(
@@ -1005,9 +1023,10 @@ impl Verification {
         layers: &[Layer],
         work: &[Ptr],
         indexed: bool,
-        emb: Matrix,
-        head: (Ptr, Matrix),
-        draft: &Draft,
+        start: usize,
+        emb: Option<Matrix>,
+        head: Option<(Ptr, Matrix)>,
+        draft: Option<&Draft>,
         cpu: Option<&cpu_experts::Host>,
     ) -> Result<Self> {
         let buf = work[0];
@@ -1015,27 +1034,42 @@ impl Verification {
         for n in 2..=WAVE {
             let mut parts = Vec::new();
             for (lo, hi) in [(0, 1), (1, 14), (14, 40)] {
+                let lo = lo.max(start);
+                let hi = hi.min(start + layers.len());
+                if lo >= hi {
+                    continue;
+                }
                 let mut status = 0;
                 let g = d.capture(|s, owner| unsafe {
                     if lo == 0 {
-                        ds41_embed(s, buf, emb, n as i32);
+                        ds41_embed(s, buf, emb.unwrap(), n as i32);
                     }
                     for i in lo..hi {
-                        if i >= 37 {
+                        if draft.is_some() && i >= 37 {
                             for &w in &work[..n] {
                                 ds41_tap(s, w, (i - 37) as i32);
                             }
                         }
                         if let Some(host) = cpu {
-                            status = host.launch(s, buf, &layers[i], i, indexed, owner, n);
+                            status = host.launch(s, buf, &layers[i - start], i, indexed, owner, n);
                             if status != 0 {
                                 return;
                             }
                         } else {
-                            ds41_layers(s, buf, &layers[i], i as i32, indexed, owner, n as i32);
+                            ds41_layers(
+                                s,
+                                buf,
+                                &layers[i - start],
+                                i as i32,
+                                indexed,
+                                owner,
+                                n as i32,
+                            );
                         }
                     }
                     if hi == 40 {
+                        let draft = draft.unwrap();
+                        let head = head.unwrap();
                         ds41_context(
                             s,
                             buf,
@@ -1062,20 +1096,29 @@ impl Verification {
         &self,
         d: &Device,
         placement: Option<&mut Placement>,
+        input: Option<*mut f32>,
+        last: bool,
         rows: &[Token<'_>],
         dst: *mut f32,
         mut lookup: impl FnMut(usize, usize) -> Result<EngramRows>,
     ) -> Result<()> {
         let workspace = |r: usize| self.work[r];
         upload_inputs(d, &self.work, rows)?;
+        if let Some(src) = input {
+            exchange_states(d, &self.work[..rows.len()], src, false)?;
+        }
         for &(lo, g) in &self.graphs[rows.len() - 2] {
-            if lo > 0 {
+            if matches!(lo, 1 | 14) {
                 for r in 0..rows.len() {
                     let data = lookup(r, usize::from(lo == 14))?;
                     d.transfer_rows(workspace(r), data)?;
                 }
             }
             d.launch(g)?;
+        }
+        if !last {
+            exchange_states(d, &self.work[..rows.len()], dst, true)?;
+            return d.sync();
         }
         for (r, t) in rows.iter().enumerate() {
             if let Some(out) = t.output {
@@ -1248,12 +1291,17 @@ impl Stage {
         } else {
             0
         };
-        let emb = if ring
+        // DSpark on the final stage needs its own embedding for proposals.
+        // Charge it before fitting KV and never re-embed incoming states.
+        let embedding = if start != 0 && w.draft.is_none() {
+            None
+        } else if ring
             && device_budget < 32 * 1024 * MIB
             && matches!(
                 w.get("token_embd.weight", &[V, D])?.kind,
                 1 | 8 | 12 | 13 | 14
-            ) {
+            )
+        {
             // Read only the selected rows from mapped RAM, freeing the
             // entire packed vocabulary table for more expert slots.
             let raw = w.get("token_embd.weight", &[V, D])?;
@@ -1264,11 +1312,10 @@ impl Stage {
                 data,
                 kind: raw.kind,
             })
-        } else if start == 0 {
-            Some(w.embedding(&mut dev)?)
         } else {
-            None
+            Some(w.embedding(&mut dev)?)
         };
+        let emb = embedding.filter(|_| start == 0);
         let head = if end == o.layers {
             Some(w.head(&mut dev)?)
         } else {
@@ -1280,9 +1327,9 @@ impl Stage {
             layers.push(w.layer(&mut dev, i, indexed, false)?);
             strides.push((i, w.slot_size(i)?));
         }
-        let can_tile = start == 0 && end == 40 && w.gguf && o.parallelism == 1 && !o.demand_experts;
+        let can_tile = o.layers == 40 && w.gguf && o.parallelism == 1 && !o.demand_experts;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let auto = can_tile && cpu_draft::supported() && threads >= 32;
+        let auto = can_tile && start == 0 && end == 40 && cpu_draft::supported() && threads >= 32;
         let bytes: usize = strides.iter().map(|x| x.1).sum();
         // Charge the cache before sizing KV, the drafter and expert slots.
         let hot = o.engram_cache_bytes()?;
@@ -1369,14 +1416,14 @@ impl Stage {
         let pool = dev.alloc(pool_bytes, false)?;
         let draft = if let Some(weights) = w.draft.as_deref() {
             ensure!(
-                start == 0 && end == 40,
-                "DSpark requires a full single-GPU model"
+                end == 40,
+                "DSpark must run on the stage containing layers 37 through 39"
             );
             let draft = Draft::load(
                 weights,
                 &mut dev,
                 draft_bytes,
-                emb.unwrap(),
+                embedding.context("missing DSpark embedding")?,
                 head.unwrap().1,
                 slots,
                 draft_threads,
@@ -1460,6 +1507,8 @@ impl Stage {
         // the first subsequent decode. A narrower budget uses separate buffers.
         let available = budget.saturating_sub(dev.device_bytes);
         let overlay = ring
+            && start == 0
+            && end == 40
             && budget < 32 * 1024 * MIB
             && can_tile
             && width > TILE
@@ -1581,7 +1630,7 @@ impl Stage {
         };
         let cpu_experts = if target_threads > 0 {
             ensure!(
-                can_tile && slots < E && resident == 0,
+                can_tile && start == 0 && end == 40 && slots < E && resident == 0,
                 "CPU experts require a single GGUF sequence, mapped experts and a partial cache"
             );
             Some(cpu_experts::Host::new(&mut dev, w, target_threads)?)
@@ -1687,7 +1736,7 @@ impl Stage {
                 scratch: vec![],
             });
         }
-        let tiles = if !demand_mode && start == 0 && end == 40 && w.gguf && parallelism == 1 {
+        let tiles = if can_tile || shared_cache {
             Some(Tiles::new(
                 &mut lanes[0].dev,
                 pool,
@@ -1700,8 +1749,9 @@ impl Stage {
             None
         };
         let mut gpu_verification = None;
-        let verification = match (tiles.as_ref(), draft.as_ref()) {
-            (Some(t), Some(ds)) if shared_cache => {
+        let verification = match tiles.as_ref() {
+            // The first stage verifies positions supplied by the last stage.
+            Some(t) if end == 20 || draft.is_some() => {
                 // Verification uses the decoded expert slots. It cannot
                 // alias the prompt buffer that borrows those same slots.
                 let d = &mut lanes[0].dev;
@@ -1724,9 +1774,10 @@ impl Stage {
                         &layers,
                         work,
                         indexed,
-                        emb.unwrap(),
-                        head.unwrap(),
-                        ds,
+                        start,
+                        emb,
+                        head,
+                        draft.as_ref(),
                         None,
                     )?);
                 }
@@ -1735,9 +1786,10 @@ impl Stage {
                     &layers,
                     work,
                     indexed,
-                    emb.unwrap(),
-                    head.unwrap(),
-                    ds,
+                    start,
+                    emb,
+                    head,
+                    draft.as_ref(),
                     cpu_experts.as_ref(),
                 )?)
             }
@@ -1955,7 +2007,7 @@ impl Decoder {
             }
             if let Some(tiles) = &self.stage.tiles {
                 if tokens.len() >= 2 {
-                    return tiles.run(&self.stage, tokens, dst, rows);
+                    return tiles.run(&self.stage, tokens, state, dst, rows);
                 }
             }
         } else if let Some(verification) = if gpu {
@@ -1966,7 +2018,15 @@ impl Decoder {
             if (2..=WAVE).contains(&tokens.len()) {
                 let d = &self.stage.lanes[0].dev;
                 d.select()?;
-                verification.run(d, self.stage.placement.as_mut(), tokens, dst, rows)?;
+                verification.run(
+                    d,
+                    self.stage.placement.as_mut(),
+                    state,
+                    self.last,
+                    tokens,
+                    dst,
+                    rows,
+                )?;
                 if let Some(host) = &self.stage.cpu_experts {
                     host.check()?;
                 }
