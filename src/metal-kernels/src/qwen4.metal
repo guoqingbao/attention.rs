@@ -4,12 +4,12 @@ using namespace metal;
 
 // Type codes are uniform across a dispatch. Packed Q/K, norm weights
 // and rotary tables can have different storage types for GGUF models.
-inline float load_x(device const uchar *x, uint i, uint ty) {
+inline float load_x(device const uchar *x, ulong i, uint ty) {
     if (ty == 0) return float(((device const half*)x)[i]);
     if (ty == 1) return float(((device const bfloat16_t*)x)[i]);
     return ((device const float*)x)[i];
 }
-inline void store_x(device uchar *x, uint i, uint ty, float v) {
+inline void store_x(device uchar *x, ulong i, uint ty, float v) {
     if (ty == 0) ((device half*)x)[i] = half(v);
     else if (ty == 1) ((device bfloat16_t*)x)[i] = bfloat16_t(v);
     else ((device float*)x)[i] = v;
@@ -116,7 +116,7 @@ kernel void q4_pending(
 }
 
 struct Pages {
-    uint seqs, pages, blocks, groups, dim, ratio, ty, heads, start, cols;
+    uint seqs, pages, blocks, groups, dim, ratio, ty, heads, start, cols, k_start;
 };
 inline uint physical_group(device const uint *table, uint seq, uint group, constant Pages& p) {
     uint page = group/p.groups;
@@ -129,35 +129,237 @@ kernel void q4_store(
     device uchar *cache [[buffer(2)]], device const long *pos [[buffer(3)]],
     device const uint *cu [[buffer(4)]], device const uint *table [[buffer(5)]],
     uint row [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
-    uint end=uint(pos[row])+1;
-    if (!end || end%p.ratio || d>=p.dim) return;
-    uint group=physical_group(table,seq_for(row,cu,p.seqs),end/p.ratio-1,p);
-    if (group != UINT_MAX) store_x(cache,group*p.dim+d,p.ty,load_x(src,row*p.dim+d,p.ty));
+    long pos_row = pos[row];
+    if (pos_row < 0 || d >= p.dim) return;
+    ulong end = ulong(pos_row) + 1ul;
+    if (end % ulong(p.ratio)) return;
+    uint group = physical_group(table, seq_for(row, cu, p.seqs), uint(end / ulong(p.ratio) - 1ul), p);
+    if (group != UINT_MAX) store_x(cache, ulong(group) * p.dim + d, p.ty, load_x(src, ulong(row) * p.dim + d, p.ty));
 }
 
-// Bound scratch memory by scoring a tile of queries directly against
-// physical pages. Scores for masked columns must sort after every real key.
+// Bound scratch memory by scoring a (Q-tile x K-chunk) directly against
+// physical pages. Masked columns write -INFINITY so they sort after real keys.
 kernel void q4_scores(
     constant Pages& p [[buffer(0)]], device const uchar *q [[buffer(1)]],
     device const uchar *cache [[buffer(2)]], device const long *pos [[buffer(3)]],
     device const uint *cu [[buffer(4)]], device const uint *table [[buffer(5)]],
     device float *scores [[buffer(6)]],
     uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint row=p.start+id.y, col=id.x;
-    uint group=physical_group(table,seq_for(row,cu,p.seqs),col,p);
-    float score=-INFINITY;
-    if (group!=UINT_MAX && col < (uint(pos[row])+1)/p.ratio) {
-        score=0;
-        for(uint h=0;h<p.heads;++h) {
-            float dot=0;
-            for(uint d=lane;d<p.dim;d+=32)
-                dot=fma(load_x(q,(row*p.heads+h)*p.dim+d,p.ty),
-                        load_x(cache,group*p.dim+d,p.ty),dot);
-            score+=max(simd_sum(dot),0.0f);
+    uint row = p.start + id.y, col = id.x;
+    uint global_col = p.k_start + col;
+    uint group = physical_group(table, seq_for(row, cu, p.seqs), global_col, p);
+    long pos_row = pos[row];
+    ulong visible = pos_row < 0 ? 0ul : (ulong(pos_row) + 1ul) / ulong(p.ratio);
+    float score = -INFINITY;
+    if (group != UINT_MAX && ulong(global_col) < visible) {
+        score = 0;
+        for (uint h = 0; h < p.heads; ++h) {
+            float dot = 0;
+            for (uint d = lane; d < p.dim; d += 32)
+                dot = fma(load_x(q, (ulong(row) * p.heads + h) * p.dim + d, p.ty),
+                          load_x(cache, ulong(group) * p.dim + d, p.ty), dot);
+            score += max(simd_sum(dot), 0.0f);
         }
-        score*=rsqrt(float(p.dim));
+        score *= rsqrt(float(p.dim));
     }
-    if(!lane) scores[id.y*p.cols+col]=score;
+    if (!lane) scores[ulong(id.y) * p.cols + col] = score;
+}
+
+inline uint q4_float_to_sortable(float f) {
+    uint u = as_type<uint>(f);
+    uint mask = (u >> 31) ? 0xffffffffu : 0x80000000u;
+    return u ^ mask;
+}
+
+inline bool q4_topk_before_desc(float score_a, uint index_a, float score_b, uint index_b) {
+    return score_a > score_b || (score_a == score_b && index_a < index_b);
+}
+
+// 32-bit radix top-k selection per row (256 threads/row, ~3 KiB threadgroup memory).
+// Avoids O(N log^2 N) full-row arg_sort_last_dim and power-of-2 padding on long contexts.
+kernel void q4_radix_topk(
+    constant uint *p [[buffer(0)]],
+    device const float *scores [[buffer(1)]],
+    device uint *indices_out [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint k_len = p[0];
+    const uint topk = p[1];
+    device const float *row_scores = scores + ulong(row) * k_len;
+    device uint *row_out = indices_out + ulong(row) * topk;
+
+    threadgroup uint s_count[256];
+    threadgroup uint s_equal_count[256];
+    threadgroup uint s_equal_prefix[256];
+    threadgroup uint s_greater_total;
+    threadgroup uint s_equal_needed;
+    threadgroup atomic_uint s_greater_cursor;
+
+    uint prefix = 0;
+    uint prefix_val = 0;
+    uint remaining_k = topk;
+
+    for (int bit = 31; bit >= 0 && remaining_k > 0; --bit) {
+        const uint bit_mask = 1u << uint(bit);
+        uint local_count = 0;
+        for (uint i = tid; i < k_len; i += 256) {
+            uint sv = q4_float_to_sortable(row_scores[i]);
+            if ((sv & prefix) == prefix_val && (sv & bit_mask)) {
+                local_count++;
+            }
+        }
+        uint sg_sum = simd_sum(local_count);
+        if (lane == 0) s_count[sg] = sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            uint v = lane < 8 ? s_count[lane] : 0;
+            v = simd_sum(v);
+            if (lane == 0) s_count[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint ones_count = s_count[0];
+        if (ones_count >= remaining_k) {
+            prefix |= bit_mask;
+            prefix_val |= bit_mask;
+        } else {
+            remaining_k -= ones_count;
+            prefix |= bit_mask;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = prefix_val;
+    const uint per_thread = (k_len + 255) / 256;
+    const uint begin = tid * per_thread;
+    const uint end = min(k_len, begin + per_thread);
+    uint local_greater = 0;
+    uint local_equal = 0;
+    for (uint i = begin; i < end; ++i) {
+        uint sv = q4_float_to_sortable(row_scores[i]);
+        local_greater += (sv > threshold) ? 1u : 0u;
+        local_equal += (sv == threshold) ? 1u : 0u;
+    }
+    s_count[tid] = local_greater;
+    s_equal_count[tid] = local_equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint greater_total = 0;
+        uint equal_total = 0;
+        for (uint t = 0; t < 256; ++t) {
+            greater_total += s_count[t];
+            s_equal_prefix[t] = equal_total;
+            equal_total += s_equal_count[t];
+        }
+        s_greater_total = greater_total;
+        s_equal_needed = topk > greater_total ? (topk - greater_total) : 0u;
+        atomic_store_explicit(&s_greater_cursor, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint local_equal_rank = 0;
+    for (uint i = begin; i < end; ++i) {
+        uint sv = q4_float_to_sortable(row_scores[i]);
+        if (sv > threshold) {
+            uint out = atomic_fetch_add_explicit(&s_greater_cursor, 1u, memory_order_relaxed);
+            if (out < s_greater_total) row_out[out] = i;
+        } else if (sv == threshold) {
+            uint tie_rank = s_equal_prefix[tid] + local_equal_rank++;
+            if (tie_rank < s_equal_needed) {
+                row_out[s_greater_total + tie_rank] = i;
+            }
+        }
+    }
+}
+
+// In-place streaming top-k merge for K-chunked Metal QSA prefill.
+// Merges `running_k` existing global (score, index) pairs with `local_k`
+// candidates from the current K-chunk starting at `k_start` in threadgroup
+// memory (sort_len <= 4096 -> <= 32 KiB), preserving descending-score and
+// ascending-global-index tie-breaking.
+kernel void q4_merge_topk_chunk(
+    constant uint *p [[buffer(0)]],
+    device const float *chunk_scores [[buffer(1)]],
+    device const uint *local_indices [[buffer(2)]],
+    device float *running_scores [[buffer(3)]],
+    device uint *running_indices [[buffer(4)]],
+    threadgroup uchar *smem_raw [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint k_len = p[0];
+    const uint k_start = p[1];
+    const uint topk = p[2];
+    const uint running_k = p[3];
+    const uint local_k = p[4];
+    const uint sort_len = p[5];
+    const bool has_local = p[6] != 0;
+
+    device const float *row_chunk_scores = chunk_scores + ulong(row) * k_len;
+    device const uint *row_local_indices = local_indices + ulong(row) * local_k;
+    device float *row_run_scores = running_scores + ulong(row) * topk;
+    device uint *row_run_indices = running_indices + ulong(row) * topk;
+
+    threadgroup float *s_scores = reinterpret_cast<threadgroup float*>(smem_raw);
+    threadgroup uint *s_indices = reinterpret_cast<threadgroup uint*>(s_scores + sort_len);
+
+    const uint total_cand = running_k + local_k;
+    for (uint i = tid; i < sort_len; i += 256) {
+        if (i < running_k) {
+            s_scores[i] = row_run_scores[i];
+            s_indices[i] = row_run_indices[i];
+        } else if (i < total_cand) {
+            const uint j = i - running_k;
+            const uint local_idx = has_local ? row_local_indices[j] : j;
+            if (local_idx < k_len) {
+                s_scores[i] = row_chunk_scores[local_idx];
+                s_indices[i] = k_start + local_idx;
+            } else {
+                s_scores[i] = -INFINITY;
+                s_indices[i] = 0xffffffffu;
+            }
+        } else {
+            s_scores[i] = -INFINITY;
+            s_indices[i] = 0xffffffffu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint width = 2; width <= sort_len; width <<= 1) {
+        for (uint stride = width >> 1; stride > 0; stride >>= 1) {
+            for (uint i = tid; i < sort_len; i += 256) {
+                const uint partner = i ^ stride;
+                if (partner > i) {
+                    const bool ascending = (i & width) == 0;
+                    const bool i_before = q4_topk_before_desc(
+                        s_scores[i], s_indices[i],
+                        s_scores[partner], s_indices[partner]);
+                    const bool partner_before = q4_topk_before_desc(
+                        s_scores[partner], s_indices[partner],
+                        s_scores[i], s_indices[i]);
+                    const bool swap = ascending
+                        ? (!i_before && partner_before)
+                        : (i_before && !partner_before);
+                    if (swap) {
+                        const float score = s_scores[i];
+                        const uint index = s_indices[i];
+                        s_scores[i] = s_scores[partner];
+                        s_indices[i] = s_indices[partner];
+                        s_scores[partner] = score;
+                        s_indices[partner] = index;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint i = tid; i < topk; i += 256) {
+        row_run_scores[i] = s_scores[i];
+        row_run_indices[i] = s_indices[i];
+    }
 }
 
 kernel void q4_ple(
@@ -199,7 +401,7 @@ kernel void flash_store_q8_0(
 }
 
 inline float read_kv(device const uchar *data, ulong index, uint type) {
-    if (type != 3) return load_x(data,uint(index),type);
+    if (type != 3) return load_x(data, index, type);
     device const uchar *block=data+(index/32)*34;
     return float(*(device const half*)block)*float(as_type<char>(block[2+index%32]));
 }

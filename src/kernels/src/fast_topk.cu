@@ -92,8 +92,9 @@ __global__ void fast_topk_bitonic_kernel(
         float best = -FLT_MAX;
         int best_idx = -1;
         for (int i = tid; i < seq_len; i += TOPK_NUM_THREADS) {
+            if (s_idxs[i] < 0) continue;
             float v = s_vals[i];
-            if (v > best || (v == best && i < best_idx)) {
+            if (best_idx < 0 || v > best || (v == best && i < best_idx)) {
                 best = v;
                 best_idx = i;
             }
@@ -106,9 +107,9 @@ __global__ void fast_topk_bitonic_kernel(
             if (tid < stride) {
                 float other = thread_best[tid + stride];
                 int other_idx = thread_best_idx[tid + stride];
-                if (other > thread_best[tid] ||
-                    (other == thread_best[tid] && other_idx >= 0 &&
-                     (thread_best_idx[tid] < 0 || other_idx < thread_best_idx[tid]))) {
+                if (other_idx >= 0 &&
+                    (thread_best_idx[tid] < 0 || other > thread_best[tid] ||
+                     (other == thread_best[tid] && other_idx < thread_best_idx[tid]))) {
                     thread_best[tid] = other;
                     thread_best_idx[tid] = other_idx;
                 }
@@ -119,7 +120,7 @@ __global__ void fast_topk_bitonic_kernel(
         if (tid == 0) {
             int idx = thread_best_idx[0];
             batch_out[route] = idx;
-            if (idx >= 0) s_vals[idx] = -FLT_MAX;
+            if (idx >= 0) s_idxs[idx] = -1;
         }
         __syncthreads();
     }

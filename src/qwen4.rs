@@ -1989,15 +1989,17 @@ fn shared_decode_matches_bf16_mlp() -> Result<()> {
 #[test]
 fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    let (rows, n_heads, head_dim, groups, compress_ratio, topk) = (17usize, 4usize, 128usize, 600usize, 4usize, 16usize);
+    let (rows, n_heads, head_dim, groups, compress_ratio) = (17usize, 4usize, 128usize, 600usize, 4usize);
     let q = Tensor::rand(-1.0f32, 1.0, (rows, n_heads, head_dim), &dev)?;
     let k = Tensor::rand(-1.0f32, 1.0, (groups, head_dim), &dev)?;
-    // Cover rows with fewer visible groups than topk, partial chunks, and full visibility.
+    // Cover rows with negative positions, fewer visible groups than topk,
+    // exact topk visibility, partial chunks, and full visibility.
     let pos_vec: Vec<i64> = (0..rows)
         .map(|i| match i {
-            0 => 7,               // 2 visible groups (< topk)
-            1 => 63,              // 16 visible groups (== topk)
-            2 => 259,             // 65 visible groups (inside first K-chunk)
+            0 => -2,              // negative position -> 0 visible groups
+            1 => 7,               // 2 visible groups (< topk)
+            2 => 63,              // 16 visible groups
+            3 => 259,             // 65 visible groups
             _ => ((i * 150 + 50).min(groups * compress_ratio - 1)) as i64,
         })
         .collect();
@@ -2012,49 +2014,51 @@ fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
         .sum(1)?
         * (scale as f64))?;
     qsa_mask_scores_positions(&dense_scores, &positions, compress_ratio)?;
-    let expected = qsa_select_topk(&dense_scores, topk)?.to_vec2::<u32>()?;
 
-    // 2D tiled streaming path using fused scoring + in-place merge (including tail chunk k_len < topk)
-    let k_tile = 192usize; // 600 = 192 + 192 + 192 + 24 (tail > topk); also test 196 -> tail 12 < topk
-    for tile_k in [k_tile, 196usize] {
-        let running_scores = Tensor::zeros((rows, topk), DType::F32, &dev)?;
-        let running_indices = Tensor::zeros((rows, topk), DType::U32, &dev)?;
-        for (chunk_idx, k_start) in (0..groups).step_by(tile_k).enumerate() {
-            let k_len = tile_k.min(groups - k_start);
-            let k_chunk_t = k.narrow(0, k_start, k_len)?.t()?;
-            let q_tile = 7usize;
-            for row_start in (0..rows).step_by(q_tile) {
-                let r = q_tile.min(rows - row_start);
-                let dots = q
-                    .narrow(0, row_start, r)?
-                    .reshape((r * n_heads, head_dim))?
-                    .matmul(&k_chunk_t)?;
-                let pos_slice = positions.narrow(0, row_start, r)?;
-                let scores = qsa_relu_sum_mask_scores(
-                    &dots,
-                    &pos_slice,
-                    n_heads,
-                    k_start,
-                    compress_ratio,
-                    scale,
-                )?;
-                let local_idx = if k_len > topk {
-                    Some(qsa_select_topk(&scores, topk)?)
-                } else {
-                    None
-                };
-                qsa_merge_topk_chunk(
-                    &scores,
-                    local_idx.as_ref(),
-                    &running_scores.narrow(0, row_start, r)?,
-                    &running_indices.narrow(0, row_start, r)?,
-                    k_start,
-                    if chunk_idx == 0 { 0 } else { topk },
-                )?;
+    // Test both topk=16 (bitonic/small-k selector) and topk=64 (radix selector),
+    // with tail chunks both > topk and < topk.
+    for (topk, tile_ks) in [(16usize, [192usize, 196usize]), (64usize, [192usize, 190usize])] {
+        let expected = qsa_select_topk(&dense_scores, topk)?.to_vec2::<u32>()?;
+        for tile_k in tile_ks {
+            let running_scores = Tensor::zeros((rows, topk), DType::F32, &dev)?;
+            let running_indices = Tensor::zeros((rows, topk), DType::U32, &dev)?;
+            for (chunk_idx, k_start) in (0..groups).step_by(tile_k).enumerate() {
+                let k_len = tile_k.min(groups - k_start);
+                let k_chunk_t = k.narrow(0, k_start, k_len)?.t()?;
+                let q_tile = 7usize;
+                for row_start in (0..rows).step_by(q_tile) {
+                    let r = q_tile.min(rows - row_start);
+                    let dots = q
+                        .narrow(0, row_start, r)?
+                        .reshape((r * n_heads, head_dim))?
+                        .matmul(&k_chunk_t)?;
+                    let pos_slice = positions.narrow(0, row_start, r)?;
+                    let scores = qsa_relu_sum_mask_scores(
+                        &dots,
+                        &pos_slice,
+                        n_heads,
+                        k_start,
+                        compress_ratio,
+                        scale,
+                    )?;
+                    let local_idx = if k_len > topk {
+                        Some(qsa_select_topk(&scores, topk)?)
+                    } else {
+                        None
+                    };
+                    qsa_merge_topk_chunk(
+                        &scores,
+                        local_idx.as_ref(),
+                        &running_scores.narrow(0, row_start, r)?,
+                        &running_indices.narrow(0, row_start, r)?,
+                        k_start,
+                        if chunk_idx == 0 { 0 } else { topk },
+                    )?;
+                }
             }
+            let actual = running_indices.to_vec2::<u32>()?;
+            assert_eq!(actual, expected, "mismatch for topk={topk} tile_k={tile_k}");
         }
-        let actual = running_indices.to_vec2::<u32>()?;
-        assert_eq!(actual, expected, "mismatch for tile_k={tile_k}");
     }
     Ok(())
 }
