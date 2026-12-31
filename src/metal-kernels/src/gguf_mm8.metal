@@ -49,7 +49,11 @@ inline void unpack(device const block_q6_K &b, uint i, thread half4 *values) {
 template<int F, int K, int B>
 inline void unpack(device const extended::Block<F,K,B> &b, uint i, thread half4 *values) {
     #pragma unroll
-    for (int j=0; j<16; ++j) values[j/4][j%4] = half(extended::value<F>(b.data,i+j));
+    for (int j=0; j<16; ++j) {
+        float v = extended::value<F>(b.data,i+j);
+        if (F == 39) v = clamp(v, -65504.f, 65504.f);
+        values[j/4][j%4] = half(v);
+    }
 }
 
 template<typename Block>

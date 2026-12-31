@@ -2,12 +2,14 @@
 // Block layouts and scale conventions follow ggml-common.h / ggml-quants.c.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <math.h>
+#include <stdint.h>
 
 namespace {
 using uchar = unsigned char;
 using uint = unsigned int;
-__device__ __constant__ float levels[16] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+__device__ __constant__ float levels[16] = {0,1,2,3,4,6,8,12,-0.f,-1,-2,-3,-4,-6,-8,-12};
 __device__ __constant__ uchar powers[5] = {1,3,9,27,81};
 
 __device__ __forceinline__ float scale(const uchar *b) {
@@ -44,7 +46,7 @@ template<int Format> __device__ __forceinline__ float value(const uchar *b, uint
     }
     if (Format == 40) {
         uchar e = b[i/16];
-        float d = e == 127 ? 0.f : 0.5f*e4m3(e);
+        float d = (e & 127) == 127 ? 0.f : 0.5f*e4m3(e);
         return d * levels[b[4+i/16*8+i%8] >> (4*(i/8%2)) & 15];
     }
     uchar x = b[i];
@@ -134,12 +136,12 @@ template<int F, int K, int B>
 int launch(const uchar *w, const float *x, float *out, const uint *order, const uint *ids,
            const float *gains, uint k, uint n, uint m, uint count, uint repeat, cudaStream_t stream) {
     if (!x) {
-        gather<F,K,B><<<min(m,65535u),256,0,stream>>>(w,ids,out,k,n,m);
+        gather<F,K,B><<<std::min<uint>(m,65535u),256,0,stream>>>(w,ids,out,k,n,m);
     } else if (m>=8 && !ids) {
-        dim3 grid((n+31)/32,min((m+31)/32,65535u));
+        dim3 grid((n+31)/32,std::min<uint>((m+31)/32,65535u));
         mm<F,K,B><<<grid,256,0,stream>>>(w,x,out,k,n,m);
     } else {
-        dim3 grid((n+3)/4,min(m,65535u));
+        dim3 grid((n+3)/4,std::min<uint>(m,65535u));
         mv<F,K,B><<<grid,128,0,stream>>>(w,x,out,order,ids,gains,k,n,m,count,repeat);
     }
     return cudaGetLastError();
@@ -148,8 +150,9 @@ int launch(const uchar *w, const float *x, float *out, const uint *order, const 
 
 extern "C" int gguf_extended_cuda(int format, const uchar *w, const float *x, float *out,
         const uint *order, const uint *ids, const float *gains, uint k, uint n, uint m,
-        uint count, uint repeat, cudaStream_t stream) {
+        uint count, uint repeat, int64_t stream_) {
     if (!w || !out || !k || !m || !n || !repeat || (!x && !ids)) return cudaErrorInvalidValue;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
     switch (format) {
 #define RUN(F,K,B) case F: return launch<F,K,B>(w,x,out,order,ids,gains,k,n,m,count,repeat,stream)
         RUN(34,256,54); // TQ1_0

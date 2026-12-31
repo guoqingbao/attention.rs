@@ -1469,7 +1469,7 @@ constant constexpr int GGUF_QK[] = {
 // GGML block layouts. Decode only the lanes used by the current tile.
 // Address all blocks as bytes (MXFP4 has a 17-byte stride).
 namespace extended {
-constant float levels[16] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+constant float levels[16] = {0,1,2,3,4,6,8,12,-0.f,-1,-2,-3,-4,-6,-8,-12};
 constant uchar powers[5] = {1,3,9,27,81};
 
 inline float scale(device const uchar *b) {
@@ -1506,7 +1506,7 @@ template<int Format> inline float value(device const uchar *b, uint i) {
     }
     if (Format == 40) {
         uchar e = b[i/16];
-        float d = e == 127 ? 0.f : 0.5f*e4m3(e);
+        float d = (e & 127) == 127 ? 0.f : 0.5f*e4m3(e);
         return d * levels[b[4+i/16*8+i%8] >> (4*(i/8%2)) & 15];
     }
     uchar x = b[i];
