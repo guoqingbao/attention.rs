@@ -760,6 +760,46 @@ pub fn qsa_prepare_packed(
     eps: f32,
     interleaved: bool,
 ) -> Result<(Tensor, Tensor)> {
+    qsa_prepare_packed_with_history(
+        packed,
+        q_weight,
+        k_weight,
+        cos,
+        sin,
+        positions,
+        cu_seqlens_q,
+        slots,
+        pending_accum,
+        heads,
+        kv_heads,
+        compress_ratio,
+        eps,
+        interleaved,
+        None,
+    )
+}
+
+/// For single-sequence CUDA verification, save the initial FP32 partial group
+/// and each subsequent prefix in the graph's stable [rows + 1, dim] buffer.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare_packed_with_history(
+    packed: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: Option<&Tensor>,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    compress_ratio: usize,
+    eps: f32,
+    interleaved: bool,
+    history: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
     let (rows, width) = packed.dims2()?;
     let dim = q_weight.dims1()?;
     let (max_pos, pairs) = cos.dims2()?;
@@ -830,6 +870,20 @@ pub fn qsa_prepare_packed(
         None if sequences == rows => std::ptr::null(),
         _ => candle_core::bail!("Qwen4 packed indexer sequence offsets do not match slots"),
     };
+    let history = match history {
+        None => std::ptr::null_mut(),
+        Some(t)
+            if sequences == 1
+                && !cu.is_null()
+                && t.dims() == [rows + 1, dim]
+                && t.dtype() == DType::F32
+                && t.is_contiguous()
+                && dev.same_device(t.device()) =>
+        {
+            get_cuda_ptr_mut(t)? as *mut f32
+        }
+        _ => candle_core::bail!("invalid Qwen4 verification prefix buffer"),
+    };
     let stream = get_cuda_stream(dev)?;
     let input_dtype = dtype_code(packed.dtype())?;
     let norm_dtype = dtype_code(q_weight.dtype())?;
@@ -850,6 +904,7 @@ pub fn qsa_prepare_packed(
             get_cuda_ptr_mut(pending_accum)? as *mut f32,
             get_cuda_ptr_mut(&queries)?,
             get_cuda_ptr_mut(&groups)?,
+            history,
             rows as i32,
             sequences as i32,
             max_slots as i32,
@@ -2827,5 +2882,71 @@ fn qsa_verify_split_merge_matches_generic() -> Result<()> {
         .max_all()?
         .to_scalar::<f32>()?;
     assert_eq!(error, 0.0);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let dim = 128;
+    let weights = Tensor::ones(dim, DType::F32, &dev)?;
+    let cos = Tensor::ones((32, dim / 2), DType::F32, &dev)?;
+    let sin = cos.zeros_like()?;
+    let slots = Tensor::new(&[1i64], &dev)?;
+    let history = Tensor::zeros((9, dim), DType::F32, &dev)?;
+    for width in [8usize, 5, 2] {
+        let cu = Tensor::new(&[0u32, width as u32], &dev)?;
+        let input = Tensor::rand(-1f32, 1., (width, 5 * dim), &dev)?;
+        for start in 8..12i64 {
+            let positions = Tensor::arange(start, start + width as i64, &dev)?;
+            let initial = Tensor::rand(-1f32, 1., (2, dim), &dev)?;
+            let accum = initial.copy()?;
+            let saved = history.narrow(0, 0, width + 1)?;
+            let (queries, groups) = qsa_prepare_packed_with_history(
+                &input,
+                &weights,
+                &weights,
+                &cos,
+                &sin,
+                &positions,
+                Some(&cu),
+                &slots,
+                &accum,
+                4,
+                1,
+                4,
+                1e-6,
+                false,
+                Some(&saved),
+            )?;
+            for keep in 1..=width {
+                let reference = initial.copy()?;
+                let (q, g) = qsa_prepare_packed(
+                    &input.narrow(0, 0, keep)?,
+                    &weights,
+                    &weights,
+                    &cos,
+                    &sin,
+                    &positions.narrow(0, 0, keep)?,
+                    Some(&Tensor::new(&[0u32, keep as u32], &dev)?),
+                    &slots,
+                    &reference,
+                    4,
+                    1,
+                    4,
+                    1e-6,
+                    false,
+                )?;
+                let expected = reference.get(1)?.to_vec1::<f32>()?;
+                assert_eq!(saved.get(keep)?.to_vec1::<f32>()?, expected);
+                if keep == width {
+                    assert_eq!(accum.to_vec2::<f32>()?, reference.to_vec2::<f32>()?);
+                    assert_eq!(queries.to_vec3::<f32>()?, q.to_vec3::<f32>()?);
+                    assert_eq!(groups.to_vec2::<f32>()?, g.to_vec2::<f32>()?);
+                }
+            }
+        }
+    }
     Ok(())
 }

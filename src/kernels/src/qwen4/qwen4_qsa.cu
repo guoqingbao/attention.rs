@@ -558,7 +558,7 @@ __global__ void qwen4_qsa_update_prefill_accum_kernel(
     int num_sequences,
     int max_slots,
     int head_dim,
-    int compress_ratio, int stride = 0, int kv_heads = 1) {
+    int compress_ratio, int stride = 0, int kv_heads = 1, float* history = nullptr) {
   const int seq = blockIdx.x;
   const int dim = threadIdx.x;
   if (seq >= num_sequences || dim >= head_dim) return;
@@ -569,6 +569,19 @@ __global__ void qwen4_qsa_update_prefill_accum_kernel(
   if (slot < 0 || slot >= max_slots) return;
 
   const int64_t start_pos = positions[start];
+  // Single-sequence verification may commit any prefix of this short block.
+  // Record the running sum before the block and after each accepted row.
+  if (history) {
+    float running = start_pos % compress_ratio ? accum[slot * head_dim + dim] : 0.f;
+    history[dim] = running;
+    for (int row = start; row < end; ++row) {
+      running += qsa_key(raw_keys, row, dim, stride, kv_heads, head_dim);
+      if ((positions[row] + 1) % compress_ratio == 0) running = 0.f;
+      history[(int64_t)(row + 1) * head_dim + dim] = running;
+    }
+    accum[slot * head_dim + dim] = running;
+    return;
+  }
   const int64_t end_pos = positions[end - 1];
   const int64_t remainder = (end_pos + 1) % compress_ratio;
   const int64_t completed_groups = (end_pos + 1) / compress_ratio -
@@ -922,7 +935,7 @@ __global__ void qsa_prepare_packed_kernel(
 extern "C" int qwen4_qsa_prepare_packed(
     const void* packed, const void* q_weight, const void* k_weight,
     const void* cos, const void* sin, const int64_t* positions, const int32_t* cu,
-    const int64_t* slots, float* accum, void* queries, void* groups,
+    const int64_t* slots, float* accum, void* queries, void* groups, float* history,
     int rows, int sequences, int max_slots, int heads, int kv_heads, int dim,
     int ratio, int rotary_dim, int max_pos, float eps, int interleaved,
     int input_dtype, int norm_dtype, int rope_dtype, int64_t stream_) {
@@ -939,7 +952,7 @@ extern "C" int qwen4_qsa_prepare_packed(
     if (cu) {
       qwen4_qsa_update_prefill_accum_kernel<T><<<sequences, 128, 0, stream>>>(
           x + heads * dim, positions, cu, slots, accum, sequences, max_slots, dim,
-          ratio, (heads + kv_heads) * dim, kv_heads);
+          ratio, (heads + kv_heads) * dim, kv_heads, history);
     }
   };
   if (input_dtype == 1 && rope_dtype == 2) launch(__half{}, float{});

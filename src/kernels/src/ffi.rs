@@ -5183,6 +5183,7 @@ extern "C" {
         accum: *mut f32,
         queries: *mut c_void,
         groups: *mut c_void,
+        history: *mut f32,
         rows: c_int,
         sequences: c_int,
         max_slots: c_int,
