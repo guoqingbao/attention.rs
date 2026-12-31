@@ -184,7 +184,7 @@ pub fn topk_select(scores: &Tensor, topk: usize) -> Result<(Tensor, Tensor)> {
         scores.contiguous()?
     };
 
-    let (storage, _) = scores_contig.storage_and_layout();
+    let (storage, layout) = scores_contig.storage_and_layout();
     let scores_cuda = match &*storage {
         candle::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
         _ => candle::bail!("scores must be a cuda tensor"),
@@ -197,7 +197,7 @@ pub fn topk_select(scores: &Tensor, topk: usize) -> Result<(Tensor, Tensor)> {
 
     unsafe {
         ffi::topk_select(
-            *scores_cuda.device_ptr() as *const f32,
+            *scores_cuda.slice(layout.start_offset()..).device_ptr() as *const f32,
             *topk_weights.device_ptr() as *mut f32,
             *topk_indices.device_ptr() as *mut u32,
             _num_experts as i32,
@@ -884,4 +884,150 @@ pub fn vocab_topk(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor)> {
     )
     .map_err(candle::Error::wrap)?;
     Ok((scores, ids))
+}
+
+/// Top eight of 256 experts with FP32 post-selection renormalization.
+#[cfg(feature = "cuda")]
+pub fn try_normalized_top8(logits: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, width) = logits.dims2()?;
+    let dev = logits.device();
+    if !dev.is_cuda()
+        || width != 256
+        || !(1..=16).contains(&tokens)
+        || !logits.is_contiguous()
+        || logits.layout().start_offset() % 4 != 0
+        || logits.dtype() != DType::F32
+    {
+        return Ok(None);
+    }
+    // The kernel fills one contiguous eight-element row for each input.
+    unsafe {
+        let w = Tensor::empty_((tokens, 8), DType::F32, dev)?;
+        let ids = Tensor::empty_((tokens, 8), DType::U32, dev)?;
+        let rc = ffi::normalized_top8_softmax(
+            crate::qwen4::get_cuda_ptr(logits)? as _,
+            crate::qwen4::get_cuda_ptr_mut(&w)? as _,
+            crate::qwen4::get_cuda_ptr_mut(&ids)? as _,
+            tokens as i32,
+            *dev.as_cuda_device()?.cu_stream() as i64,
+        );
+        if rc != 0 {
+            candle::bail!("normalized top eight failed: {rc}");
+        }
+        Ok(Some((w, ids)))
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn fused_normalization_matches_separate_divide() -> Result<()> {
+    let dev = candle::Device::new_cuda(0)?;
+    for logits in [
+        Tensor::randn(0f32, 3., (7, 256), &dev)?,
+        Tensor::zeros((2, 256), DType::F32, &dev)?,
+    ] {
+        let (w, ids) = topk_softmax(&logits, 8)?;
+        let (actual, indices) = try_normalized_top8(&logits)?.unwrap();
+        assert_eq!(ids.to_vec2::<u32>()?, indices.to_vec2::<u32>()?);
+        assert_eq!(
+            w.broadcast_div(&w.sum_keepdim(1)?)?.to_vec2::<f32>()?,
+            actual.to_vec2::<f32>()?
+        );
+    }
+    Ok(())
+}
+
+/// Use a single warp per query for the fixed-size causal DFlash2 window.
+#[cfg(feature = "cuda")]
+pub fn try_dflash_softmax(scores: &Tensor, bias: &Tensor, scale: f64) -> Result<Option<Tensor>> {
+    let (batch, heads, q, k) = scores.dims4()?;
+    let dev = scores.device();
+    if !dev.is_cuda()
+        || !dev.same_device(bias.device())
+        || batch != 1
+        || !(1..=256).contains(&heads)
+        || (q, k) != (8, 2056)
+        || bias.dims() != [1, 1, q, k]
+        || [scores, bias]
+            .iter()
+            .any(|v| v.dtype() != DType::BF16 || !v.is_contiguous())
+        || crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
+    {
+        return Ok(None);
+    }
+    // One warp writes the full row before any consumer on this stream.
+    let out = unsafe { Tensor::empty_(scores.shape(), DType::BF16, dev)? };
+    let rc = unsafe {
+        ffi::dflash_softmax_bf16(
+            crate::qwen4::get_cuda_ptr(scores)?,
+            crate::qwen4::get_cuda_ptr(bias)?,
+            crate::qwen4::get_cuda_ptr_mut(&out)?,
+            (heads * q) as i32,
+            scale as f32,
+            *dev.as_cuda_device()?.cu_stream() as i64,
+        )
+    };
+    if rc != 0 {
+        candle::bail!("DFlash2 softmax failed: {rc}");
+    }
+    Ok(Some(out))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn masked_draft_softmax_matches_candle() -> Result<()> {
+    let dev = candle::Device::new_cuda(0)?;
+    let scores = Tensor::randn(0f32, 10., (1, 16, 8, 2056), &dev)?.to_dtype(DType::BF16)?;
+    let scale = 1. / 128f64.sqrt();
+    let mask = (0..8 * 2056)
+        .map(|i| {
+            if i % 2056 > 2048 + i / 2056 || i % 2056 < 109 {
+                f32::NEG_INFINITY
+            } else {
+                0f32
+            }
+        })
+        .collect::<Vec<_>>();
+    let bias = Tensor::from_vec(mask, (1, 1, 8, 2056), &dev)?.to_dtype(DType::BF16)?;
+    let out = try_dflash_softmax(&scores, &bias, scale)?.unwrap();
+    let expected = candle_nn::ops::softmax_last_dim(&(&scores * scale)?.broadcast_add(&bias)?)?;
+    assert_eq!(
+        (expected - out)?
+            .to_dtype(DType::F32)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?,
+        0.
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn draft_shards_preserve_ties_and_slices() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    for n in [1024usize, 1940, 2048, 3157, 4096] {
+        let data: Vec<_> = (0..4 * n)
+            .map(|i| {
+                if i >= 3 * n {
+                    0.0
+                } else {
+                    ((i * 97) % 111) as f32 - 57.
+                }
+            })
+            .collect();
+        let scores = Tensor::from_slice(&data, (4, n), &dev)?.narrow(0, 1, 3)?;
+        let (values, ids) = topk_select(&scores, 16)?;
+        let values = values.to_vec2::<f32>()?;
+        let ids = ids.to_vec2::<u32>()?;
+        for (i, row) in data[n..].chunks_exact(n).enumerate() {
+            let mut order: Vec<_> = (0..n).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+            for j in 0..16 {
+                assert_eq!(ids[i][j] as usize, order[j]);
+                assert_eq!(values[i][j], row[order[j]]);
+            }
+        }
+    }
+    Ok(())
 }

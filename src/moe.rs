@@ -9,9 +9,62 @@ use candle_core::{Result, Tensor};
 #[cfg(feature = "cuda")]
 use kernels::ffi;
 
+/// Fuse the FP32 gate, multiply and conversion only when the next
+/// projection consumes BF16. Indexed GEMV still quantizes from FP32.
+#[cfg(feature = "cuda")]
+pub fn gguf_prefill_swiglu(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    use candle_core::{DType, Storage};
+    let count = gate.elem_count();
+    if gate.shape() != up.shape()
+        || !gate.device().same_device(up.device())
+        || !(1..=i32::MAX as usize).contains(&count)
+        || !gate.is_contiguous()
+        || !up.is_contiguous()
+    {
+        candle_core::bail!("invalid GGUF prefill gate/up layout");
+    }
+    let ptr = |t: &Tensor| -> Result<*const f32> {
+        let (storage, layout) = t.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            candle_core::bail!("expected CUDA gate/up storage")
+        };
+        Ok(*c
+            .as_cuda_slice::<f32>()?
+            .slice(layout.start_offset()..)
+            .device_ptr() as _)
+    };
+    let dev = gate.device().as_cuda_device()?;
+    let out = unsafe { Tensor::empty_(gate.shape(), DType::BF16, gate.device()) }?;
+    {
+        let (storage, _) = out.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            unreachable!()
+        };
+        let rc = unsafe {
+            ffi::gguf_prefill_swiglu_bf16(
+                ptr(gate)?,
+                ptr(up)?,
+                *c.as_cuda_slice::<half::bf16>()?.device_ptr() as _,
+                count as i32,
+                *dev.cu_stream() as i64,
+            )
+        };
+        if rc != 0 {
+            candle_core::bail!("GGUF SwiGLU failed: {rc}");
+        }
+    }
+    Ok(out)
+}
+
 /// Sum already weighted expert rows [tokens, topk, hidden] in routing order.
 pub fn sum_experts(rows: &Tensor) -> Result<Tensor> {
     sum_experts_impl(rows, rows.dtype())
+}
+
+/// Reduce in FP32, rounding just the final result for a single rank.
+#[cfg(feature = "cuda")]
+pub fn sum_experts_bf16(rows: &Tensor) -> Result<Tensor> {
+    sum_experts_impl(rows, candle_core::DType::BF16)
 }
 
 /// Preserve FP32 through the route reduction and subsequent collective.
@@ -66,6 +119,9 @@ fn sum_experts_impl(rows: &Tensor, dtype: candle_core::DType) -> Result<Tensor> 
             return Ok(out);
         }
     }
+    if rows.dtype() == candle_core::DType::F32 && dtype == candle_core::DType::BF16 {
+        return rows.sum(candle_core::D::Minus2)?.to_dtype(dtype);
+    }
     rows.to_dtype(dtype)?.sum(candle_core::D::Minus2)
 }
 
@@ -85,6 +141,13 @@ fn expert_sum_matches_strided_reduction() -> Result<()> {
                 .to_dtype(dtype)?
                 .narrow(0, 1, tokens)?;
             let fp32 = sum_experts_f32(&rows)?;
+            let bf16 = sum_experts_bf16(&rows)?;
+            assert_eq!(
+                bf16.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                fp32.to_dtype(DType::BF16)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?
+            );
             assert_eq!(
                 fp32.to_vec2::<f32>()?,
                 rows.to_dtype(DType::F32)?.sum(1)?.to_vec2::<f32>()?
@@ -1189,8 +1252,6 @@ pub fn moe_gemm_fp8(
             weight_scales.dtype()
         );
 
-        #[cfg(feature = "cutlass")]
-        let device = input.device().clone();
         let input_dtype = input.dtype();
         let dev = input.device().as_cuda_device()?;
         #[cfg(feature = "cutlass")]
@@ -1260,24 +1321,15 @@ pub fn moe_gemm_fp8(
                 // SM90 (Hopper) requires row-major scale layout (GMMA::Major::K)
                 let is_column_major_scales = sm_version >= 100;
 
-                let input_q = Tensor::zeros((input_rows, size_k), DType::U8, &device)?;
-                let input_scale = if is_column_major_scales {
-                    // Column-major: allocate transposed and transpose for column-major view
-                    Tensor::zeros((k_blocks, input_rows), DType::F32, &device)?.t()?
-                } else {
-                    // Row-major: standard contiguous layout
-                    Tensor::zeros((input_rows, k_blocks), DType::F32, &device)?
-                };
-                let rep_a_q = Tensor::zeros((size_m, size_k), DType::U8, &device)?;
-                let rep_a_scales = if is_column_major_scales {
-                    Tensor::zeros((k_blocks, size_m), DType::F32, &device)?.t()?
-                } else {
-                    Tensor::zeros((size_m, k_blocks), DType::F32, &device)?
-                };
-                // Keep the grouped GEMM result in FP32 until top-k route
-                // weighting and final output conversion are complete.
-                let rep_out = Tensor::zeros((size_m, size_n), DType::F32, &device)?;
-                let output = Tensor::zeros((size_m, size_n), input_dtype, &device)?;
+                // Quantization and gather fill these buffers on the same stream.
+                // The launch strides below select the scale layout for each SM.
+                let input_q = unsafe { dev.alloc::<u8>(input_rows * size_k).w()? };
+                let input_scale = unsafe { dev.alloc::<f32>(input_rows * k_blocks).w()? };
+                let rep_a_q = unsafe { dev.alloc::<u8>(size_m * size_k).w()? };
+                let rep_a_scales = unsafe { dev.alloc::<f32>(size_m * k_blocks).w()? };
+                // Keep the result in FP32 until routing and conversion are complete.
+                let rep_out = unsafe { dev.alloc::<f32>(size_m * size_n).w()? };
+                let output = unsafe { dev.alloc::<T>(size_m * size_n).w()? };
                 let map_divisor = if topk_weights.is_none() {
                     topk as i32
                 } else {
@@ -1289,37 +1341,6 @@ pub fn moe_gemm_fp8(
                     input_rows as i32 // Column-major stride
                 } else {
                     num_groups_per_row as i32 // Row-major stride
-                };
-
-                let (input_q, _) = input_q.storage_and_layout();
-                let input_q = match &*input_q {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<u8>()?,
-                    _ => candle::bail!("input_q must be a cuda tensor"),
-                };
-                let (input_scale, _) = input_scale.storage_and_layout();
-                let input_scale = match &*input_scale {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
-                    _ => candle::bail!("input_scale must be a cuda tensor"),
-                };
-                let (rep_a_q, _) = rep_a_q.storage_and_layout();
-                let rep_a_q = match &*rep_a_q {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<u8>()?,
-                    _ => candle::bail!("rep_a_q must be a cuda tensor"),
-                };
-                let (rep_a_scales, _) = rep_a_scales.storage_and_layout();
-                let rep_a_scales = match &*rep_a_scales {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
-                    _ => candle::bail!("rep_a_scales must be a cuda tensor"),
-                };
-                let (rep_out, _) = rep_out.storage_and_layout();
-                let rep_out = match &*rep_out {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
-                    _ => candle::bail!("rep_out must be a cuda tensor"),
-                };
-                let (output, _) = output.storage_and_layout();
-                let output = match &*output {
-                    candle::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
-                    _ => candle::bail!("output must be a cuda tensor"),
                 };
 
                 let expert_counts = unsafe { dev.alloc::<i32>(num_experts).w()? };
@@ -1446,7 +1467,7 @@ pub fn moe_gemm_fp8(
                     }
                 }
 
-                let output = candle::CudaStorage::wrap_cuda_slice(output.clone(), dev.clone());
+                let output = candle::CudaStorage::wrap_cuda_slice(output, dev.clone());
                 let output = Tensor::from_storage(candle::Storage::Cuda(output), (size_m, size_n))?;
                 return Ok(output);
             }
@@ -3392,21 +3413,25 @@ pub fn moe_gemm_gguf(
         Ok(output)
     }
 
-    match input.dtype() {
-        DType::F32 => cuda_fwd(
-            input,
-            weights,
-            topk_weights,
-            sorted_token_ids,
-            experts_ids,
-            topk,
-            is_prefill,
-            dtype,
-        ),
-        _ => {
-            candle_core::bail!("moe_gemm_gguf only accept f16/bf16 inputs!")
-        }
+    if input.dtype() != DType::F32
+        && !(is_prefill
+            && input.dtype() == DType::BF16
+            && dtype == DType::BF16
+            && input.is_contiguous()
+            && input.layout().start_offset() == 0)
+    {
+        candle_core::bail!("GGUF experts require FP32 or contiguous BF16 prefill inputs");
     }
+    cuda_fwd(
+        input,
+        weights,
+        topk_weights,
+        sorted_token_ids,
+        experts_ids,
+        topk,
+        is_prefill,
+        dtype,
+    )
 }
 
 #[cfg(feature = "metal")]
@@ -3641,6 +3666,28 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn gguf_prefill_swiglu_matches_unfused() -> candle_core::Result<()> {
+        use candle_core::{DType, Device, Module, Tensor};
+        let dev = Device::new_cuda(0)?;
+        if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+            return Ok(());
+        }
+        let gate = Tensor::randn(0f32, 1., (6, 513), &dev)?.narrow(0, 1, 5)?;
+        let up = Tensor::randn(0f32, 1., (5, 513), &dev)?;
+        let actual = super::gguf_prefill_swiglu(&gate, &up)?;
+        let expected =
+            (candle_nn::Activation::Silu.forward(&gate)? * &up)?.to_dtype(DType::BF16)?;
+        let diff = (actual - expected)?
+            .to_dtype(DType::F32)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(diff, 0.);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn gguf_grouped_prefill_matches_indexed_across_tiles() -> candle_core::Result<()> {
         use candle_core::quantized::{GgmlDType, QTensor};
         use candle_core::{DType, Device, Tensor};
@@ -3664,7 +3711,15 @@ mod tests {
         let expert_ids = Tensor::from_vec(ids.iter().map(|&i| expert(i)).collect(), count, &dev)?;
         let sorted = Tensor::from_vec(ids, count, &dev)?;
         for ty in [GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K] {
-            for (down, n) in [(false, 64), (true, 64), (true, 48)] {
+            let rows = Tensor::arange(0u32, count as u32, &dev)?;
+            let routes = Tensor::from_vec((0..count as u32).map(expert).collect(), count, &dev)?;
+            for (down, n) in [
+                (false, 64),
+                (true, 64),
+                (true, 48),
+                (false, 128),
+                (true, 128),
+            ] {
                 let k = if down { 512 } else { 2048 };
                 let w = Tensor::rand(-0.1f32, 0.1, (experts, n, k), &dev)?;
                 let w = QTensor::quantize_on_device(&w, ty, &dev)?;
@@ -3689,6 +3744,13 @@ mod tests {
                         )
                     };
                     let reference = run(false)?;
+                    let direct =
+                        super::moe_gemm_gguf(&x, &w, &scales, &rows, &routes, topk, false, dtype)?;
+                    let delta = (direct - &reference)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert_eq!(delta, 0., "{ty:?} {dtype:?} down={down} n={n}");
                     let out = run(true)?;
                     let diff = (&out - &reference)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
                     let norm = reference.sqr()?.sum_all()?.to_scalar::<f32>()?;
@@ -4020,6 +4082,48 @@ fn grouped_mxfp4_matches_indexed_with_partial_tiles() -> candle_core::Result<()>
             };
             assert_eq!(run(true)?, run(false)?);
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda", feature = "cutlass"))]
+#[test]
+fn fp8_routed_decode_matches_grouped_prefill() -> Result<()> {
+    use candle_core::{DType, Device};
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 90 {
+        return Ok(());
+    }
+    // Exercise an empty expert, repeated routes, and both token and
+    // pre-expanded inputs. All values are exactly representable in E4M3.
+    let weights = Tensor::from_vec(vec![0x38u8; 3 * 256 * 512], (3, 256, 512), &dev)?;
+    let scales = Tensor::from_vec(
+        [vec![1f32; 8], vec![2.; 8], vec![0.5; 8]].concat(),
+        (3, 2, 4),
+        &dev,
+    )?;
+    let ids = Tensor::new(&[2u32, 0, 0, 2, 2, 0], &dev)?;
+    let rows = Tensor::arange(0u32, 6, &dev)?;
+    let sorted_ids = Tensor::new(&[0u32, 0, 0, 2, 2, 2], &dev)?;
+    let sorted_rows = Tensor::new(&[1u32, 2, 5, 0, 3, 4], &dev)?;
+    for routed in [false, true] {
+        let n = if routed { 6 } else { 3 };
+        let input = Tensor::arange(1u32, n + 1, &dev)?
+            .to_dtype(DType::BF16)?
+            .unsqueeze(1)?
+            .repeat((1, 512))?;
+        let routing = routed
+            .then(|| Tensor::new(&[0.25f32, 0.75, 0.5, 0.5, 0.75, 0.25], &dev))
+            .transpose()?;
+        let run = |tokens, experts, prefill| {
+            moe_gemm_fp8(
+                &input, &weights, &scales, &routing, tokens, experts, 2, 128, 128, prefill,
+            )
+        };
+        let grouped = run(&sorted_rows, &sorted_ids, true)?;
+        let direct = run(&rows, &ids, false)?;
+        let err = (grouped - direct)?.abs()?.to_dtype(DType::F32)?;
+        assert_eq!(err.max_all()?.to_scalar::<f32>()?, 0.);
     }
     Ok(())
 }

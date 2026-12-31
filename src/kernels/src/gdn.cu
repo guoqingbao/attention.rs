@@ -59,9 +59,9 @@ static constexpr int GDN_WARP_SIZE = 32;
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     for (int offset = GDN_WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xffffffff, val, offset);
+        val += __shfl_xor_sync(0xffffffff, val, offset);
     }
-    return __shfl_sync(0xffffffff, val, 0);
+    return val;
 }
 
 // =============================================================================
@@ -1508,11 +1508,55 @@ extern "C" int causal_conv1d_fwd_parallel_f16(
         kernel_size, total_tokens, silu, stream);
 }
 
+// Single-sequence prefill. A thread reuses the filter and three history
+// values for 16 adjacent tokens. The state commit remains a separate
+// launch so the first tile always sees the incoming FP32 history.
+__global__ void conv4_prefill(const __nv_bfloat16* __restrict__ x,
+                              const __nv_bfloat16* __restrict__ weight,
+                              const float* __restrict__ state,
+                              __nv_bfloat16* __restrict__ out, int width) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int first = blockIdx.y * 16;
+    const auto* w = weight + c * 4;
+    float a, b, d;
+    if (!first) {
+        a = state[3 * c];
+        b = state[3 * c + 1];
+        d = state[3 * c + 2];
+    } else {
+        a = to_float(x[size_t(first - 3) * width + c]);
+        b = to_float(x[size_t(first - 2) * width + c]);
+        d = to_float(x[size_t(first - 1) * width + c]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const size_t idx = size_t(first + i) * width + c;
+        float v = to_float(x[idx]);
+        float y = v * to_float(w[3]);
+        y += a * to_float(w[0]);
+        y += b * to_float(w[1]);
+        y += d * to_float(w[2]);
+        out[idx] = __float2bfloat16(silu_float(y));
+        a = b;
+        b = d;
+        d = v;
+    }
+}
+
 extern "C" int causal_conv1d_fwd_parallel_bf16(
     const __nv_bfloat16* x, const __nv_bfloat16* weight, const __nv_bfloat16* bias,
     float* conv_state, __nv_bfloat16* out, __nv_bfloat16* state_snapshots,
     const uint32_t* cu_seqlens, int batch, int d_conv, int kernel_size,
     int total_tokens, bool silu, cudaStream_t stream) {
+    if (batch == 1 && kernel_size == 4 && !bias && !state_snapshots && silu &&
+        total_tokens >= 128 && total_tokens % 16 == 0 && total_tokens / 16 <= 65535 &&
+        d_conv > 0 && d_conv % 256 == 0) {
+        conv4_prefill<<<dim3(d_conv / 256, total_tokens / 16), 256, 0, stream>>>(
+            x, weight, conv_state, out, d_conv);
+        causal_conv1d_state_commit_kernel<__nv_bfloat16, 4, 8><<<1, 256, 0, stream>>>(
+            x, conv_state, cu_seqlens, d_conv, 1, 1);
+        return cudaGetLastError();
+    }
     return launch_causal_conv1d_fwd_parallel<__nv_bfloat16, 8>(
         x, weight, bias, conv_state, out, state_snapshots, cu_seqlens, batch, d_conv,
         kernel_size, total_tokens, silu, stream);
@@ -1985,6 +2029,14 @@ void launch_gated_rmsnorm_silu_mul(
     cudaStream_t stream,
     int act = 0) {
     if (rows <= 0 || value_dim <= 0 || group_size <= 0 || value_dim % group_size != 0) return;
+    if (group_size == 128) {
+        // All four warps participate. This preserves the original reduction
+        // tree after removing the four zero-only partials.
+        gated_rmsnorm_silu_mul_kernel<T, W, 128><<<rows * (value_dim / 128), 128, 0, stream>>>(
+            x, z, gamma, bias, out, rows, value_dim, group_size, eps, per_group_weights, has_bias, act);
+        CHECK_CUDA(cudaGetLastError());
+        return;
+    }
     constexpr int THREADS = 256;
     const int num_groups = value_dim / group_size;
     dim3 grid(rows * num_groups);
@@ -2654,8 +2706,8 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
     // Stage a group of timesteps together. Each warp fetches one Q/K
     // pair and the value columns needed by all warps in this block.
     constexpr int steps = WARPS_PER_BLOCK;
-    __shared__ float q_buf[steps][BK], k_buf[steps][BK];
-    __shared__ float scalars[steps][2], values[steps][tile];
+    __shared__ __align__(16) float q_buf[2 * steps][BK], k_buf[2 * steps][BK];
+    __shared__ float scalars[2 * steps][2], values[2 * steps][tile];
 
     const bool v_valid = (v_idx < v_dim);
 
@@ -2674,30 +2726,61 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
         }
     }
 
-    for (int base = 0; base < seq_len; base += steps) {
+    auto load_scalar = [&](int row, int idx) {
+#pragma unroll
+        for (int j = lane; j < BK; j += GDN_WARP_SIZE) {
+            q_buf[row][j] = to_float(q_base[idx + j]) * q_scale;
+            k_buf[row][j] = to_float(k_base[idx + j]);
+        }
+    };
+    auto stage_inputs = [&](int base, int offset) {
+        const int row = offset + warp_id;
         const int token = base + warp_id;
         if (token < seq_len) {
-#pragma unroll
-            for (int j = lane; j < BK; j += GDN_WARP_SIZE) {
-                q_buf[warp_id][j] = to_float(q_base[token * token_stride_qk + j]) * q_scale;
-                k_buf[warp_id][j] = to_float(k_base[token * token_stride_qk + j]);
+            const int idx = token * token_stride_qk;
+            if constexpr (BK == 128 && sizeof(T) == 2 && COLS > 1) {
+                // A contiguous view can still begin at a non-vector-aligned offset.
+                if ((reinterpret_cast<uintptr_t>(q_base) | reinterpret_cast<uintptr_t>(k_base)) % 8 == 0) {
+                    const int j = lane * 4;
+                    const uint2 q4 = *reinterpret_cast<const uint2*>(q_base + idx + j);
+                    const uint2 k4 = *reinterpret_cast<const uint2*>(k_base + idx + j);
+                    const T* qv = reinterpret_cast<const T*>(&q4);
+                    const T* kv = reinterpret_cast<const T*>(&k4);
+                    *reinterpret_cast<float4*>(q_buf[row] + j) = make_float4(
+                        to_float(qv[0]) * q_scale, to_float(qv[1]) * q_scale,
+                        to_float(qv[2]) * q_scale, to_float(qv[3]) * q_scale);
+                    *reinterpret_cast<float4*>(k_buf[row] + j) = make_float4(
+                        to_float(kv[0]), to_float(kv[1]), to_float(kv[2]), to_float(kv[3]));
+                } else {
+                    load_scalar(row, idx);
+                }
+            } else {
+                load_scalar(row, idx);
             }
             const int col = blockIdx.x * tile + lane;
             if (lane < tile && col < v_dim)
-                values[warp_id][lane] = to_float(v_base[token * token_stride_v + col]);
+                values[row][lane] = to_float(v_base[token * token_stride_v + col]);
             if (lane == 0) {
-                scalars[warp_id][0] = expf(g_base[token * token_stride_g]);
-                scalars[warp_id][1] = beta_base[token * token_stride_g];
+                scalars[row][0] = expf(g_base[token * token_stride_g]);
+                scalars[row][1] = beta_base[token * token_stride_g];
             }
         }
-        __syncthreads();
+    };
 
+    // Alternate buffers. The barrier publishes this group and retires the
+    // previous group's reads before any warp overwrites its storage.
+    stage_inputs(0, 0);
+    int stage = 0;
+    for (int base = 0; base < seq_len; base += steps) {
+        __syncthreads();
+        stage_inputs(base + steps, steps - stage);
         // Only the recurrence is serial. Keep the state in registers.
         const int count = min(steps, seq_len - base);
+#pragma unroll 4
         for (int cur = 0; v_valid && cur < count; ++cur) {
             const int t = base + cur;
-            const float decay = scalars[cur][0];
-            const float beta_t = scalars[cur][1];
+            const float decay = scalars[stage + cur][0];
+            const float beta_t = scalars[stage + cur][1];
 
 #pragma unroll
             for (int c = 0; c < COLS; ++c) {
@@ -2706,17 +2789,17 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
                 for (int r = 0; r < ROWS_PER_LANE; ++r) {
                     const int k_idx = r * GDN_WARP_SIZE + lane;
                     s_shard[c][r] *= decay;
-                    kv_partial = __fmaf_rn(s_shard[c][r], k_buf[cur][k_idx], kv_partial);
+                    kv_partial = __fmaf_rn(s_shard[c][r], k_buf[stage + cur][k_idx], kv_partial);
                 }
                 const float kv_mem = warp_reduce_sum(kv_partial);
-                const float delta = (values[cur][warp_id * COLS + c] - kv_mem) * beta_t;
+                const float delta = (values[stage + cur][warp_id * COLS + c] - kv_mem) * beta_t;
 
                 float y_partial = 0.0f;
 #pragma unroll
                 for (int r = 0; r < ROWS_PER_LANE; ++r) {
                     const int k_idx = r * GDN_WARP_SIZE + lane;
-                    s_shard[c][r] = __fmaf_rn(k_buf[cur][k_idx], delta, s_shard[c][r]);
-                    y_partial = __fmaf_rn(s_shard[c][r], q_buf[cur][k_idx], y_partial);
+                    s_shard[c][r] = __fmaf_rn(k_buf[stage + cur][k_idx], delta, s_shard[c][r]);
+                    y_partial = __fmaf_rn(s_shard[c][r], q_buf[stage + cur][k_idx], y_partial);
                 }
                 const float y_t = warp_reduce_sum(y_partial);
 
@@ -2737,7 +2820,7 @@ __global__ void gated_delta_rule_recurrence_varlen_gqa_kernel(
             }
         }
 
-        __syncthreads();
+        stage = steps - stage;
     }
 
     if (v_valid) {
@@ -2862,69 +2945,62 @@ __global__ void gdn_verify_conv(
     s[2] = d;
 }
 
-// Each warp owns four adjacent value columns. Keep the reference warp
-// reduction order along K, vectorize state traffic, and save every prefix.
+// Each warp covers C adjacent columns. Within each lane, fold K rows
+// spaced 32 apart before reducing across the virtual 32-row partition.
+template<int C>
+__device__ __forceinline__ float gdn_reduce_k(float (&part)[C]) {
+    #pragma unroll
+    for (int d = C / 2; d > 0; d >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < d; ++i) part[i] += part[i+d];
+    }
+    float sum = part[0];
+    #pragma unroll
+    for (int d = 16; d >= C; d >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, d);
+    return sum;
+}
+
+template<int C>
 __global__ void gdn_verify_delta(
     const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v, const float *g, const float *beta,
-    float4 *state, const int64_t *slot, __nv_bfloat16 *out, float4 *snap,
+    float *state, const int64_t *slot, __nv_bfloat16 *out, float *snap,
     int n, int heads, int kv_heads, float scale, int capacity) {
     if (*slot < 0 || *slot >= capacity) return;
-    int lane = threadIdx.x;
-    int col = blockIdx.x * blockDim.y + threadIdx.y;
-    int h = blockIdx.y;
-    int hq = h / (heads / kv_heads);
-    int stride = heads * 128 * 32;
-    int base = (h * 128 + lane) * 32 + col;
+    // Interleave columns so state and rollback snapshots use whole 32-byte sectors.
+    const int h = blockIdx.y, hq = h / (heads / kv_heads);
+    const int lane = threadIdx.x / C;
+    const int col = (blockIdx.x * blockDim.y + threadIdx.y) * C + threadIdx.x % C;
+    constexpr int step = 32 / C;
+    const int stride = heads * 128 * 128;
+    const int base = (h * 128 + lane) * 128 + col;
     state += *slot * stride + base;
-    float4 s[4];
+    float s[4 * C];
     #pragma unroll
-    for (int r = 0; r < 4; ++r) s[r] = state[r * 1024];
+    for (int r = 0; r < 4 * C; ++r) s[r] = state[r * step * 128];
     for (int t = 0; t < n; ++t) {
-        int i = (t * kv_heads + hq) * 128 + lane;
-        int j = (t * heads + h) * 128 + col * 4;
-        float decay = expf(g[t * heads + h]);
-        float rate = beta[t * heads + h];
-        float4 dot = {};
+        const int i = (t * kv_heads + hq) * 128 + lane;
+        const int j = (t * heads + h) * 128 + col;
+        const float decay = expf(g[t * heads + h]);
+        float dot[C] = {};
         #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            float key = to_float(k[i + 32 * r]);
-            s[r].x *= decay;
-            s[r].y *= decay;
-            s[r].z *= decay;
-            s[r].w *= decay;
-            dot.x = fmaf(s[r].x, key, dot.x);
-            dot.y = fmaf(s[r].y, key, dot.y);
-            dot.z = fmaf(s[r].z, key, dot.z);
-            dot.w = fmaf(s[r].w, key, dot.w);
+        for (int r = 0; r < 4 * C; ++r) {
+            s[r] *= decay;
+            dot[r % C] = fmaf(s[r], to_float(k[i + r * step]), dot[r % C]);
         }
-        float4 delta = {(to_float(v[j]) - warp_reduce_sum(dot.x)) * rate,
-                        (to_float(v[j + 1]) - warp_reduce_sum(dot.y)) * rate,
-                        (to_float(v[j + 2]) - warp_reduce_sum(dot.z)) * rate,
-                        (to_float(v[j + 3]) - warp_reduce_sum(dot.w)) * rate};
-        float4 y = {};
+        float delta = (to_float(v[j]) - gdn_reduce_k(dot)) * beta[t * heads + h];
+        float y[C] = {};
         #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            float key = to_float(k[i + 32 * r]), query = to_float(q[i + 32 * r]) * scale;
-            s[r].x = fmaf(key, delta.x, s[r].x);
-            s[r].y = fmaf(key, delta.y, s[r].y);
-            s[r].z = fmaf(key, delta.z, s[r].z);
-            s[r].w = fmaf(key, delta.w, s[r].w);
-            y.x = fmaf(query, s[r].x, y.x);
-            y.y = fmaf(query, s[r].y, y.y);
-            y.z = fmaf(query, s[r].z, y.z);
-            y.w = fmaf(query, s[r].w, y.w);
-            snap[t * stride + base + r * 1024] = s[r];
+        for (int r = 0; r < 4 * C; ++r) {
+            s[r] = fmaf(to_float(k[i + r * step]), delta, s[r]);
+            y[r % C] = fmaf(to_float(q[i + r * step]) * scale, s[r], y[r % C]);
+            snap[t * stride + base + r * step * 128] = s[r];
         }
-        float4 result = {warp_reduce_sum(y.x), warp_reduce_sum(y.y), warp_reduce_sum(y.z), warp_reduce_sum(y.w)};
-        if (!lane) {
-            out[j] = from_float<__nv_bfloat16>(result.x);
-            out[j + 1] = from_float<__nv_bfloat16>(result.y);
-            out[j + 2] = from_float<__nv_bfloat16>(result.z);
-            out[j + 3] = from_float<__nv_bfloat16>(result.w);
-        }
+        float result = gdn_reduce_k(y);
+        if (!lane) out[j] = __float2bfloat16(result);
     }
     #pragma unroll
-    for (int r = 0; r < 4; ++r) state[r * 1024] = s[r];
+    for (int r = 0; r < 4 * C; ++r) state[r * step * 128] = s[r];
 }
 
 extern "C" void gdn_verify_conv_bf16(
@@ -2936,9 +3012,75 @@ extern "C" void gdn_verify_conv_bf16(
 
 extern "C" void gdn_verify_delta_bf16(
     const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v,
-    const float *g, const float *beta, float4 *state, const int64_t *slot,
-    __nv_bfloat16 *out, float4 *snap, int n, int heads, int kv_heads,
+    const float *g, const float *beta, float *state, const int64_t *slot,
+    __nv_bfloat16 *out, float *snap, int n, int heads, int kv_heads,
     float scale, int capacity, int64_t stream) {
-    gdn_verify_delta<<<dim3(8, heads), dim3(32, 4), 0, (cudaStream_t)stream>>>(
+    gdn_verify_delta<8><<<dim3(8, heads), dim3(32, 2), 0, (cudaStream_t)stream>>>(
         q, k, v, g, beta, state, slot, out, snap, n, heads, kv_heads, scale, capacity);
+}
+
+// Keep 128-wide GDN heads in registers while separating the convolution
+// result. Match the reduction order of l2_norm_last_dim_warp_kernel.
+__global__ void gdn_split_norm(const __nv_bfloat16* packed, __nv_bfloat16* q,
+                               __nv_bfloat16* k, __nv_bfloat16* v,
+                               int rows, int key_heads, int heads) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= rows) return;
+    int lane = threadIdx.x % 32;
+    int t = row / heads, h = row % heads;
+    const __nv_bfloat16* src = packed + row * 128 + lane;
+    if (h >= 2 * key_heads) {
+        int dst = (t * (heads - 2 * key_heads) + h - 2 * key_heads) * 128 + lane;
+        #pragma unroll
+        for (int i = 0; i < 128; i += 32) v[dst + i] = src[i];
+        return;
+    }
+    __nv_bfloat16* out = h < key_heads ? q : k;
+    out += (t * key_heads + h % key_heads) * 128 + lane;
+    float x[4], sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = __bfloat162float(src[i * 32]);
+        sum = __fmaf_rn(x[i], x[i], sum);
+    }
+    float inv = rsqrtf(fmaxf(warp_reduce_sum(sum), 0.f) + 1e-6f);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i * 32] = __float2bfloat16(x[i] * inv);
+}
+
+extern "C" int gdn_split_norm_bf16(const __nv_bfloat16* input, __nv_bfloat16* q,
+                                    __nv_bfloat16* k, __nv_bfloat16* v, int rows,
+                                    int key_heads, int heads, cudaStream_t stream) {
+    gdn_split_norm<<<(rows + 7) / 8, 256, 0, stream>>>(input, q, k, v, rows, key_heads, heads);
+    return cudaGetLastError();
+}
+
+// Split both packed projections in one pass. The last block of each row
+// handles the small BA projection, the remaining blocks move QKV and Z.
+__global__ void gdn_unpack_projected(const uint4* qkvz, const uint4* ba,
+                                     uint4* qkv, uint4* z, uint4* b, uint4* a,
+                                     int qkv_width, int z_width, int heads) {
+    const int row = blockIdx.x;
+    if (blockIdx.y + 1 == gridDim.y) {
+        const int i = threadIdx.x;
+        if (i < heads) {
+            b[row * heads + i] = ba[row * 2 * heads + i];
+            a[row * heads + i] = ba[row * 2 * heads + heads + i];
+        }
+        return;
+    }
+    const int col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= qkv_width + z_width) return;
+    const uint4 x = qkvz[row * (qkv_width + z_width) + col];
+    if (col < qkv_width) qkv[row * qkv_width + col] = x;
+    else z[row * z_width + col - qkv_width] = x;
+}
+
+extern "C" int gdn_unpack_bf16(const uint4* qkvz, const uint4* ba,
+                               uint4* qkv, uint4* z, uint4* b, uint4* a,
+                               int n, int width, int z_width, int heads, cudaStream_t stream) {
+    const int tiles = (width + z_width + 2047) / 2048;
+    gdn_unpack_projected<<<dim3(n, tiles + 1), 256, 0, stream>>>(
+        qkvz, ba, qkv, z, b, a, width / 8, z_width / 8, heads / 8);
+    return cudaGetLastError();
 }

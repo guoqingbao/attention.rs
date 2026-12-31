@@ -13,7 +13,7 @@
  *
  * Notes:
  * - Each warp computes a dot-product for one output row per token.
- * - Shared memory is used for weight blocks to improve memory coalescing.
+ * - Each warp reads its own packed weights directly.
  * - Per-lane accumulators are reduced via warp-level sum to get final float output.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -128,12 +128,9 @@ __global__ void moe_gemm_gguf_kernel(
     const int blocks_per_row_x = size_k / qk;
     const int blocks_per_iter  = vdr * WARP_SIZE / qi; // no nwarps factor: one warp per batch item
 
-    extern __shared__ int8_t shared_bytes[];
-    block_q_t* w_shared_row = reinterpret_cast<block_q_t*>(shared_bytes);
-    for (int i = laneId; i < blocks_per_row_x; i += WARP_SIZE) {
-        w_shared_row[wrapId * blocks_per_row_x + i] = w_expert[row * blocks_per_row_x + i];
-    }
-    __syncthreads();
+    // Each packed block is used by just one warp. Load its fields
+    // directly to avoid a shared memory copy and block barrier.
+    const block_q_t* w_row = w_expert + row * blocks_per_row_x;
 
     // accumulators for rows_per_block rows (usually 1)
     float acc = 0.0f;
@@ -143,8 +140,7 @@ __global__ void moe_gemm_gguf_kernel(
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (laneId % (qi / vdr));
         acc += vec_dot_q_cuda(
-            // &w_expert[kbx + row * blocks_per_row_x],
-            &w_shared_row[wrapId * blocks_per_row_x + kbx],
+            &w_row[kbx],
             &y_ptr[kby],
             kqs);
     }
@@ -159,9 +155,8 @@ __global__ void moe_gemm_gguf_kernel(
 
 
 #define LAUNCH_MOE_GGUF(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
-    const int shared_bytes = size_k / qk * sizeof(block_q_t) * nWraps + 1024;\
     moe_gemm_gguf_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
-        <<<grid_dim, block_dim, shared_bytes, stream>>>(\
+        <<<grid_dim, block_dim, 0, stream>>>(\
         weights, y_q8_1,\
         sorted_token_ids, expert_ids, topk_weights,\
         outputs,\
@@ -289,4 +284,152 @@ extern "C" void moe_gemm_gguf(
             break;
     }
     cudaFreeAsync(y_q8_1, stream);
+}
+
+// Qwen4 GGUF verification. Each warp consumes the same activation for both
+// projections and writes only the SiLU product. Keep the indexed GEMV's
+// per-lane accumulation and reduction order for both K-quant formats.
+namespace {
+template<class Block, vec_dot_q_cuda_t Dot>
+__global__ void expert_gate_up(const Block* gate, const Block* up, const block_q8_1* x,
+                               const unsigned* ids, float* mid, int experts) {
+    const int route = blockIdx.y;
+    const int col = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const unsigned expert = ids[route];
+    if (expert >= experts) {
+        if (!lane) mid[route * 512 + col] = 0.f;
+        return;
+    }
+    const int row = expert * 512 + col;
+    float a = 0.f, b = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int k = 2 * i + lane / 16;
+        const int offset = row * 8 + k;
+        const block_q8_1* input = x + (route / 8) * 64 + k * 8;
+        a += Dot(gate + offset, input, 2 * (lane % 16));
+        b += Dot(up + offset, input, 2 * (lane % 16));
+    }
+    a = warp_reduce_sum(a);
+    b = warp_reduce_sum(b);
+    if (!lane) mid[route * 512 + col] = b * (a / (1.f + expf(-a)));
+}
+
+template<class Block, int Lanes, vec_dot_q_cuda_t Dot>
+__global__ void expert_down(const Block* down, const block_q8_1* x, const unsigned* ids,
+                            const float* scores, float* out, int experts) {
+    const int route = blockIdx.y;
+    const int col = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const unsigned expert = ids[route];
+    float sum = 0.f;
+    if (expert < experts) {
+        const int row = expert * 2048 + col;
+        #pragma unroll
+        for (int k = lane / Lanes; k < 2; k += 32 / Lanes)
+            sum += Dot(down + row * 2 + k, x + route * 16 + 8 * k, (32 / Lanes) * (lane % Lanes));
+        sum = warp_reduce_sum(sum) * scores[route];
+    }
+    if (!lane) out[route * 2048 + col] = sum;
+}
+} // namespace
+
+extern "C" int qwen4_gguf_experts(const float* x, const void* gate, const void* up, const void* down,
+                                  const unsigned* ids, const float* scores, float* mid, void* scratch,
+                                  float* out, int tokens, int experts, int gate_fmt, int down_fmt,
+                                  cudaStream_t stream) {
+    static_assert(CUDA_QUANTIZE_BLOCK_SIZE == 256 && sizeof(block_q8_1) == 36);
+    const int routes = tokens * 8;
+    auto* q = static_cast<block_q8_1*>(scratch);
+    quantize_q8_1<<<dim3(8, tokens), 256, 0, stream>>>(x, q, 2048, 2048);
+    const dim3 grid(128, routes);
+    if (gate_fmt == 1)
+        expert_gate_up<block_q4_K, vec_dot_q4_K_q8_1><<<grid, 128, 0, stream>>>(
+            (const block_q4_K*)gate, (const block_q4_K*)up, q, ids, mid, experts);
+    else
+        expert_gate_up<block_q5_K, vec_dot_q5_K_q8_1><<<grid, 128, 0, stream>>>(
+            (const block_q5_K*)gate, (const block_q5_K*)up, q, ids, mid, experts);
+    quantize_q8_1<<<dim3(2, routes), 256, 0, stream>>>(mid, q, 512, 512);
+    if (down_fmt == 4)
+        expert_down<block_q5_K, 16, vec_dot_q5_K_q8_1><<<dim3(512, routes), 128, 0, stream>>>(
+            (const block_q5_K*)down, q, ids, scores, out, experts);
+    else
+        expert_down<block_q6_K, 32, vec_dot_q6_K_q8_1><<<dim3(512, routes), 128, 0, stream>>>(
+            (const block_q6_K*)down, q, ids, scores, out, experts);
+    return cudaGetLastError();
+}
+
+// Reuse each BF16 activation load for the FP32 router and the expert input.
+// One block computes a logit. Only the first expert writes the converted row.
+namespace {
+__global__ void gguf_route_input(const __nv_bfloat16* x, const float* gate,
+                                 float* input, float* logits) {
+    const int expert = blockIdx.x;
+    const int token = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int offset = token * 2048 + tid * 8;
+    const uint4 packed = *reinterpret_cast<const uint4*>(x + offset);
+    const auto* elems = reinterpret_cast<const __nv_bfloat16*>(&packed);
+    const float4* w = reinterpret_cast<const float4*>(gate + expert * 2048 + tid * 8);
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float4 weights = w[i];
+        const float4 values = make_float4(__bfloat162float(elems[i*4]), __bfloat162float(elems[i*4+1]),
+                                          __bfloat162float(elems[i*4+2]), __bfloat162float(elems[i*4+3]));
+        sum += weights.x * values.x;
+        sum += weights.y * values.y;
+        sum += weights.z * values.z;
+        sum += weights.w * values.w;
+        if (expert == 0) reinterpret_cast<float4*>(input + offset)[i] = values;
+    }
+    __shared__ float partial[8];
+    sum = warp_reduce_sum(sum);
+    if (tid % 32 == 0) partial[tid / 32] = sum;
+    __syncthreads();
+    if (tid < 32) {
+        sum = warp_reduce_sum(tid < 8 ? partial[tid] : 0.f);
+        if (tid == 0) logits[token * 256 + expert] = sum;
+    }
+}
+} // namespace
+
+extern "C" int qwen4_gguf_router(const __nv_bfloat16* x, const float* gate, float* input,
+                                 float* logits, int tokens, cudaStream_t stream) {
+    gguf_route_input<<<dim3(256, tokens), 256, 0, stream>>>(x, gate, input, logits);
+    return cudaGetLastError();
+}
+
+// One CTA per prefill row. Contiguous vector accesses avoid computing
+// broadcast strides per channel for the shared-expert gate.
+namespace {
+template<bool Gate>
+__global__ void prefill_row(const uint4* x, const __nv_bfloat16* scale, void* dst) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    uint4 packed = x[i];
+    auto* values = reinterpret_cast<__nv_bfloat16*>(&packed);
+    if constexpr (Gate) {
+        const float g = __bfloat162float(scale[blockIdx.x]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            values[j] = __float2bfloat16(g * __bfloat162float(values[j]));
+        static_cast<uint4*>(dst)[i] = packed;
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            auto* v = values + 4*j;
+            static_cast<float4*>(dst)[i*2+j] = make_float4(
+                __bfloat162float(v[0]), __bfloat162float(v[1]),
+                __bfloat162float(v[2]), __bfloat162float(v[3]));
+        }
+    }
+}
+} // namespace
+
+extern "C" int qwen4_prefill_row(const uint4* x, const __nv_bfloat16* scale, void* dst,
+                                 int rows, cudaStream_t stream) {
+    if (scale) prefill_row<true><<<rows, 256, 0, stream>>>(x, scale, dst);
+    else prefill_row<false><<<rows, 256, 0, stream>>>(x, nullptr, dst);
+    return cudaGetLastError();
 }

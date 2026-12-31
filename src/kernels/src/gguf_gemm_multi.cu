@@ -78,6 +78,17 @@ __device__ __forceinline__ void load_words8(const uint8_t *src, int *w) {
     }
 }
 
+// Q6_K blocks have a 210-byte stride. Both 32-byte payload slices
+// are followed by other fields in the same block, so the ninth aligned
+// word is readable. The shift selects the right halfword on odd blocks.
+__device__ __forceinline__ void load_q6_words(const uint8_t* p, uint32_t* w) {
+    const unsigned offset = reinterpret_cast<uintptr_t>(p) & 2;
+    const auto* src = reinterpret_cast<const uint32_t*>(p - offset);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        w[i] = __funnelshift_r(src[i], src[i + 1], offset * 8);
+}
+
 // Unpack one 32-value subblock of a K-quant weight block into int8 lanes.
 // `sub` is the 0..7 subblock index inside the superblock.
 template <int FMT>
@@ -96,14 +107,16 @@ __device__ __forceinline__ void unpack_subblock(
         const bool low = (s8 & 3) < 2;
 
         uint32_t qw[8];
-        load_words8<2>(ql, reinterpret_cast<int *>(qw));
+        load_q6_words(ql, qw);
         uint32_t hw[8];
-        load_words8<2>(qh, reinterpret_cast<int *>(hw));
+        load_q6_words(qh, hw);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t nib = low ? (qw[i] & 0x0F0F0F0Fu) : ((qw[i] >> 4) & 0x0F0F0F0Fu);
             const uint32_t hi = (hw[i] >> shift) & 0x03030303u;
-            w[i] = static_cast<uint32_t>(nib | (hi << 4)) - 0x20202020u;
+            // Subtract in independent bytes. A scalar subtraction borrows
+            // into the next quantized weight whenever a code is below 32.
+            w[i] = __vsub4(nib | (hi << 4), 0x20202020u);
         }
         scale = __half2float(b->d);
         minv = 0.0f;
@@ -319,10 +332,27 @@ extern "C" void gguf_gemm_multi(
     } while (0)
 
     switch (quant_type) {
-        case 0: GGUF_MULTI_DISPATCH(FMT_Q8_0); break;
+        case 0:
+            // With eight draft rows, four outputs per warp leave small Q8
+            // projections with too few resident warps to hide load latency.
+            if (size_m >= 5 && size_m <= 8 && size_n <= 4096) {
+                GGUF_MULTI_LAUNCH(FMT_Q8_0, 8, 1);
+            } else if (size_m >= 5 && size_m <= 8) {
+                GGUF_MULTI_LAUNCH(FMT_Q8_0, 8, 2);
+            } else {
+                GGUF_MULTI_DISPATCH(FMT_Q8_0);
+            }
+            break;
         case 1: GGUF_MULTI_DISPATCH(FMT_Q4_K); break;
         case 4: GGUF_MULTI_DISPATCH(FMT_Q5_K); break;
-        case 5: GGUF_MULTI_DISPATCH(FMT_Q6_K); break;
+        case 5:
+            // Two rows leave room for the two independent Q6_K scales.
+            if (size_m >= 5 && size_m <= 8) {
+                GGUF_MULTI_LAUNCH(FMT_Q6_K, 8, 2);
+            } else {
+                GGUF_MULTI_DISPATCH(FMT_Q6_K);
+            }
+            break;
         default: break;
     }
 #undef GGUF_MULTI_DISPATCH

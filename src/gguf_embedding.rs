@@ -426,7 +426,15 @@ mod tests {
             let bytes = (0..3 * width / dtype.block_size() * dtype.type_size())
                 .map(|i| (0x28 + (i * 17 + i / 37) % 15) as u8)
                 .collect::<Vec<_>>();
-            let table = qtensor_from_ggml(dtype, &bytes, vec![3, width], &dev)?;
+            // Candle can quantize Q8K but its GGML file reader rejects that tag.
+            let table = if dtype == Q8K {
+                let src = Tensor::arange(0u32, (3 * width) as u32, &Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .reshape((3, width))?;
+                QTensor::quantize_on_device(&src, dtype, &dev)?
+            } else {
+                qtensor_from_ggml(dtype, &bytes, vec![3, width], &dev)?
+            };
             // These five native IQ formats lack a dense Metal/CPU decoder.
             // Check stride and ordering against independently sliced blocks.
             #[cfg(feature = "metal")]

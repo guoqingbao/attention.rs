@@ -915,6 +915,196 @@ void launch_sparse_attention(
   }
 }
 
+struct QsaQ8Block {
+  __half scale;
+  int8_t data[32];
+};
+static_assert(sizeof(QsaQ8Block) == 34);
+
+// Qwen4 GQA attention. One warp shares 16 selected tokens across all eight
+// heads. Compute K Q^T and V^T P in registers, with FP32 online softmax.
+// MMA fragments hold two adjacent columns per lane and rows g and g+8.
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned qsa_transpose(unsigned x) {
+  unsigned y;
+  asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+  return y;
+}
+
+__device__ __forceinline__ void qsa_mma(float* d, unsigned a, unsigned b,
+                                       unsigned c, unsigned e, unsigned x, unsigned y) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
+}
+
+__device__ __forceinline__ unsigned qsa_pack(float a, float b) {
+  return __bfloat16_as_ushort(__float2bfloat16(a)) |
+         (unsigned(__bfloat16_as_ushort(__float2bfloat16(b))) << 16);
+}
+
+// Pair addresses use the BF16 layout. Q8_0 packs 16 pairs per scale.
+template<bool Q8>
+__device__ __forceinline__ unsigned qsa_pair(const unsigned* cache, int64_t pair) {
+  if constexpr (!Q8) return cache[pair];
+  const auto& b = reinterpret_cast<const QsaQ8Block*>(cache)[pair / 16];
+  const int j = (pair % 16) * 2;
+  const float scale = __half2float(b.scale);
+  return qsa_pack(scale * b.data[j], scale * b.data[j + 1]);
+}
+#endif
+
+__device__ __forceinline__ int qsa_value_column(int i, int g) {
+  return (i / 4) * 32 + (g / 2) * 8 + (i % 4) * 2 + g % 2;
+}
+
+template<bool Q8>
+__global__ void qsa_gqa_mma(
+    const unsigned* query, const unsigned* keys, const unsigned* values,
+    const int* tables, const int* lengths, const int* cu, const int* positions,
+    const int* selected, __nv_bfloat16* output, int seqs, int kv_heads,
+    int page_size, int max_pages, int topk, int ratio, float scale, float* partials, int split_size) {
+#if __CUDA_ARCH__ >= 800
+  const int row = blockIdx.x, kv = blockIdx.y;
+  const int g = threadIdx.x / 4, c = threadIdx.x % 4;
+  int lo = cu ? 0 : row, hi = cu ? seqs : row;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (cu[mid + 1] <= row) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == seqs) return;
+  const int pos = positions[row];
+  const int groups = (pos + 1) / ratio;
+  const int full = min(topk, groups) * ratio;
+  const int count = full + (pos + 1) % ratio;
+  const int64_t base = ((int64_t)row * kv_heads + kv) * 8;
+  // Each lane reads four adjacent K features. Permute Q the same way
+  // within each 16-element MMA, keeping the order of the K tiles.
+  unsigned q[32];
+  #pragma unroll
+  for (int i = 0; i < 32; ++i)
+    q[i] = query[(base + g) * 128 + (i/2)*8 + c*2 + i%2];
+  float acc[16][4] = {};
+  float mx[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {};
+  const int begin = gridDim.z == 1 ? 0 : blockIdx.z * split_size;
+  const int end = gridDim.z == 1 ? count : min(count, begin + split_size);
+  for (int tile = begin; tile < end; tile += 16) {
+    int64_t off[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int slot = tile + g + 8 * j;
+      int token = -1;
+      if (slot < end && slot < full) {
+        int group = selected[(int64_t)row * topk + slot / ratio];
+        if (group >= 0 && group < groups) token = group * ratio + slot % ratio;
+      } else if (slot < end) {
+        token = groups * ratio + slot - full;
+      }
+      int page = -1;
+      if (token >= 0 && token < lengths[lo] && token / page_size < max_pages)
+        page = tables[(int64_t)lo * max_pages + token / page_size];
+      off[j] = page < 0 ? -1 :
+          (((int64_t)page * page_size + token % page_size) * kv_heads + kv) * 128 + c;
+    }
+
+    float s[4] = {};
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) {
+      uint2 x[2];
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int64_t p = off[h] + c + 8 * t;
+        if (off[h] < 0) x[h] = {};
+        else if constexpr (Q8) x[h] = make_uint2(qsa_pair<true>(keys,p),qsa_pair<true>(keys,p+1));
+        else x[h] = *reinterpret_cast<const uint2*>(keys + p);
+      }
+      qsa_mma(s, x[0].x,x[1].x,x[0].y,x[1].y,q[2*t],q[2*t+1]);
+    }
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float a = off[0] < 0 ? -FLT_MAX : s[h] * scale;
+      float b = off[1] < 0 ? -FLT_MAX : s[h + 2] * scale;
+      float m = fmaxf(mx[h], fmaxf(a, b));
+      #pragma unroll
+      for (int k = 4; k <= 16; k *= 2)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, k));
+      float rescale = expf(mx[h] - m);
+      s[h] = off[0] < 0 ? 0.f : expf(a - m);
+      s[h + 2] = off[1] < 0 ? 0.f : expf(b - m);
+      float z = s[h] + s[h + 2];
+      #pragma unroll
+      for (int k = 4; k <= 16; k *= 2)
+        z += __shfl_xor_sync(0xffffffff, z, k);
+      mx[h] = m;
+      sum[h] = sum[h] * rescale + z;
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        acc[i][h] *= rescale;
+        acc[i][h + 2] *= rescale;
+      }
+    }
+    unsigned p0 = qsa_transpose(qsa_pack(s[0], s[1]));
+    unsigned p1 = qsa_transpose(qsa_pack(s[2], s[3]));
+    // Retain the low part of each weight for near-FP32 probability precision.
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+      s[j] -= __bfloat162float(__float2bfloat16(s[j]));
+    unsigned r0 = qsa_transpose(qsa_pack(s[0], s[1]));
+    unsigned r1 = qsa_transpose(qsa_pack(s[2], s[3]));
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      // V uses eight contiguous features per lane. Undo this permutation on store.
+      uint4 x[2];
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int64_t p = off[h] + 3 * c + 16 * t;
+        if (off[h] < 0) x[h] = {};
+        else if constexpr (Q8) {
+          const auto& block = reinterpret_cast<const QsaQ8Block*>(values)[p / 16];
+          const float d = __half2float(block.scale);
+          unsigned* words = reinterpret_cast<unsigned*>(&x[h]);
+          #pragma unroll
+          for (int j = 0; j < 4; ++j)
+            words[j] = qsa_pack(block.data[c * 8 + 2 * j] * d, block.data[c * 8 + 2 * j + 1] * d);
+        } else x[h] = *reinterpret_cast<const uint4*>(values + p);
+      }
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int i = 2*t + j;
+        auto* l = reinterpret_cast<const unsigned*>(&x[0]) + 2*j;
+        auto* r = reinterpret_cast<const unsigned*>(&x[1]) + 2*j;
+        unsigned a = qsa_transpose(l[0]), b = qsa_transpose(l[1]);
+        unsigned u = qsa_transpose(r[0]), v = qsa_transpose(r[1]);
+        qsa_mma(acc[i], a, b, u, v, p0, p1);
+        qsa_mma(acc[i], a, b, u, v, r0, r1);
+      }
+    }
+  }
+  #pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int64_t head = base + 2 * c + h;
+    if (gridDim.z == 1) {
+      const float inv = sum[h] > 0.f ? 1.f / sum[h] : 0.f;
+      #pragma unroll
+      for (int i = 0; i < 32; ++i)
+        output[head * 256 + qsa_value_column(i, g)] =
+            __float2bfloat16(acc[i / 2][h + 2 * (i % 2)] * inv);
+    } else {
+      float* dst = partials + (head * gridDim.z + blockIdx.z) * 258;
+      #pragma unroll
+      for (int i = 0; i < 32; ++i)
+        dst[qsa_value_column(i, g)] = acc[i / 2][h + 2 * (i % 2)];
+      if (g == 0) {
+        dst[256] = mx[h];
+        dst[257] = sum[h];
+      }
+    }
+  }
+#endif
+}
+
 template <typename Q>
 void launch_sparse_attention_gqa(
     const void* query, const void* key_cache, const void* value_cache,
@@ -1090,6 +1280,33 @@ extern "C" int qwen4_qsa_sparse_attention(
       (tq_v_quant != nullptr && (cache_dtype != 3 || is_prefill)))
     return (int)cudaErrorInvalidValue;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+  if (((is_prefill && (total_queries >= 128 || cache_dtype == 4) && cu_seqlens_q) || (!is_prefill && num_splits > 1)) &&
+      head_dim == 256 &&
+      num_heads == 8 * num_kv_heads && query_dtype == 0 && (cache_dtype == 0 || cache_dtype == 4) &&
+      ((uintptr_t(query) | uintptr_t(key_cache) | uintptr_t(value_cache)) & 3) == 0 &&
+      (cache_dtype == 4 || ((uintptr_t(key_cache) | uintptr_t(value_cache)) & 15) == 0) &&
+      !k_scales && !v_scales && !tq_v_quant) {
+    cudaFuncAttributes attr{};
+    const auto mma = cache_dtype == 4 ? qsa_gqa_mma<true> : qsa_gqa_mma<false>;
+    if (cudaFuncGetAttributes(&attr, mma) == cudaSuccess &&
+        attr.ptxVersion >= 80) {
+      mma<<<dim3(total_queries, num_kv_heads, num_splits), 32, 0, stream>>>(
+          static_cast<const unsigned*>(query), static_cast<const unsigned*>(key_cache),
+          static_cast<const unsigned*>(value_cache), block_tables, context_lens,
+          is_prefill ? cu_seqlens_q : nullptr, positions, selected_groups, static_cast<__nv_bfloat16*>(output),
+          num_seqs, num_kv_heads, page_size, max_pages, topk, compress_ratio,
+          softmax_scale, partials, split_size);
+      if (num_splits > 1) {
+        qsa_sparse_attention_reduce_splits_kernel<__nv_bfloat16>
+            <<<dim3(total_queries, num_heads), 256, 0, stream>>>(
+                partials, static_cast<__nv_bfloat16*>(output), total_queries,
+                num_heads, head_dim, num_splits);
+      }
+      return (int)cudaGetLastError();
+    }
+  }
+  // Byte-packed pages cannot be passed to the generic dense or FP8 reader.
+  if (cache_dtype == 4) return (int)cudaErrorNotSupported;
   if (head_dim > 256) {
     const dim3 grid(total_queries, num_heads);
     const dim3 block(256);

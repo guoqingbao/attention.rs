@@ -259,3 +259,58 @@ fn iq_grouped_moe_prefill_gate_and_down() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn verification_tiles_match_packed_dot_products() -> Result<()> {
+    use attention_rs::{gguf_linear::gguf_matmul, gguf_verify::VerifyTiles};
+    let dev = Device::new_cuda(0)?;
+    if attention_rs::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let (n, k) = (48usize, 3 * 256);
+    let mut state = 195u32;
+    for ty in [
+        GgmlDType::Q4K,
+        GgmlDType::IQ3_S,
+        GgmlDType::IQ3_XXS,
+        GgmlDType::IQ2_S,
+    ] {
+        let mut raw = vec![0u8; n * k / 256 * ty.type_size()];
+        for (index, block) in raw.chunks_exact_mut(ty.type_size()).enumerate() {
+            for b in block.iter_mut() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (state >> 24) as u8;
+            }
+            block[..2]
+                .copy_from_slice(&half::f16::from_f32((index % 7) as f32 / 2048.).to_le_bytes());
+            if ty == GgmlDType::Q4K {
+                block[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+            }
+        }
+        let w = qtensor_from_ggml(ty, &raw, vec![n, k], &dev)?;
+        let tiles = VerifyTiles::new(&w)?.unwrap();
+        let mut input: Vec<f32> = (0..18 * k).map(|i| (i as f32 * 0.153).cos()).collect();
+        input[k..k + 32].fill(0.);
+        let full = Tensor::from_vec(input, (18, k), &dev)?;
+        for m in [1, 2, 3, 4, 5, 8, 9, 16, 17] {
+            let x = full.narrow(0, 1, m)?;
+            let out = tiles.try_forward(&x)?;
+            if m == 1 || m > 16 || (ty == GgmlDType::Q4K && m <= 4) {
+                assert!(out.is_none());
+                continue;
+            }
+            let actual = out.unwrap();
+            let expected = gguf_matmul(&x, &w)?;
+            let err = (&actual - &expected)?
+                .sqr()?
+                .sum_all()?
+                .to_scalar::<f32>()?;
+            let norm = expected.sqr()?.sum_all()?.to_scalar::<f32>()?;
+            assert!(
+                (err / norm).sqrt() < 2e-6,
+                "{ty:?} m={m} error {err} norm {norm}"
+            );
+        }
+    }
+    Ok(())
+}

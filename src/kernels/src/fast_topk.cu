@@ -147,6 +147,173 @@ __device__ __forceinline__ bool topk_before_desc(
     return score_a > score_b || (score_a == score_b && index_a < index_b);
 }
 
+// Parallel exclusive prefix over a block. Scratch is reused between scans.
+template<int Threads>
+__device__ __forceinline__ int qsa_prefix(int x, int *warp_sums) {
+    int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    int scan = x;
+#pragma unroll
+    for (int s = 1; s < 32; s *= 2) {
+        int other = __shfl_up_sync(0xffffffff, scan, s);
+        if (lane >= s)
+            scan += other;
+    }
+    if (lane == 31)
+        warp_sums[warp] = scan;
+    __syncthreads();
+    int prev = lane < warp ? warp_sums[lane] : 0;
+#pragma unroll
+    for (int s = Threads / 64; s; s >>= 1)
+        prev += __shfl_xor_sync(0xffffffff, prev, s);
+    prev = __shfl_sync(0xffffffff, prev, 0);
+    __syncthreads();
+    return scan - x + prev;
+}
+
+// Find the 512th score a byte at a time. Local warp histograms keep
+// contention bounded when many scores have the same exponent.
+template<int Threads>
+__global__ void qsa_select_512(const float *scores, int32_t *ids, int capacity, const int64_t *positions,
+                               int ratio) {
+    constexpr int Warps = Threads / 32;
+    // Long decode tiles fit in registers. Stream larger contexts and
+    // short rows to keep register usage low for those launches.
+    constexpr bool cached = Threads == 512;
+    const int row = blockIdx.x, tid = threadIdx.x, warp = tid / 32;
+    const int n = positions ? max(0, min(capacity, int((positions[row] + 1) / ratio))) : capacity;
+    ids += int64_t(row) * 512;
+    scores += int64_t(row) * capacity;
+    if (n <= 512) {
+        for (int i = tid; i < n; i += Threads)
+            ids[i] = i;
+        return;
+    }
+    __shared__ int hist[Warps][256], sums[Warps], rank, count, first_tie;
+    __shared__ unsigned key;
+    if (!tid) {
+        rank = 512;
+        key = 0;
+        count = 0;
+        first_tie = INT_MAX;
+    }
+    unsigned regs[32];
+    if constexpr (cached) {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int i = tid + j * Threads;
+            regs[j] = i < n ? float_to_sortable(scores[i]) : 0;
+        }
+    }
+    unsigned prefix = 0, mask = 0;
+    int remaining = 512;
+#pragma unroll
+    for (int bit = 24; bit >= 0; bit -= 8) {
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            hist[j * (Threads / 256) + tid / 256][tid % 256] = 0;
+        __syncthreads();
+        auto tally = [&](unsigned x) {
+            if ((x & mask) == prefix)
+                atomicAdd(&hist[warp][255 - ((x >> bit) & 255)], 1);
+        };
+        if constexpr (cached) {
+            #pragma unroll
+            for (int j = 0; j < 32; ++j)
+                tally(regs[j]);
+        } else {
+            for (int i = tid; i < n; i += Threads)
+                tally(float_to_sortable(scores[i]));
+        }
+        __syncthreads();
+        int freq = 0;
+#pragma unroll
+        for (int j = 0; j < Warps; j++)
+            freq += tid < 256 ? hist[j][tid] : 0;
+        int before = qsa_prefix<Threads>(freq, sums);
+        if (before < remaining && before + freq >= remaining) {
+            key = prefix | ((255u - tid) << bit);
+            rank = remaining - before;
+        }
+        __syncthreads();
+        prefix = key;
+        remaining = rank;
+        mask |= 255u << bit;
+    }
+    // Above-threshold entries are sorted by the following kernel. Ties at
+    // the boundary must be selected in ascending source-index order.
+    if constexpr (cached) {
+        int greater = 0;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j)
+            greater += regs[j] > prefix;
+        int start = qsa_prefix<Threads>(greater, sums);
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int i = tid + j * Threads;
+            if (regs[j] > prefix)
+                ids[start++] = i;
+            if (regs[j] == prefix && remaining == 1)
+                atomicMin(&first_tie, i);
+        }
+        __syncthreads();
+        if (remaining == 1) {
+            if (!tid) ids[511] = first_tie;
+            return;
+        }
+    }
+    int len = (n + Threads - 1) / Threads, begin = tid * len, end = min(n, begin + len);
+    int ties = 0;
+    for (int i = begin; i < end; i++) {
+        unsigned x = float_to_sortable(scores[i]);
+        if (!cached && x > prefix)
+            ids[atomicAdd(&count, 1)] = i;
+        ties += x == prefix;
+    }
+    int offset = qsa_prefix<Threads>(ties, sums);
+    for (int i = begin; i < end && offset < remaining; i++) {
+        if (float_to_sortable(scores[i]) == prefix)
+            ids[512 - remaining + offset++] = i;
+    }
+}
+
+// QSA selects 512 groups. Keep one candidate per thread and exchange
+// within warps for the five smallest strides of each bitonic merge.
+__global__ void qsa_sort_512(const float* scores, int32_t* indices, int capacity,
+                             const int64_t* positions, int ratio) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const int count = positions ? min(512, int((positions[row] + 1) / ratio)) : 512;
+    indices += (int64_t)row * 512;
+    int idx = tid < count ? indices[tid] : INT_MAX;
+    float score = tid < count ? scores[(int64_t)row * capacity + idx] : -FLT_MAX;
+    __shared__ float values[512];
+    __shared__ int ids[512];
+    #pragma unroll
+    for (int width = 2; width <= 512; width *= 2) {
+        #pragma unroll
+        for (int stride = width / 2; stride; stride /= 2) {
+            int peer;
+            float other;
+            if (stride < 32) {
+                peer = __shfl_xor_sync(0xffffffff, idx, stride);
+                other = __shfl_xor_sync(0xffffffff, score, stride);
+            } else {
+                __syncthreads();
+                values[tid] = score;
+                ids[tid] = idx;
+                __syncthreads();
+                peer = ids[tid ^ stride];
+                other = values[tid ^ stride];
+            }
+            const bool first = bool(tid & width) == bool(tid & stride);
+            if (topk_before_desc(other, peer, score, idx) == first) {
+                idx = peer;
+                score = other;
+            }
+        }
+    }
+    indices[tid] = idx;
+}
+
 __global__ void fast_topk_sort_selected_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ indices,
@@ -370,6 +537,17 @@ cudaError_t fast_topk_select(
 
     const cudaStream_t stream = (cudaStream_t)stream_;
 
+    if (topk == 512) {
+        if (seq_len > 4096 && seq_len <= 16384)
+            qsa_select_512<512><<<batch, 512, 0, stream>>>(scores, indices_out, seq_len, nullptr, 1);
+        else
+            qsa_select_512<256><<<batch, 256, 0, stream>>>(scores, indices_out, seq_len, nullptr, 1);
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        qsa_sort_512<<<batch, 512, 0, stream>>>(scores, indices_out, seq_len, nullptr, 1);
+        return cudaGetLastError();
+    }
+
     // Repeated argmax is efficient only for small k. QSA requests up to 512
     // groups; rescanning the row once per selected group becomes the dominant
     // cost even when the score row is only a few thousand entries. Use the
@@ -419,6 +597,16 @@ cudaError_t fast_topk_select_with_positions(
         return cudaErrorInvalidValue;
 
     const cudaStream_t stream = (cudaStream_t)stream_;
+    if (topk == 512 && max_seq_len >= 512) {
+        if (max_seq_len > 4096 && max_seq_len <= 16384)
+            qsa_select_512<512><<<batch, 512, 0, stream>>>(scores, indices_out, max_seq_len, positions, compress_ratio);
+        else
+            qsa_select_512<256><<<batch, 256, 0, stream>>>(scores, indices_out, max_seq_len, positions, compress_ratio);
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        qsa_sort_512<<<batch, 512, 0, stream>>>(scores, indices_out, max_seq_len, positions, compress_ratio);
+        return cudaGetLastError();
+    }
     const size_t radix_smem = (3 * TOPK_NUM_THREADS + 4) * sizeof(int);
     fast_topk_radix_kernel<<<batch, TOPK_NUM_THREADS, radix_smem, stream>>>(
         scores, indices_out, max_seq_len, topk, positions, compress_ratio);
@@ -461,41 +649,37 @@ __global__ void dflash_select_candidates_kernel(
     __syncthreads();
 
     for (int position = 0; position < sequence_len; ++position) {
-        const int candidate = tid % topk;
-        const int lane = tid / topk;
+        // Adjacent lanes read the same codebook row. Keep the serial
+        // order of each partial sum, and reduce candidates in parallel.
+        const int candidate = tid / lanes_per_candidate;
+        const int lane = tid % lanes_per_candidate;
         if (candidate < topk) {
             const uint32_t previous = previous_token;
-            const uint32_t candidate_token =
-                candidate_ids[position * topk + candidate];
+            const uint32_t token = candidate_ids[position * topk + candidate];
             const float* h = hidden + (int64_t)position * rank;
             const float* p = predecessor_codebook + (int64_t)previous * rank;
-            const float* s = successor_codebook + (int64_t)candidate_token * rank;
-
-            float dot = 0.0f;
+            const float* s = successor_codebook + (int64_t)token * rank;
+            float dot = 0.f;
             for (int r = lane; r < rank; r += lanes_per_candidate)
                 dot += h[r] * p[r] * s[r];
-            partial_dots[candidate * blockDim.x + lane] = dot;
+            partial_dots[lane * topk + candidate] = dot;
         }
         __syncthreads();
-
-        if (tid == 0) {
-            float best_score = -FLT_MAX;
-            int best_candidate = 0;
-            for (int candidate = 0; candidate < topk; ++candidate) {
-                float edge = 0.0f;
-                for (int lane = 0; lane < lanes_per_candidate; ++lane)
-                    edge += partial_dots[candidate * blockDim.x + lane];
-                const float score =
-                    unary_logits[position * topk + candidate] + edge;
-                if (score > best_score) {
-                    best_score = score;
-                    best_candidate = candidate;
-                }
+        if (tid < 32) {
+            float score = -FLT_MAX;
+            if (tid < topk) {
+                float edge = 0.f;
+                for (int j = 0; j < lanes_per_candidate; ++j)
+                    edge += partial_dots[j * topk + tid];
+                score = unary_logits[position * topk + tid] + edge;
             }
-            const uint32_t selected =
-                candidate_ids[position * topk + best_candidate];
-            selected_tokens[position] = selected;
-            previous_token = selected;
+            const float best = __shfl_sync(0xffffffff, topk_warp_reduce_max(score), 0);
+            const int winner = __ffs(__ballot_sync(0xffffffff, score == best)) - 1;
+            if (tid == 0) {
+                const uint32_t selected = candidate_ids[position * topk + max(0, winner)];
+                selected_tokens[position] = selected;
+                previous_token = selected;
+            }
         }
         __syncthreads();
     }
@@ -526,7 +710,7 @@ cudaError_t dflash_select_candidates(
         return cudaErrorInvalidValue;
 
     const cudaStream_t stream = (cudaStream_t)stream_;
-    const size_t shared_bytes = (size_t)topk * 256 * sizeof(float);
+    const size_t shared_bytes = 256 * sizeof(float);
     dflash_select_candidates_kernel<<<1, 256, shared_bytes, stream>>>(
         hidden,
         unary_logits,
@@ -710,3 +894,55 @@ cudaError_t dflash_grouped_conv_f16(
 
 #undef TOPK_WARP_SIZE
 #undef TOPK_NUM_THREADS
+
+// The Qwen4 DFlash2 graph uses a 2048-token window and eight draft rows.
+// Keep the BF16 scale and mask rounding, and Candle's lane reduction order.
+#ifndef NO_BF16_KERNEL
+__global__ void dflash_masked_softmax(const __nv_bfloat16* scores, const __nv_bfloat16* bias,
+                                      __nv_bfloat16* out, float scale) {
+    constexpr int cols = 2056;
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const int base = row * cols + lane;
+    const int mask = (row % 8) * cols + lane;
+    const float factor = __bfloat162float(__float2bfloat16(scale));
+    float x[65], mx = -INFINITY;
+    #pragma unroll
+    for (int j = 0; j < 65; ++j) {
+        x[j] = -INFINITY;
+        if (32 * j + lane < cols) {
+            auto scaled = __float2bfloat16(__bfloat162float(scores[base + 32*j]) * factor);
+            x[j] = __bfloat162float(__hadd(scaled, bias[mask + 32*j]));
+        }
+        mx = fmaxf(mx, x[j]);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, step));
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 65; ++j) {
+        x[j] = expf(x[j] - mx);
+        sum += x[j];
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, step);
+    float inv = 1.f / sum;
+    #pragma unroll
+    for (int j = 0; j < 65; ++j)
+        if (32*j + lane < cols)
+            out[base + 32*j] = __float2bfloat16(x[j] * inv);
+}
+#endif
+
+extern "C" int dflash_softmax_bf16(const void* scores, const void* bias, void* out,
+                                    int rows, float scale, int64_t stream) {
+#ifndef NO_BF16_KERNEL
+    dflash_masked_softmax<<<rows, 32, 0, (cudaStream_t)stream>>>(
+        static_cast<const __nv_bfloat16*>(scores), static_cast<const __nv_bfloat16*>(bias),
+        static_cast<__nv_bfloat16*>(out), scale);
+    return cudaGetLastError();
+#else
+    return cudaErrorNotSupported;
+#endif
+}

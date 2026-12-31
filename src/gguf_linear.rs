@@ -595,3 +595,28 @@ pub(crate) fn extended_cuda(
         dims,
     )
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn q6_k_decodes_each_signed_byte_independently() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    let weights = Tensor::rand(-0.5f32, 0.5, (17, 512), &dev)?;
+    let packed = QTensor::quantize_on_device(&weights, GgmlDType::Q6K, &dev)?;
+    let expected = packed.dequantize(&dev)?.t()?.contiguous()?;
+    // One-hot inputs isolate every byte in the Q6_K block. Q8_1 can
+    // represent these inputs exactly, including the all-zero subblocks.
+    let identity = Tensor::eye(512, DType::F32, &dev)?;
+    for start in (0..512).step_by(8) {
+        let got = gguf_matmul(&identity.narrow(0, start, 8)?, &packed)?;
+        let err = (got - expected.narrow(0, start, 8)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            err < 1e-6,
+            "Q6_K rows {start}..{} max error {err}",
+            start + 8
+        );
+    }
+    Ok(())
+}

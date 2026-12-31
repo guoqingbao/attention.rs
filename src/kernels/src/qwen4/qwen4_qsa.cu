@@ -240,6 +240,70 @@ extern "C" int qwen4_qsa_indexer_mask(
 // beyond the live context without shape-dependent host metadata.
 constexpr int kQsaDecodeMaxGrid = 2048;
 
+// Each warp processes a group, retaining the four original 32-lane
+// reductions per head and their summation order. Load the query once
+// and reuse each key component across all four heads.
+template <typename T>
+__global__ void qsa_scores_4x128(const T *q, const T *cache, const int *tables, const int64_t *positions,
+                                 float *scores, int capacity, int seq, int pages, int groups_per_page,
+                                 int ratio, float scale) {
+  const int row = blockIdx.y, lane = threadIdx.x % 32;
+  const int n = min(capacity, int((positions[row] + 1) / ratio));
+  int group = blockIdx.x * 4 + threadIdx.x / 32;
+  if (group >= n)
+    return;
+  float query[4][4];
+#pragma unroll
+  for (int h = 0; h < 4; h++) {
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      query[h][j] = qsa_to_f32(q[row * 512 + h * 128 + j * 32 + lane]);
+  }
+  for (; group < n; group += gridDim.x * 4) {
+    int physical = tables[int64_t(seq + row) * pages + group / groups_per_page];
+    if (physical < 0) {
+      if (!lane)
+        scores[int64_t(row) * capacity + group] = -FLT_MAX;
+      continue;
+    }
+    auto key = cache + (int64_t(physical) * groups_per_page + group % groups_per_page) * 128;
+    float k[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      k[j] = qsa_to_f32(key[j * 32 + lane]);
+    // Reduce four independent head sums together. After exchanging
+    // opposite half-warps, each quarter-warp owns a different head.
+    float dot = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float p[4];
+      #pragma unroll
+      for (int h = 0; h < 4; ++h)
+        p[h] = k[j] * query[h][j];
+      #pragma unroll
+      for (int step = 2; step; step /= 2) {
+        const bool upper = lane & (8 * step);
+        #pragma unroll
+        for (int h = 0; h < step; ++h) {
+          const float keep = upper ? p[h + step] : p[h];
+          const float send = upper ? p[h] : p[h + step];
+          p[h] = keep + __shfl_xor_sync(0xffffffff, send, 8 * step);
+        }
+      }
+      #pragma unroll
+      for (int m = 4; m; m /= 2)
+        p[0] += __shfl_down_sync(0xffffffff, p[0], m);
+      dot += p[0];
+    }
+    float score = 0.f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h)
+      score += __shfl_sync(0xffffffff, relu(dot), 8 * h);
+    if (!lane)
+      scores[int64_t(row) * capacity + group] = score * scale;
+  }
+}
+
 template <typename T>
 __global__ void qwen4_qsa_decode_scores_kernel(
     const T* __restrict__ q,
@@ -333,6 +397,20 @@ extern "C" int qwen4_qsa_decode_scores(
   // Bound empty CTAs on short contexts. The grid-stride loop covers
   // longer contexts without reading positions back to the host.
   const dim3 grid_size(min(group_capacity, max(128, kQsaDecodeMaxGrid / rows)), rows);
+  if (n_heads == 4 && head_dim == 128) {
+    auto launch = [&](auto value) {
+      using T = decltype(value);
+      qsa_scores_4x128<<<grid_size, 128, 0, stream>>>(
+          static_cast<const T*>(query), static_cast<const T*>(cache), block_tables, positions,
+          scores, group_capacity, sequence_index, max_pages, page_size / compress_ratio,
+          compress_ratio, score_scale);
+    };
+    if (dtype == 0) launch(__nv_bfloat16{});
+    else if (dtype == 1) launch(__half{});
+    else if (dtype == 2) launch(0.f);
+    else return (int)cudaErrorInvalidValue;
+    return cudaGetLastError();
+  }
   if (dtype == 0) {
     qwen4_qsa_decode_scores_kernel<__nv_bfloat16><<<grid_size, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(query),
