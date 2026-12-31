@@ -43,7 +43,23 @@ impl Projection<'_> {
         (m, n, k): (usize, usize, usize),
     ) -> Result<()> {
         let (w, name) = match self {
-            Self::Gguf(w) if m == 1 => return graph.quantized_mv(w, x, out),
+            Self::Gguf(w) if m == 1 => {
+                if !w.dtype().is_extended_gguf() {
+                    return graph.quantized_mv(w, x, out);
+                }
+                // Match eager single-token accumulation, including F32 inputs.
+                let name = gguf_kernel(w.dtype())
+                    .unwrap()
+                    .replace("gguf_mm8_", "gguf_mv_");
+                return graph.dispatch(
+                    lib,
+                    &name,
+                    &[&w.metal_buffer_arc()?, x, out],
+                    &[k as u64, n as u64, m as u64],
+                    MTLSize::new(n.div_ceil(4) as u64, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
             Self::Gguf(w) => (w.metal_buffer_arc()?, gguf_kernel(w.dtype()).unwrap()),
             Self::Dense(w) => {
                 let (storage, _) = w.storage_and_layout();
@@ -254,6 +270,49 @@ mod tests {
                 let activated = silu_and_mul(&project(&norm, &gate)?, 768)?;
                 pairs.push((y, (sum + project(&activated, &down)?)?));
             }
+        }
+        check(pairs)
+    }
+
+    #[test]
+    fn graph_replay_matches_eager_q2_0() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        if !MetalGraph::supported(dev.as_metal_device()?) {
+            return Ok(());
+        }
+        let matrix = |rows: usize| {
+            let mut data = vec![0; rows * 4 * 18];
+            for (i, block) in data.chunks_exact_mut(18).enumerate() {
+                block[..2].copy_from_slice(&[0, 0x28]);
+                for (j, b) in block[2..].iter_mut().enumerate() {
+                    *b = (i * 31 + j * 17) as u8;
+                }
+            }
+            candle_core::quantized::ggml_file::qtensor_from_ggml(
+                GgmlDType::Q2_0,
+                &data,
+                vec![rows, 256],
+                &dev,
+            )
+        };
+        let gate = matrix(512)?;
+        let down = matrix(256)?;
+        let weight = Tensor::ones(256, DType::F32, &dev)?;
+        let mut pairs = vec![];
+        for m in [1, 4] {
+            let x = Tensor::randn(0f32, 0.1, (m, 256), &dev)?;
+            let residual = Tensor::randn(0f32, 0.1, (m, 256), &dev)?;
+            let mut graph =
+                SwiGluGraph::capture(&x, Projection::Gguf(&gate), Projection::Gguf(&down), 256)?
+                    .unwrap();
+            let result = graph.replay_residual(&x, &residual, &weight, 1e-6)?;
+            let sum = (&x + residual)?;
+            let norm = candle_nn::ops::rms_norm(&sum, &weight, 1e-6)?;
+            let activated = silu_and_mul(&crate::gguf_linear::gguf_matmul(&norm, &gate)?, 256)?;
+            pairs.push((
+                result,
+                (sum + crate::gguf_linear::gguf_matmul(&activated, &down)?)?,
+            ));
         }
         check(pairs)
     }

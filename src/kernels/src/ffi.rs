@@ -611,6 +611,21 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn gguf_extended_cuda(
+        format: i32,
+        w: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        order: *const u32,
+        ids: *const u32,
+        gains: *const f32,
+        k: u32,
+        n: u32,
+        m: u32,
+        count: u32,
+        repeat: u32,
+        stream: i64,
+    ) -> c_int;
     pub fn gguf_gather_rows_cuda(
         table: *const u8,
         ids: *const u32,

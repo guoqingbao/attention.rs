@@ -44,6 +44,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/moe_gemm_gguf.cu");
     println!("cargo:rerun-if-changed=src/gguf/gguf.cuh");
     println!("cargo:rerun-if-changed=src/gguf_gemm.cu");
+    println!("cargo:rerun-if-changed=src/gguf_extended.cu");
     println!("cargo:rerun-if-changed=src/gguf_gemm_multi.cu");
     println!("cargo:rerun-if-changed=src/moe_gguf_small_m.cu");
     println!("cargo:rerun-if-changed=src/deepseek41.cu");

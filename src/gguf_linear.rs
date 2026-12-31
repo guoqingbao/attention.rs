@@ -36,7 +36,7 @@ pub fn has_small_m_gguf_kernel(dtype: GgmlDType) -> bool {
 /// GGUF dtypes routed to [`gguf_matmul`] instead of Candle `QMatMul` for
 /// decode-sized batches.
 pub fn is_native_gguf_dtype(dtype: GgmlDType) -> bool {
-    has_small_m_gguf_kernel(dtype) || is_iq_gguf_dtype(dtype)
+    dtype.is_extended_gguf() || has_small_m_gguf_kernel(dtype) || is_iq_gguf_dtype(dtype)
 }
 
 #[cfg(feature = "cuda")]
@@ -115,6 +115,9 @@ fn gguf_matmul_impl(input: &Tensor, weight: &QTensor, prefill: bool) -> Result<T
         if input.dtype() != DType::F32 || !input.device().same_device(&weight.device()) {
             candle_core::bail!("GGUF matmul needs F32 activations on the weight device");
         }
+        if weight.dtype().is_extended_gguf() {
+            return extended_cuda(input, weight, None);
+        }
         let (size_n, size_k) = weight.shape().dims2()?;
         let op = GgufIqMatMul {
             weight_ptr: weight.device_ptr()? as u64,
@@ -133,8 +136,11 @@ fn gguf_matmul_impl(input: &Tensor, weight: &QTensor, prefill: bool) -> Result<T
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = input;
-        let _ = (weight, prefill);
+        let _ = prefill;
+        if weight.dtype().is_extended_gguf() {
+            return crate::metal_mm8::try_gguf_projection(input, weight)?
+                .ok_or_else(|| candle_core::Error::Msg("unsupported packed projection".into()));
+        }
         candle_core::bail!("gguf_iq_matmul is only implemented on CUDA")
     }
 }
@@ -477,4 +483,115 @@ impl Iq3Tiles {
             input.to_dtype(DType::F32)?.apply_op1_no_bwd(&op)
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn extended_cuda(
+    input: &Tensor,
+    weight: &QTensor,
+    routes: Option<(&Tensor, &Tensor, Option<&Tensor>, usize)>,
+) -> Result<Tensor> {
+    use candle_core::{
+        cuda_backend::{cudarc::driver::DevicePtr, WrapErr},
+        CudaStorage, Storage,
+    };
+    use std::ptr::null;
+    let dev = input.device().as_cuda_device()?;
+    let (count, n, k) = match weight.shape().dims() {
+        &[n, k] if routes.is_none() => (1, n, k),
+        &[count, n, k] if routes.is_some() => (count, n, k),
+        _ => candle_core::bail!("invalid packed CUDA weight shape"),
+    };
+    let mut dims = input.dims().to_vec();
+    if dims.pop() != Some(k)
+        || k == 0
+        || k % weight.dtype().block_size() != 0
+        || !weight.device().same_device(input.device())
+        || count
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(k / weight.dtype().block_size()))
+            .is_none_or(|v| v > weight.storage_size_in_bytes() / weight.dtype().type_size())
+    {
+        candle_core::bail!("invalid packed CUDA projection")
+    }
+    let rows = input.elem_count() / k;
+    let x = input.to_dtype(DType::F32)?.contiguous()?;
+    let (order, ids, gains, repeat, m) = if let Some((order, ids, gains, topk)) = routes {
+        let repeat = if gains.is_some() { 1 } else { topk };
+        let m = rows.saturating_mul(repeat);
+        if topk == 0
+            || m % topk != 0
+            || input.rank() != 2
+            || [order, ids]
+                .into_iter()
+                .chain(gains)
+                .any(|t| t.elem_count() != m || !t.device().same_device(input.device()))
+        {
+            candle_core::bail!("invalid GGUF CUDA expert assignments")
+        }
+        dims = vec![m];
+        (
+            Some(order.to_dtype(DType::U32)?.contiguous()?),
+            Some(ids.to_dtype(DType::U32)?.contiguous()?),
+            gains
+                .map(|t| t.to_dtype(DType::F32)?.contiguous())
+                .transpose()?,
+            repeat,
+            m,
+        )
+    } else {
+        (None, None, None, 1, rows)
+    };
+    if [k, n, m, count, repeat]
+        .iter()
+        .any(|&v| v == 0 || v > i32::MAX as usize)
+    {
+        candle_core::bail!("invalid GGUF CUDA product dimensions")
+    }
+    dims.push(n);
+    let out = if ids.is_some() {
+        dev.alloc_zeros::<f32>(m * n, false).w()?
+    } else {
+        unsafe { dev.alloc::<f32>(m * n) }.w()?
+    };
+    // All owning tensors remain live through the launch on the current stream.
+    macro_rules! ptr {
+        ($tensor:expr,$ty:ty) => {{
+            if let Some(t) = $tensor {
+                let (storage, layout) = t.storage_and_layout();
+                let Storage::Cuda(c) = &*storage else {
+                    candle_core::bail!("expected CUDA input")
+                };
+                *c.as_cuda_slice::<$ty>()?
+                    .slice(layout.start_offset()..)
+                    .device_ptr() as *const $ty
+            } else {
+                null()
+            }
+        }};
+    }
+    let status = unsafe {
+        crate::kernels::ffi::gguf_extended_cuda(
+            weight.dtype().to_u32() as i32,
+            weight.device_ptr()?,
+            ptr!(Some(&x), f32),
+            *out.device_ptr() as *mut f32,
+            ptr!(order.as_ref(), u32),
+            ptr!(ids.as_ref(), u32),
+            ptr!(gains.as_ref(), f32),
+            k as u32,
+            n as u32,
+            m as u32,
+            count as u32,
+            repeat as u32,
+            *dev.cu_stream() as i64,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("CUDA packed GGUF product failed ({status})")
+    }
+    Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        dims,
+    )
 }

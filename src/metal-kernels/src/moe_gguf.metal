@@ -92,7 +92,9 @@ template <typename T>
     float sum_f = 0.0f;
 
     // Iterate over K in chunks of qk, with each lane handling elements stride-apart
-    for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
+    if (gguf_format >= 34) {
+        sum_f = extended::dot_row(gguf_format, w_row, x_ptr, size_k, qk, block_size_bytes, simd_lane_id);
+    } else for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
         device const uint8_t *block_ptr = w_row + long(k_block) * long(block_size_bytes);
         int k_base = k_block * qk;
 
@@ -750,6 +752,7 @@ template <typename T>
                                     break;
                                 }
                                 default:
+                                    dq_val = extended::decode(gguf_type, w_block, elem_in_block);
                                     break;
                             }
 

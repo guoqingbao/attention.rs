@@ -3218,6 +3218,13 @@ pub fn moe_gemm_gguf(
     is_prefill: bool,
     dtype: candle_core::DType,
 ) -> Result<Tensor> {
+    if weights.dtype().is_extended_gguf() {
+        return crate::gguf_linear::extended_cuda(
+            input,
+            weights,
+            Some((sorted_token_ids, experts_ids, topk_weights.as_ref(), topk)),
+        );
+    }
     use candle::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core as candle;
     use candle_core::cuda_backend::WrapErr;
@@ -3447,6 +3454,7 @@ pub fn moe_gemm_gguf(
         GgmlDType::IQ3_S => 12,
         GgmlDType::IQ2_S => 13,
         GgmlDType::IQ1_M => 14,
+        t if t.is_extended_gguf() => t.to_u32() as i32,
         _ => {
             candle_core::bail!(
                 "moe_gemm_gguf Metal does not support {:?} weights!",
@@ -3455,24 +3463,11 @@ pub fn moe_gemm_gguf(
         }
     };
 
-    let (block_size_bytes, qk): (i32, i32) = match weights.dtype() {
-        GgmlDType::Q8_0 => (34, 32),
-        GgmlDType::Q4K => (144, 256),
-        GgmlDType::Q2K => (84, 256),
-        GgmlDType::Q3K => (110, 256),
-        GgmlDType::Q5K => (176, 256),
-        GgmlDType::Q6K => (210, 256),
-        GgmlDType::IQ2_XXS => (66, 256),
-        GgmlDType::IQ2_XS => (74, 256),
-        GgmlDType::IQ3_XXS => (98, 256),
-        GgmlDType::IQ4_XS => (136, 256),
-        GgmlDType::IQ1_S => (50, 256),
-        GgmlDType::IQ4_NL => (18, 32),
-        GgmlDType::IQ3_S => (110, 256),
-        GgmlDType::IQ2_S => (82, 256),
-        GgmlDType::IQ1_M => (56, 256),
-        _ => unreachable!(),
-    };
+    let block_size_bytes = weights.dtype().type_size() as i32;
+    let qk = weights.dtype().block_size() as i32;
+    if size_k == 0 || size_k % (qk as usize) != 0 {
+        candle_core::bail!("invalid packed GGUF expert width {size_k}");
+    }
 
     let compute_dtype = if dtype == DType::F16 || dtype == DType::BF16 {
         dtype

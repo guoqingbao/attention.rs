@@ -9,6 +9,14 @@ use metal::{Buffer, MTLSize};
 
 pub(crate) fn gguf_kernel(dtype: GgmlDType) -> Option<&'static str> {
     match dtype {
+        GgmlDType::TQ1_0 => Some("gguf_mm8_tq1_0"),
+        GgmlDType::TQ2_0 => Some("gguf_mm8_tq2_0"),
+        GgmlDType::MXFP4 => Some("gguf_mm8_mxfp4"),
+        GgmlDType::NVFP4 => Some("gguf_mm8_nvfp4"),
+        GgmlDType::Q1_0 => Some("gguf_mm8_q1_0"),
+        GgmlDType::Q2_0 => Some("gguf_mm8_q2_0"),
+        GgmlDType::F8_E4M3 => Some("gguf_mm8_f8_e4m3"),
+        GgmlDType::PTQ1_0 => Some("gguf_mm8_ptq1_0"),
         GgmlDType::Q3K => Some("gguf_mm8_q3"),
         GgmlDType::Q4K => Some("gguf_mm8_q4"),
         GgmlDType::Q6K => Some("gguf_mm8_q6"),
@@ -19,6 +27,9 @@ pub(crate) fn gguf_kernel(dtype: GgmlDType) -> Option<&'static str> {
 pub(crate) const BF16_KERNEL: &str = "dflash_bf16_mm8";
 
 pub fn try_gguf_projection(input: &Tensor, weight: &QTensor) -> Result<Option<Tensor>> {
+    if weight.dtype().is_extended_gguf() {
+        return extended_projection(input, weight).map(Some);
+    }
     if input.rank() != 2 || input.dims()[0] < 64 {
         return try_gguf_mm8(input, weight);
     }
@@ -39,6 +50,45 @@ pub fn try_gguf_projection(input: &Tensor, weight: &QTensor) -> Result<Option<Te
         _ => return Ok(None),
     };
     run(input, shape, (weight.metal_buffer()?, 0), name)
+}
+
+// The existing tiles require aligned K and complete output channel groups.
+// Use the vector kernel for single tokens, odd output tails and short FP8 rows.
+fn extended_projection(input: &Tensor, weight: &QTensor) -> Result<Tensor> {
+    let (n, k) = weight.shape().dims2()?;
+    let mut dims = input.dims().to_vec();
+    if dims.pop() != Some(k)
+        || k == 0
+        || n == 0
+        || input.elem_count() == 0
+        || input.dtype() != DType::F32
+        || !input.device().same_device(&weight.device())
+        || k % weight.dtype().block_size() != 0
+        || n > u32::MAX as usize / k
+        || input.elem_count() / k > u32::MAX as usize / n.max(k)
+        || weight.storage_size_in_bytes()
+            < n * (k / weight.dtype().block_size()) * weight.dtype().type_size()
+    {
+        candle_core::bail!("invalid packed Metal projection")
+    }
+    let m = input.elem_count() / k;
+    dims.push(n);
+    let input = input.contiguous()?.reshape((m, k))?;
+    let suffix = gguf_kernel(weight.dtype())
+        .unwrap()
+        .trim_start_matches("gguf_mm8_");
+    let aligned = k % 32 == 0 && input.layout().start_offset() % 4 == 0;
+    let op = if aligned && m > 8 && n % 64 == 0 {
+        "prompt"
+    } else if aligned && (2..=8).contains(&m) && n % 16 == 0 {
+        "mm8"
+    } else {
+        "mv"
+    };
+    let name = format!("gguf_{op}_{suffix}");
+    let result = run(&input, (n, k), (weight.metal_buffer()?, 0), &name)?
+        .ok_or_else(|| candle_core::Error::Msg("unsupported packed projection layout".into()))?;
+    result.reshape(dims)
 }
 
 pub fn try_gguf_mm8(input: &Tensor, weight: &QTensor) -> Result<Option<Tensor>> {
@@ -93,11 +143,12 @@ fn run(
     name: &str,
 ) -> Result<Option<Tensor>> {
     let (m, k) = input.dims2()?;
+    let vector = name.starts_with("gguf_mv_");
     if k != kw
         || k == 0
-        || k % 256 != 0
+        || (!vector && k % 32 != 0)
         || n == 0
-        || n % 16 != 0
+        || (!vector && n % 16 != 0)
         || n > u32::MAX as usize / k
         || !input.is_contiguous()
     {
@@ -110,7 +161,7 @@ fn run(
     let dev = x.device();
     let dtype = input.dtype();
     let offset = layout.start_offset() * dtype.size_in_bytes();
-    if offset % 16 != 0 || weights.1 % 16 != 0 {
+    if !vector && (offset % 16 != 0 || weights.1 % 16 != 0) {
         return Ok(None);
     }
     let pipeline = match Kernels::default().load_pipeline(dev.device(), name.to_owned()) {
@@ -133,7 +184,12 @@ fn run(
             m as u32
         )
     );
-    let (groups, threads) = if m >= 64 {
+    let (groups, threads) = if vector {
+        (
+            MTLSize::new(n.div_ceil(4) as u64, m as u64, 1),
+            MTLSize::new(128, 1, 1),
+        )
+    } else if name.starts_with("gguf_prompt_") {
         (
             MTLSize::new((n / 64) as u64, m.div_ceil(64) as u64, 1),
             MTLSize::new(128, 1, 1),
