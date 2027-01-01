@@ -2892,10 +2892,14 @@ fn qsa_verify_split_merge_matches_generic() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
     let dim = 128;
     let weights = Tensor::ones(dim, DType::F32, &dev)?;
     let cos = Tensor::ones((32, dim / 2), DType::F32, &dev)?;
@@ -2908,7 +2912,8 @@ fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
         for start in 8..12i64 {
             let positions = Tensor::arange(start, start + width as i64, &dev)?;
             let initial = Tensor::rand(-1f32, 1., (2, dim), &dev)?;
-            let accum = initial.copy()?;
+            // Metal storage clones alias. Replay each prefix from independent state.
+            let accum = initial.force_contiguous()?;
             let saved = history.narrow(0, 0, width + 1)?;
             let (queries, groups) = qsa_prepare_packed_with_history(
                 &input,
@@ -2928,7 +2933,7 @@ fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
                 Some(&saved),
             )?;
             for keep in 1..=width {
-                let reference = initial.copy()?;
+                let reference = initial.force_contiguous()?;
                 let (q, g) = qsa_prepare_packed(
                     &input.narrow(0, 0, keep)?,
                     &weights,

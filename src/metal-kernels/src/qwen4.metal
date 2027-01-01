@@ -28,6 +28,39 @@ inline uint seq_for(uint row, device const uint *cu, uint n) {
     return lo;
 }
 
+struct GdnUnpack {
+    uint stride, width, value, heads, ty;
+};
+
+inline void copy_element(device uchar *dst, uint i, device const uchar *src, uint j, uint ty) {
+    if (ty == 2) ((device uint*)dst)[i] = ((device const uint*)src)[j];
+    else ((device ushort*)dst)[i] = ((device const ushort*)src)[j];
+}
+
+// The optional map indexes the full Q8_0 result. BA is already rank-local.
+kernel void q4_gdn_unpack(
+    constant GdnUnpack& p [[buffer(0)]],
+    device const uchar *src [[buffer(1)]], device const uchar *ba [[buffer(2)]],
+    device const uint *order [[buffer(3)]],
+    device uchar *qkv [[buffer(4)]], device uchar *z [[buffer(5)]],
+    device uchar *beta [[buffer(6)]], device uchar *alpha [[buffer(7)]],
+    uint2 id [[thread_position_in_grid]]) {
+    uint col = id.x, row = id.y;
+    if (col < p.width + p.value) {
+        bool gate = col >= p.width;
+        device uchar *dst = gate ? z : qkv;
+        uint i = gate ? row*p.value + col-p.width : row*p.width + col;
+        uint base = row*p.stride;
+        if (order) store_x(dst, i, p.ty, ((device const float*)src)[base + order[col]]);
+        else copy_element(dst, i, src, base + col, p.ty);
+    }
+    if (col < p.heads) {
+        uint i = row*p.heads + col, j = row*2*p.heads + col;
+        copy_element(beta, i, ba, j, p.ty);
+        copy_element(alpha, i, ba, j + p.heads, p.ty);
+    }
+}
+
 struct Index {
     uint rows, seqs, slots, heads, kv, dim, ratio, pairs, max_pos;
     uint interleaved, input_ty, norm_ty, rope_ty;
@@ -53,14 +86,26 @@ kernel void q4_prepare(
     uint2 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = id.x, head = id.y;
     bool key = head == p.heads;
+    device uchar *out = key ? groups : q;
+    uint dst = (key ? row : row*p.heads+head)*p.dim;
     uint position = uint(pos[row]);
-    if (position >= p.max_pos) return;
+    bool valid = position < p.max_pos;
+    uint seq = 0;
+    if (key) {
+        valid = valid && (position + 1) % p.ratio == 0;
+        if (valid) {
+            seq = seq_for(row, cu, p.seqs);
+            valid = seq < p.seqs && ulong(slots[seq]) < p.slots;
+        }
+    }
+    // Fill masked rows here so the host need not clear either output buffer.
+    if (!valid) {
+        for (uint d=lane; d<p.dim; d+=32) store_x(out,dst+d,p.rope_ty,0.f);
+        return;
+    }
     uint first = row, at = position, slot = 0;
     bool carry = false;
     if (key) {
-        if ((position + 1) % p.ratio) return;
-        uint seq = seq_for(row, cu, p.seqs);
-        if (seq >= p.seqs || ulong(slots[seq]) >= p.slots) return;
         slot = uint(slots[seq]);
         uint start = cu ? cu[seq] : row;
         at = position + 1 - p.ratio;
@@ -89,8 +134,6 @@ kernel void q4_prepare(
         norm[d] = rounded_x(val[d/32] * scale * w, p.norm_ty);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    device uchar *out = key ? groups : q;
-    uint dst = (key ? row : row*p.heads+head)*p.dim;
     for (uint i=lane; i<p.pairs; i+=32) {
         uint a = p.interleaved ? 2*i : i, b = a + (p.interleaved ? 1 : p.pairs);
         float c=load_x(cosine,at*p.pairs+i,p.rope_ty), s=load_x(sine,at*p.pairs+i,p.rope_ty);

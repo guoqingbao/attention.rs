@@ -140,10 +140,18 @@ impl GgufQkvz {
         }
         let qkvz = match &self.weight {
             Weight::Dense(w) => x.matmul(&w.t()?)?,
-            Weight::Quantized(w, order) => w
-                .forward(&x.to_dtype(DType::F32)?.contiguous()?)?
-                .index_select(order, 1)?
-                .to_dtype(x.dtype())?,
+            Weight::Quantized(w, order) => {
+                let projected = w.forward(&x.to_dtype(DType::F32)?.contiguous()?)?;
+                let ba = x.matmul(&ba.t()?)?;
+                #[cfg(feature = "metal")]
+                if let Some(y) =
+                    crate::qwen4::metal::try_gdn_unpack(&projected, &ba, self.value, Some(order))?
+                {
+                    return Ok(y);
+                }
+                let local = projected.index_select(order, 1)?.to_dtype(x.dtype())?;
+                return unpack_projected(&local, &ba, self.value);
+            }
             #[cfg(feature = "cuda")]
             Weight::Tiles(tiles, layout) => {
                 if (1..=8).contains(&_rows)
@@ -166,6 +174,10 @@ pub fn unpack_projected(qkvz: &Tensor, ba: &Tensor, value: usize) -> Result<[Ten
     let (ba_rows, channels) = ba.dims2()?;
     if rows != ba_rows || value >= total || channels % 2 != 0 {
         candle_core::bail!("inconsistent packed GDN projections");
+    }
+    #[cfg(feature = "metal")]
+    if let Some(y) = crate::qwen4::metal::try_gdn_unpack(qkvz, ba, value, None)? {
+        return Ok(y);
     }
     let width = total - value;
     let heads = channels / 2;
@@ -433,5 +445,43 @@ fn q8_qkvz_backend_order_and_dense_fallback() -> Result<()> {
     assert!(GgufQkvz::new(w.clone(), ba.clone(), 2, 4, 0, 0).is_err());
     assert!(GgufQkvz::new(w.clone(), ba.clone(), 2, 4, 2, 2).is_err());
     assert!(GgufQkvz::new(w, ba, 3, 4, 0, 1).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+fn metal_unpack_matches_gather_cast_and_slices() -> Result<()> {
+    use crate::qwen4::metal::try_gdn_unpack;
+    let dev = candle_core::Device::new_metal(0)?;
+    // Nonzero buffer offsets, partial threadgroups and a rank-local selection.
+    let src = Tensor::randn(0f32, 1., (9, 640), &dev)?.narrow(0, 1, 8)?;
+    let ids: Vec<_> = (0..320u32).map(|i| (i * 67) % 640).collect();
+    let order = Tensor::new(ids.as_slice(), &dev)?;
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let ba = Tensor::randn(0f32, 1., (9, 12), &dev)?
+            .to_dtype(dtype)?
+            .narrow(0, 1, 8)?;
+        let ordered = src.index_select(&order, 1)?.to_dtype(dtype)?;
+        for (x, map) in [(&src, Some(&order)), (&ordered, None)] {
+            let actual = try_gdn_unpack(x, &ba, 96, map)?.unwrap();
+            let expected = [
+                ordered.narrow(1, 0, 224)?,
+                ordered.narrow(1, 224, 96)?,
+                ba.narrow(1, 0, 6)?,
+                ba.narrow(1, 6, 6)?,
+            ];
+            for (y, reference) in actual.iter().zip(expected) {
+                assert_eq!(y.dtype(), dtype);
+                assert!(y.is_contiguous());
+                assert_eq!(
+                    y.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    reference
+                        .contiguous()?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?
+                );
+            }
+        }
+    }
     Ok(())
 }
