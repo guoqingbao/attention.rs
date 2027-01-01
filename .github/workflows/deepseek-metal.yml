@@ -24,6 +24,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Report Metal device and memory limits
+        id: device
+        shell: bash
+        run: |
+          sysctl hw.model hw.memsize hw.ncpu
+          df -h "$RUNNER_TEMP"
+          xcrun swift - <<'SWIFT' | tee -a "$GITHUB_OUTPUT"
+          import Metal
+          let gpu = MTLCreateSystemDefaultDevice()
+          print("available=\(gpu != nil)")
+          if let gpu = gpu {
+              print("device=\(gpu.name)")
+              print("unified_memory=\(gpu.hasUnifiedMemory)")
+              print("recommended_working_set_bytes=\(gpu.recommendedMaxWorkingSetSize)")
+              print("max_buffer_bytes=\(gpu.maxBufferLength)")
+          }
+          SWIFT
+      - name: Report skipped GPU tests
+        if: steps.device.outputs.available == 'false'
+        run: echo "::notice::No Metal device available. GPU tests will be skipped."
       - name: Check Metal compiler
         run: |
           echo 'kernel void probe() {}' > "$RUNNER_TEMP/probe.metal"
@@ -32,14 +52,6 @@ jobs:
           fi
       - name: Compile shaders and run packed weight layout tests
         run: cargo test --features metal --lib deepseek_v4::common::tests
-      - name: Check for a Metal device
-        id: device
-        run: |
-          available=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
-          echo "available=$available" >> "$GITHUB_OUTPUT"
-          if [ "$available" != true ]; then
-            echo "::notice::No Metal device available. GPU tests will be skipped."
-          fi
       - name: Run DeepSeek Metal GPU tests
         if: steps.device.outputs.available == 'true'
         run: cargo test --features metal --lib deepseek_v4::decoder::tests -- --include-ignored --test-threads=1
