@@ -281,10 +281,17 @@ impl Weights {
         let k = format!("blk.{i}.ffn_{}_exps.weight", ["gate", "up", "down"][j]);
         let (n, c) = if j == 2 { (D, F) } else { (F, D) };
         let r = self.get(&k, &[E, n, c])?;
-        ensure!(
-            matches!(r.kind, 8 | 10..=14 | 16..=23 | 29),
-            "unsupported expert {k}"
-        );
+        if let Some(ty) = extended_expert_dtype(r.kind) {
+            ensure!(
+                c % ty.block_size() == 0,
+                "incomplete GGUF expert row in {k}"
+            );
+        } else {
+            ensure!(
+                matches!(r.kind, 8 | 10..=14 | 16..=23 | 29),
+                "unsupported expert {k}"
+            );
+        }
         Ok(r)
     }
     fn slot_size(&self, i: usize) -> Result<usize> {

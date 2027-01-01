@@ -7,6 +7,11 @@
 #include <cublas_v2.h>
 
 extern "C" int gguf_unpack_expert_cuda(const void *, const uint32_t *, void *, size_t, int, cudaStream_t);
+extern "C" int gguf_extended_strided_experts_cuda(int, const uint8_t *, const float *, float *,
+        const uint32_t *, const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t,
+        uint32_t, size_t, bool, int64_t);
+extern "C" int gguf_extended_unpack_expert_cuda(int, const uint8_t *, const uint32_t *,
+        void *, size_t, int64_t);
 #include <type_traits>
 #include <algorithm>
 
@@ -18,6 +23,9 @@ extern "C" void expert_gather_banks(const uint8_t *const *, uint8_t *const *, co
 
 namespace ds41 {
 constexpr int D = 5120, F = 2304, E = 384, K = 6, H = 64, V = 129280;
+static bool extended_expert_format(int kind) {
+    return kind == 34 || kind == 35 || (kind >= 39 && kind <= 43) || kind == 143;
+}
 struct Matrix {
     const void *data;
     int type;
@@ -456,8 +464,15 @@ void mv(cudaStream_t stream, Matrix m, const float *x, float *y, Work *w, const 
         grid.x = N / 8;
         block.y = 8;
     }
+    // Preserve the Q8 activation cache even if this expert bank uses a
+    // direct packed dot, since the next mixed-format bank may reuse it.
     if (!reuse)
         pack_rows<<<dim3(C / 256, ids && C == F ? K : Groups, n), 256, 0, stream>>>(x, w->q8, C);
+    if (ids && extended_expert_format(m.type)) {
+        gguf_extended_strided_experts_cuda(m.type, static_cast<const uint8_t *>(m.data), x, y,
+            ids, nullptr, C, N, K, K, n, sizeof(Work), C != F, (int64_t)stream);
+        return;
+    }
     if (!ids && n == 5 && m.type == 13) {
         if constexpr (N == V)
             return dense_rows<N, C, Groups, block_q5_K, 256, 16, 2, vec_dot_q5_K_q8_1, 5>
@@ -1492,7 +1507,13 @@ __global__ void iq1_expert_mma(const Block *__restrict__ bank, Work *w, float *y
 
 template <int N, int C>
 void group_mv(cudaStream_t s, Matrix m, Work *w, float *y, RouteList *list, const uint32_t *slots,
-              int start) {
+              int start, int count) {
+    if (extended_expert_format(m.type)) {
+        const float *x = C == F ? w->gate : w->x;
+        gguf_extended_strided_experts_cuda(m.type, static_cast<const uint8_t *>(m.data), x, y,
+            slots, list->source + start, C, N, K, count, 1, sizeof(Work), C != F, (int64_t)s);
+        return;
+    }
     dim3 grid(N / 4, 16), block(32, 4);
 #ifndef NO_BF16_KERNEL
     const dim3 tiles(N / 16, 16 * K / 8);
@@ -1520,7 +1541,9 @@ void group_mv(cudaStream_t s, Matrix m, Work *w, float *y, RouteList *list, cons
 #undef GROUP
 }
 
-bool group_format(int kind) { return kind == 19 || kind == 29 || kind == 16 || kind == 22; }
+bool group_format(int kind) {
+    return kind == 19 || kind == 29 || kind == 16 || kind == 22 || extended_expert_format(kind);
+}
 void grouped_moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *owner, int n) {
     auto *list = &w->grouped;
     group_routes<<<1, 512, 0, s>>>(w, list, n);
@@ -1542,10 +1565,10 @@ void grouped_moe(cudaStream_t s, Work *w, const Layer &l, int i, Work *owner, in
             expert_gather_banks(l.host, dst, l.bytes, 3, a.miss, a.dst, &a.count, count, (int64_t)s);
             ids = a.slots;
         }
-        group_mv<F, D>(s, l.gate, w, w->gate, list, ids, start);
-        group_mv<F, D>(s, l.up, w, w->up, list, ids, start);
+        group_mv<F, D>(s, l.gate, w, w->gate, list, ids, start, count);
+        group_mv<F, D>(s, l.up, w, w->up, list, ids, start, count);
         routed_glu<<<dim3(F / 256, 1, count), 256, 0, s>>>(w, list->source + start);
-        group_mv<D, F>(s, l.down, w, w->down, list, ids, start);
+        group_mv<D, F>(s, l.down, w, w->down, list, ids, start, count);
     }
 }
 

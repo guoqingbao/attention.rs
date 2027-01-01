@@ -583,3 +583,91 @@ fn dspark_fp8_transition_uses_previous_token_for_confidence() -> Result<()> {
     assert!((read::<f32>(&confidence)[0] - 1. / (1. + (-2f32).exp())).abs() < 1e-6);
     Ok(())
 }
+
+// Exercise actual Matrix/Bank routing, including the staged order and both
+// broadcast gate/up and per-route down activations, against Candle CPU.
+#[test]
+fn extended_packed_experts_match_candle() -> Result<()> {
+    use crate::deepseek_v4::common::packed_expert_fixture;
+    use candle_core::quantized::ggml_file::qtensor_from_ggml;
+    let device = Device::new_metal(0)?;
+    let d = device.as_metal_device()?.device();
+    let queue = d.new_command_queue();
+    let work = Work::new(d);
+    let (n, c) = (5, 256);
+    let order = [5u32, 2, 0, 3, 1, 4];
+    for ty in [
+        G::TQ1_0,
+        G::TQ2_0,
+        G::MXFP4,
+        G::NVFP4,
+        G::Q1_0,
+        G::Q2_0,
+        G::F8_E4M3,
+        G::PTQ1_0,
+    ] {
+        let bytes = packed_expert_fixture(ty, K * n * c);
+        let expected = qtensor_from_ggml(ty, &bytes, vec![K * n, c], &Device::Cpu)?
+            .dequantize(&Device::Cpu)?
+            .to_vec2::<f32>()?;
+        let mut map = memmap2::MmapMut::map_anon(bytes.len())?;
+        map.copy_from_slice(&bytes);
+        let mut w = Weights::default();
+        w.insert_gguf(
+            "bank".into(),
+            Arc::new(map.make_read_only()?),
+            0,
+            vec![K, n, c],
+            ty,
+        )?;
+        let raw = w.get("bank", &[K, n, c])?;
+        let bank = Bank {
+            matrix: Matrix::new(raw, n, c, K)?,
+            data: BankData::Packed(raw.clone()),
+            resident: None,
+        };
+        assert_eq!(
+            bank.matrix.packed,
+            Some((ty.to_u32() as i32, ty.block_size()))
+        );
+        let staged = d.new_buffer(bytes.len() as u64, SHARED);
+        bank.stage(&order, &staged)?;
+        let resident = upload(d, &bytes);
+        let ids = upload(d, bytemuck::cast_slice(&order));
+        for broadcast in [true, false] {
+            let x: Vec<f32> = (0..if broadcast { c } else { K * c })
+                .map(|i| ((3 * i + i / c) % 7) as f32 - 3.)
+                .collect();
+            let buf = floats(d, &x);
+            for (weights, expert_ids) in [(&staged, &work.order), (&resident, &ids)] {
+                let y = floats(d, &[0.; K * 5]);
+                let p = Pass::new(d, &queue, &work.order);
+                bank.matrix
+                    .apply(&p, weights, &buf, &y, 0, K, K, expert_ids, broadcast)?;
+                p.finish()?;
+                for (r, row) in read::<f32>(&y).chunks_exact(n).enumerate() {
+                    let a = &x[if broadcast { 0 } else { r * c }..][..c];
+                    for (j, &actual) in row.iter().enumerate() {
+                        let b = &expected[order[r] as usize * n + j];
+                        let sum: f32 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+                        let magnitude: f32 = a.iter().zip(b).map(|(a, b)| (a * b).abs()).sum();
+                        assert!(
+                            (actual - sum).abs() <= 1e-5 * (1. + magnitude),
+                            "{ty:?} broadcast={broadcast} route={r} row={j}: {actual} vs {sum}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // The original DSpark MXFP4 path stays separate.
+    let data = Arc::new(memmap2::MmapMut::map_anon(128 * 17)?.make_read_only()?);
+    let draft = Raw {
+        data,
+        range: 0..128 * 17,
+        kind: 39,
+        shape: vec![128, 1, 32],
+    };
+    assert!(Matrix::new(&draft, 1, 32, 128)?.packed.is_none());
+    Ok(())
+}
