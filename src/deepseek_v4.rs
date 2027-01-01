@@ -874,23 +874,14 @@ pub fn compressor_bf16_linear_f32(
         if !x.is_contiguous() || !weight.is_contiguous() {
             candle_core::bail!("compressor BF16 GEMM expects contiguous inputs");
         }
-        let out = Tensor::zeros((seq_len, out_dim), DType::F32, x.device())?;
-        let stream = get_cuda_stream(x.device())?;
-        let ret = unsafe {
-            kernels::ffi::ds_compressor_bf16_linear_f32(
-                get_cuda_ptr(x)?,
-                get_cuda_ptr(weight)?,
-                get_cuda_mut_ptr(&out)? as *mut f32,
-                seq_len as i32,
-                in_dim as i32,
-                out_dim as i32,
-                stream,
-            )
-        };
-        if ret != 0 {
-            candle_core::bail!("ds_compressor_bf16_linear_f32 CUDA error: {}", ret);
+        if x.elem_count() != seq_len * in_dim || weight.elem_count() != out_dim * in_dim {
+            candle_core::bail!("invalid compressor projection dimensions");
         }
-        Ok(out)
+        crate::ops::try_linear_f32(
+            &x.reshape((seq_len, in_dim))?,
+            &weight.reshape((out_dim, in_dim))?,
+        )?
+        .ok_or_else(|| candle_core::Error::msg("unsupported compressor projection"))
     }
     #[cfg(not(feature = "cuda"))]
     {

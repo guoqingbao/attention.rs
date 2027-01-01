@@ -4566,13 +4566,14 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
-    pub fn ds_compressor_bf16_linear_f32(
+    pub fn dense_linear_f32(
         x: *const c_void,
         weight: *const c_void,
         out: *mut f32,
         seq_len: c_int,
         in_dim: c_int,
         out_dim: c_int,
+        bf16: bool,
         stream: i64,
     ) -> c_int;
 

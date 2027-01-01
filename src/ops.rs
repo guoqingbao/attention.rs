@@ -183,3 +183,80 @@ pub fn bf16_matvec_f32(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     }
     Ok(y)
 }
+
+/// Project with a full-precision output so row-parallel shards can be
+/// summed before rounding. Other layouts and backends keep their usual GEMM.
+pub fn try_linear_f32(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    {
+        use crate::qwen4::{get_cuda_ptr, get_cuda_ptr_mut, get_cuda_stream};
+        use candle_core::DType;
+        if !x.device().is_cuda()
+            || !matches!(x.dtype(), DType::BF16 | DType::F16)
+            || x.dtype() != weight.dtype()
+            || x.rank() != 2
+        {
+            return Ok(None);
+        }
+        let (m, k) = x.dims2()?;
+        let (n, width) = weight.dims2()?;
+        if k != width || !x.device().same_device(weight.device()) {
+            candle_core::bail!("incompatible dense projection input and weight");
+        }
+        if [m, n, k].iter().any(|&d| d == 0 || d > i32::MAX as usize) {
+            return Ok(None);
+        }
+        let x = x.contiguous()?;
+        let weight = weight.contiguous()?;
+        let out = Tensor::zeros((m, n), DType::F32, x.device())?;
+        let rc = unsafe {
+            kernels::ffi::dense_linear_f32(
+                get_cuda_ptr(&x)?,
+                get_cuda_ptr(&weight)?,
+                get_cuda_ptr_mut(&out)?.cast(),
+                m as i32,
+                k as i32,
+                n as i32,
+                x.dtype() == DType::BF16,
+                get_cuda_stream(x.device())?,
+            )
+        };
+        if rc != 0 {
+            candle_core::bail!("FP32 output GEMM failed with CUDA error {rc}");
+        }
+        return Ok(Some(out));
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, weight);
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn row_shards_keep_sub_ulp_terms_until_reduction() -> Result<()> {
+    use candle_core::{DType, Device};
+    let device = Device::new_cuda(0)?;
+    for dtype in [DType::F16, DType::BF16] {
+        if dtype == DType::BF16
+            && crate::cuda_utils::sm_version(device.as_cuda_device()?).unwrap_or(0) < 80
+        {
+            continue;
+        }
+        let x = Tensor::ones((1, 2), dtype, &device)?;
+        // 1 + 2^-12 rounds to 1 in both storage types. The second rank
+        // cancels the leading 1, leaving just the low term.
+        let low = 1.0f32 / 4096.;
+        let w = Tensor::new(&[[1f32, low], [-1., 0.]], &device)?.to_dtype(dtype)?;
+        let shard = |i| {
+            try_linear_f32(&x, &w.narrow(0, i, 1)?)?
+                .ok_or_else(|| candle_core::Error::msg("missing FP32 projection"))
+        };
+        let sum = (shard(0)? + shard(1)?)?;
+        assert_eq!(sum.dtype(), DType::F32);
+        assert_eq!(sum.to_vec2::<f32>()?, [[low]]);
+        assert!(try_linear_f32(&x, &w.narrow(1, 0, 1)?).is_err());
+    }
+    Ok(())
+}
