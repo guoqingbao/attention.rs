@@ -288,6 +288,37 @@ inline float gdn_sumsq(const device T* row, uint tid, uint dim, uint threads,
     return partial[0];
 }
 
+// One SIMD group per head. Use the same reduction as l2_norm_last_dim,
+// but read from the packed convolution output and compact V as we go.
+template <typename T>
+kernel void gdn_split_norm(
+    const device T* x [[buffer(0)]], device T* q [[buffer(1)]],
+    device T* k [[buffer(2)]], device T* v [[buffer(3)]],
+    constant uint& keys [[buffer(4)]], constant uint& heads [[buffer(5)]],
+    constant uint& dim [[buffer(6)]], constant float& eps [[buffer(7)]],
+    uint lane [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+    uint token = row / heads, head = row % heads;
+    const device T* src = x + row * dim;
+    if (head >= 2 * keys) {
+        uint dst = (token * (heads - 2 * keys) + head - 2 * keys) * dim;
+        for (uint i = lane; i < dim; i += 32) v[dst+i] = src[i];
+        return;
+    }
+    float inv = rsqrt(max(gdn_head_sumsq(src, lane, dim), 0.f) + eps);
+    device T* dst = (head < keys ? q : k) + (token * keys + head % keys) * dim;
+    for (uint i = lane; i < dim; i += 32)
+        dst[i] = gdn_from_float<T>(gdn_to_float(src[i]) * inv);
+}
+
+#define INSTANTIATE_SPLIT_NORM(type) \
+template [[host_name("gdn_split_norm_" #type)]] \
+[[kernel]] void gdn_split_norm<type>( \
+    const device type*, device type*, device type*, device type*, \
+    constant uint&, constant uint&, constant uint&, constant float&, uint, uint);
+INSTANTIATE_SPLIT_NORM(float)
+INSTANTIATE_SPLIT_NORM(half)
+INSTANTIATE_SPLIT_NORM(bfloat16_t)
+
 template <typename T>
 kernel void l2_norm_last_dim_kernel(
     const device T* input [[buffer(0)]],

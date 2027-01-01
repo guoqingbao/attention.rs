@@ -1392,3 +1392,104 @@ pub fn flash_tq3_prefill(
 
     Ok(o)
 }
+
+/// Short speculative verification with a single page table and 16 queries
+/// per KV head. Positions are the zero-based offsets used by append_kv_cache.
+#[cfg(all(feature = "cuda", feature = "flashinfer"))]
+pub(crate) fn verify_gqa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    pages: &Tensor,
+    pos: &Tensor,
+    scale: f32,
+    window: Option<usize>,
+) -> Result<Option<Tensor>> {
+    use candle::cuda_backend::WrapErr;
+    let (rows, heads, dim) = q.dims3()?;
+    let (_, page_size, kv_heads, kv_dim) = k.dims4()?;
+    let dev = q.device().as_cuda_device()?;
+    if !(1..=16).contains(&rows)
+        || dim != 128
+        || kv_dim != dim
+        || kv_heads == 0
+        || heads != 16 * kv_heads
+        || page_size == 0
+        || page_size % 32 != 0
+        || k.dims() != v.dims()
+        || [q, k, v].iter().any(|t| t.dtype() != DType::F16)
+        || pos.elem_count() != rows
+        || pages.elem_count() == 0
+        || [pos, pages].iter().any(|t| t.dtype() != DType::U32)
+        || [q, k, v, pages, pos]
+            .iter()
+            .any(|t| !t.is_contiguous() || !q.device().same_device(t.device()))
+        || [k, v].iter().any(|t| t.layout().start_offset() % 8 != 0)
+        || q.layout().start_offset() % 2 != 0
+        || crate::cuda_utils::sm_version(dev).unwrap_or(0) < 80
+    {
+        return Ok(None);
+    }
+    let splits = if rows <= 5 { 64 } else { 32 };
+    // One max, one sum and a 128-element FP32 numerator, padded to float4.
+    // The same stream owns the page append, both launches and scratch lifetime.
+    let scratch = unsafe { dev.alloc::<f32>(rows * heads * splits * 132) }.w()?;
+    let output = q.zeros_like()?;
+    let status = unsafe {
+        kernels::ffi::verify_gqa_f16(
+            ptr_from_tensor(q)?,
+            ptr_from_tensor(k)?,
+            ptr_from_tensor(v)?,
+            gpu_ptr_u32(pages)?,
+            gpu_ptr_u32(pos)?,
+            *scratch.device_ptr() as *mut _,
+            ptr_from_tensor(&output)? as *mut _,
+            rows as i32,
+            kv_heads as i32,
+            page_size as i32,
+            window.unwrap_or(0) as i32,
+            splits as i32,
+            scale,
+            get_cuda_stream(dev),
+        )
+    };
+    if status != 0 {
+        candle::bail!("GQA verification failed with CUDA error {status}");
+    }
+    Ok(Some(output))
+}
+
+#[cfg(all(test, feature = "cuda", feature = "flashinfer"))]
+#[test]
+fn verify_gqa_uses_causal_positions_and_page_order() -> Result<()> {
+    use candle_core::Device;
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    // Uniform attention makes each output the mean of visible values.
+    // The physical pages are reversed. Poison the unused end of the page.
+    let q = Tensor::zeros((3, 16, 128), DType::F16, &dev)?;
+    let k = Tensor::zeros((2, 64, 1, 128), DType::F16, &dev)?;
+    let mut vals = vec![f32::NAN; 128 * 128];
+    for i in 0..66 {
+        let row = (i + 64) % 128;
+        vals[row * 128..(row + 1) * 128].fill(i as f32);
+    }
+    let v = Tensor::from_vec(vals, (2, 64, 1, 128), &dev)?.to_dtype(DType::F16)?;
+    let pages = Tensor::new(&[1u32, 0], &dev)?;
+    let positions = Tensor::new(&[63u32, 64, 65], &dev)?;
+    for window in [None, Some(5)] {
+        let output = verify_gqa(&q, &k, &v, &pages, &positions, 1., window)?
+            .unwrap()
+            .to_dtype(DType::F32)?
+            .to_vec3::<f32>()?;
+        for (row, heads) in output.iter().enumerate() {
+            let end = 63 + row;
+            let start = (end + 1).saturating_sub(window.unwrap_or(usize::MAX));
+            let mean = (start + end) as f32 / 2.;
+            assert!(heads.iter().flatten().all(|&v| v == mean));
+        }
+    }
+    Ok(())
+}

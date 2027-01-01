@@ -975,8 +975,16 @@ extern "C" int moe_sum_experts(const void* input, void* output, int width, int c
         return cudaErrorNotSupported;
 #endif
     } else {
-        launch_expert_sum(static_cast<const float*>(input), static_cast<float*>(output),
-                          width, count, topk, stream);
+        if (fp32_out)
+            launch_expert_sum(static_cast<const float*>(input), static_cast<float*>(output),
+                              width, count, topk, stream);
+#ifndef NO_BF16_KERNEL
+        else
+            launch_expert_sum(static_cast<const float*>(input), static_cast<nv_bfloat16*>(output),
+                              width, count, topk, stream);
+#else
+        else return cudaErrorNotSupported;
+#endif
     }
     return cudaGetLastError();
 }

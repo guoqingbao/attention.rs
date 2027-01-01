@@ -857,7 +857,9 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+        // Each six-bit code plus 96 fits a byte. Flip bit 7 after
+        // adding the bias to obtain signed code - 32 without carries.
+        const int vi = ((unsigned(vil | vih) + 0x60606060u) ^ 0x80808080u);
 
         sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
     }
@@ -1207,7 +1209,18 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
 #endif
 }
 
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+// In an aligned pair of 210-byte blocks the second payload starts
+// two bytes into a word. Both payloads have trailing fields in the block.
+template<bool Paired>
+static __device__ __forceinline__ int q6_word(const uint8_t* p, int i) {
+    if constexpr (!Paired) return get_int_from_uint8(p, i);
+    const unsigned offset = reinterpret_cast<uintptr_t>(p) & 2;
+    const auto* words = reinterpret_cast<const uint32_t*>(p - offset);
+    return offset ? __funnelshift_r(words[i], words[i + 1], 16) : words[i];
+}
+
+template<bool Paired>
+static __device__ __forceinline__ float dot_q6_blocks(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
 
     const block_q6_K * bq6_K = (const block_q6_K *) vbq;
@@ -1216,8 +1229,8 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
     const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 
-    const int vl = get_int_from_uint8(bq6_K->ql, iqs);
-    const int vh = get_int_from_uint8(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+    const int vl = q6_word<Paired>(bq6_K->ql, iqs);
+    const int vh = q6_word<Paired>(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
@@ -1231,6 +1244,11 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     }
 
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+}
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    return dot_q6_blocks<false>(vbq, bq8_1, iqs);
 }
 
 static __device__ __forceinline__ void quantize_q8_1_row(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {

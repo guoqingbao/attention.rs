@@ -1,8 +1,6 @@
 // GGUF block type definitions and dequantization helpers for Metal.
 // Ported from CUDA gguf/gguf.cuh (adapted from llama.cpp).
 //
-// Supports: Q8_0, Q2_K, Q4_K, Q5_K, Q6_K
-//
 // Copyright (c) 2025, Guoqing Bao. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
@@ -774,12 +772,11 @@ constant const uint32_t iq3s_grid[512] = {
     0x0f030509, 0x0f030907, 0x0f03090b, 0x0f050103, 0x0f050109, 0x0f050301, 0x0f05030d, 0x0f050503,
     0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
-
+};
 
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-};
 
 constant const uint32_t iq1s_grid_gpu[NGRID_IQ1S] = {
     0x00000000, 0x00000002, 0x00000101, 0x00000200, 0x00000202, 0x00010001, 0x00010101, 0x00020000,
@@ -1467,3 +1464,87 @@ constant constexpr int GGUF_QK[] = {
     256, // 8: IQ3_XXS
     256, // 9: IQ4_XS
 };
+
+// GGML block layouts. Decode only the lanes used by the current tile.
+// Address all blocks as bytes (MXFP4 has a 17-byte stride).
+namespace extended {
+constant float levels[16] = {0,1,2,3,4,6,8,12,-0.f,-1,-2,-3,-4,-6,-8,-12};
+constant uchar powers[5] = {1,3,9,27,81};
+
+inline float scale(device const uchar *b) {
+    return float(as_type<half>(ushort(b[0] | (ushort(b[1]) << 8))));
+}
+inline float e4m3(uchar x) {
+    uint e = (x >> 3) & 15;
+    return e ? (8 + (x & 7)) * as_type<float>((e+117)<<23) : (x & 7) / 512.f;
+}
+
+template<int Format> inline float value(device const uchar *b, uint i) {
+    if (Format == 41) return (b[2+i/8] >> (i%8) & 1) ? scale(b) : -scale(b);
+    if (Format == 42) return scale(b) * (int(b[2+i/4] >> (2*(i%4)) & 3)-1);
+    if (Format == 35) return scale(b+64) * (int(b[i/128*32+i%32] >> (2*(i/32%4)) & 3)-1);
+    if (Format == 34 || Format == 143) {
+        const uint group = Format == 34 ? 32 : 16;
+        uint base = 0, stride = group;
+        if (i >= 15*group/2) {
+            i -= 15*group/2;
+            base = 3*group/2;
+            stride = group/8;
+        } else if (i >= 5*group) {
+            i -= 5*group;
+            base = group;
+            stride = group/2;
+        }
+        uchar code = b[base+i%stride] * powers[i/stride];
+        return scale(b+(Format==34 ? 52 : 26)) * (int((code*3)>>8)-1);
+    }
+    if (Format == 39) {
+        uint e = b[0];
+        float d = as_type<float>(e < 2 ? (0x00200000u << e) : ((e-1)<<23));
+        return d * levels[b[1+i%16] >> (4*(i/16)) & 15];
+    }
+    if (Format == 40) {
+        uchar e = b[i/16];
+        float d = (e & 127) == 127 ? 0.f : 0.5f*e4m3(e);
+        return d * levels[b[4+i/16*8+i%8] >> (4*(i/8%2)) & 15];
+    }
+    uchar x = b[i];
+    return (x&127)==127 ? NAN : (x>=128 ? -e4m3(x) : e4m3(x));
+}
+
+// FP8 uses a 32-lane tile for the matrix kernels and byte strides for tails.
+template<int F, int K, int B> struct Block {
+    uchar data[B]; enum { format = F, lanes = K, bytes = B };
+};
+
+
+// GGML type tags are used verbatim for the extended formats.
+inline float decode(int format, device const uchar *block, uint lane) {
+    switch (format) {
+        case 34: return value<34>(block,lane); // TQ1_0
+        case 35: return value<35>(block,lane); // TQ2_0
+        case 39: return value<39>(block,lane); // MXFP4
+        case 40: return value<40>(block,lane); // NVFP4
+        case 41: return value<41>(block,lane); // Q1_0
+        case 42: return value<42>(block,lane); // Q2_0
+        case 43: return value<43>(block,lane); // F8_E4M3
+        case 143: return value<143>(block,lane); // PTQ1_0
+        default: return 0.f;
+    }
+}
+
+// Each lane works on four adjacent weights (a single byte for Q2_0).
+template<typename T>
+inline float dot_row(int format, device const uchar *row, device const T *x,
+                     uint k, uint qk, uint bytes, uint lane) {
+    float sum = 0.f;
+    for (uint j = lane*4; j < k; j += 128) {
+        #pragma unroll
+        for (uint l = 0; l < 4; ++l) {
+            uint i = j+l;
+            if (i < k) sum += float(x[i]) * decode(format,row+(i/qk)*bytes,i%qk);
+        }
+    }
+    return sum;
+}
+} // namespace extended

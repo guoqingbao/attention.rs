@@ -1,8 +1,10 @@
 // GDN (Gated Delta Net) operations module
 // Provides Rust interfaces for GDN CUDA and Metal kernels used in Qwen3.5's linear attention layers.
 
+mod projection;
 #[cfg_attr(feature = "metal", path = "gdn/verify_metal.rs")]
 pub mod verify;
+pub use projection::{unpack_projected, GgufQkvz};
 
 #[cfg(feature = "cuda")]
 use candle_core as candle;
@@ -683,6 +685,53 @@ pub fn gated_rmsnorm_sigmoid_mul(
     (normed * gate)?
         .reshape((rows, value_dim))?
         .to_dtype(x_c.dtype())
+}
+
+/// Split a packed convolution into contiguous heads for prefill and verification.
+#[cfg(feature = "metal")]
+pub fn try_split_norm(
+    x: &Tensor,
+    key_heads: usize,
+    value_heads: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let (n, width) = x.dims2()?;
+    let heads = key_heads.saturating_mul(2).saturating_add(value_heads);
+    if !x.device().is_metal()
+        || !matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+        || !x.is_contiguous()
+        || key_heads == 0
+        || value_heads == 0
+        || n == 0
+        || width != heads.saturating_mul(128)
+        || x.elem_count() > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    // Each SIMD group writes all 128 channels of one output head.
+    let output = |h: usize| unsafe { Tensor::empty_((n, h, 128), x.dtype(), x.device()) };
+    let (q, k, v) = (output(key_heads)?, output(key_heads)?, output(value_heads)?);
+    let slices = [
+        get_metal_slice(x)?,
+        get_metal_slice(&q)?,
+        get_metal_slice(&k)?,
+        get_metal_slice(&v)?,
+    ];
+    let dev = slices[0].storage.device();
+    let encoder = dev.command_encoder()?;
+    metal_kernels::call_gdn_split_norm(
+        dev.device(),
+        encoder.as_ref(),
+        metal_kernels::Kernels::default(),
+        x.dtype(),
+        slices
+            .each_ref()
+            .map(|s| (s.storage.buffer(), s.offset_in_bytes)),
+        n as u32,
+        key_heads as u32,
+        heads as u32,
+    )
+    .map_err(candle_core::Error::wrap)?;
+    Ok(Some((q, k, v)))
 }
 
 #[cfg(feature = "metal")]
@@ -2435,6 +2484,134 @@ pub fn gated_delta_rule_recurrence_varlen(
     }
 }
 
+/// Split packed [Q,K,V,Z] and [B,A] projections without changing their bits.
+#[cfg(feature = "cuda")]
+pub fn try_unpack_projected(
+    qkvz: &Tensor,
+    ba: &Tensor,
+    width: usize,
+    z_width: usize,
+    heads: usize,
+) -> Result<Option<[Tensor; 4]>> {
+    let (n, total) = qkvz.dims2()?;
+    let dev = qkvz.device();
+    if n < 2
+        || !dev.is_cuda()
+        || !dev.same_device(ba.device())
+        || width == 0
+        || z_width == 0
+        || heads == 0
+        || total > 1 << 24
+        || heads > 2048
+        || width.checked_add(z_width) != Some(total)
+        || n.saturating_mul(total.max(2 * heads)) > i32::MAX as usize
+        || ba.dims() != [n, 2 * heads]
+        || (width | z_width | heads) % 8 != 0
+        || [ba, qkvz].iter().any(|x| {
+            !x.is_contiguous() || x.dtype() != DType::BF16 || x.layout().start_offset() % 8 != 0
+        })
+    {
+        return Ok(None);
+    }
+    // All outputs are filled by disjoint vector stores on the current stream.
+    unsafe {
+        let alloc = |w: usize| Tensor::empty_((n, w), DType::BF16, dev);
+        let outputs = [alloc(width)?, alloc(z_width)?, alloc(heads)?, alloc(heads)?];
+        let rc = kernels::ffi::gdn_unpack_bf16(
+            get_cuda_const_ptr(qkvz)?,
+            get_cuda_const_ptr(ba)?,
+            get_cuda_mut_ptr(&outputs[0])?,
+            get_cuda_mut_ptr(&outputs[1])?,
+            get_cuda_mut_ptr(&outputs[2])?,
+            get_cuda_mut_ptr(&outputs[3])?,
+            n as i32,
+            width as i32,
+            z_width as i32,
+            heads as i32,
+            *dev.as_cuda_device()?.cu_stream() as i64,
+        );
+        if rc != 0 {
+            candle_core::bail!("GDN unpack failed: {rc}");
+        }
+        Ok(Some(outputs))
+    }
+}
+
+/// Compensated tensor-core scan for a single complete sequence, without rollback snapshots.
+/// The caller supplies normalized BF16 Q/K and FP32 log decays.
+#[cfg(feature = "cuda")]
+pub fn try_chunked_prefill(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+    slot: &Tensor,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    let (n, h, d) = v.dims3()?;
+    let kh = q.dim(1)?;
+    let capacity = state.dim(0)?;
+    let dev = q.device();
+    if n < 128
+        || n % 16 != 0
+        || n > 32768
+        || d != 128
+        || h == 0
+        || h > 256
+        || kh == 0
+        || h % kh != 0
+        || q.dims() != [n, kh, d]
+        || k.dims() != q.dims()
+        || slot.dims() != [1]
+        || slot.dtype() != DType::I64
+        || capacity == 0
+        || capacity > i32::MAX as usize
+        || state.dims() != [capacity, h, d, d]
+        || state.dtype() != DType::F32
+        || [g, beta]
+            .iter()
+            .any(|t| t.dtype() != DType::F32 || t.elem_count() != n * h)
+        || [q, k, v]
+            .iter()
+            .any(|t| t.dtype() != DType::BF16 || t.layout().start_offset() % 2 != 0)
+        || [q, k, v, g, beta, state, slot]
+            .iter()
+            .any(|t| !t.is_contiguous() || !dev.same_device(t.device()))
+        || !dev.is_cuda()
+        || crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
+    {
+        return Ok(None);
+    }
+    let out = v.zeros_like()?;
+    // Each chunk/head prepares two 16x16 matrices and sixteen float4 factors.
+    unsafe {
+        let scratch = Tensor::empty_((n / 16, h, 576), DType::F32, dev)?;
+        let rc = kernels::ffi::gdn_chunk_bf16(
+            get_cuda_const_ptr(q)?,
+            get_cuda_const_ptr(k)?,
+            get_cuda_const_ptr(v)?,
+            get_cuda_const_ptr(g)?,
+            get_cuda_const_ptr(beta)?,
+            get_cuda_mut_ptr(state)?,
+            get_cuda_mut_ptr(&out)?,
+            get_cuda_mut_ptr(&scratch)?,
+            get_cuda_const_ptr_i64(slot)?,
+            capacity as i32,
+            n as i32,
+            h as i32,
+            kh as i32,
+            scale,
+            *dev.as_cuda_device()?.cu_stream() as i64,
+        );
+        if rc != 0 {
+            candle_core::bail!("chunked GDN failed: {rc}");
+        }
+    }
+    Ok(Some(out))
+}
+
 /// GQA variant: q/k have num_k_heads, v/g/beta/state/out have num_v_heads.
 /// Fuses q_scale multiplication into the kernel to avoid separate allocation.
 #[cfg(feature = "cuda")]
@@ -3277,6 +3454,286 @@ fn varlen_gqa_preserves_state_across_partial_tiles() -> candle_core::Result<()> 
         assert_eq!(final_state.max_all()?.to_scalar::<f32>()?, expected(steps));
         let diff = (final_state - snapshots.get(last)?)?;
         assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    }
+    Ok(())
+}
+
+/// Split the convolution output and normalize Q and K in a single pass.
+#[cfg(feature = "cuda")]
+pub fn try_split_norm(
+    x: &Tensor,
+    key_heads: usize,
+    value_heads: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let (n, width) = x.dims2()?;
+    let heads = key_heads.saturating_mul(2).saturating_add(value_heads);
+    if !x.device().is_cuda()
+        || x.dtype() != DType::BF16
+        || !x.is_contiguous()
+        || key_heads == 0
+        || value_heads == 0
+        || n == 0
+        || width != heads.saturating_mul(128)
+        || x.elem_count() > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let dev = x.device();
+    let q = cuda_full_write_output((n, key_heads, 128), x.dtype(), dev)?;
+    let k = cuda_full_write_output((n, key_heads, 128), x.dtype(), dev)?;
+    let v = cuda_full_write_output((n, value_heads, 128), x.dtype(), dev)?;
+    let rc = unsafe {
+        ffi::gdn_split_norm_bf16(
+            get_cuda_const_ptr(x)?,
+            get_cuda_mut_ptr(&q)?,
+            get_cuda_mut_ptr(&k)?,
+            get_cuda_mut_ptr(&v)?,
+            (n * heads) as i32,
+            key_heads as i32,
+            heads as i32,
+            *dev.as_cuda_device()?.cu_stream() as i64,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("GDN normalization failed: {rc}");
+    }
+    Ok(Some((q, k, v)))
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn split_norm_matches_contiguous_heads() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = candle_core::Device::new_metal(0)?;
+    for (n, dtype) in [
+        (3, DType::BF16),
+        (8, DType::BF16),
+        (129, DType::BF16),
+        #[cfg(feature = "metal")]
+        (8, DType::F32),
+        #[cfg(feature = "metal")]
+        (1, DType::F16),
+    ] {
+        let x = Tensor::randn(0f32, 0.1, (n + 1, 8192), &dev)?
+            .to_dtype(dtype)?
+            .narrow(0, 1, n)?;
+        let (q, k, v) = try_split_norm(&x, 16, 32)?.unwrap();
+        let norm =
+            |offset| l2_norm_last_dim(&x.narrow(1, offset, 2048)?.reshape((n, 16, 128))?, 1e-6);
+        for (out, expected) in [
+            (q, norm(0)?),
+            (k, norm(2048)?),
+            (v, x.narrow(1, 4096, 4096)?.reshape((n, 32, 128))?),
+        ] {
+            let diff = (out - expected)?
+                .to_dtype(DType::F32)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert_eq!(diff, 0.);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn compensated_scan_matches_serial_gqa_and_slot_state() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let n = 1024;
+    let rand = |shape| Tensor::rand(-1f32, 1., shape, &dev)?.to_dtype(DType::BF16);
+    let q = l2_norm_last_dim(&rand((n, 2, 128))?, 1e-6)?;
+    let k = l2_norm_last_dim(&rand((n, 2, 128))?, 1e-6)?;
+    let v = rand((n, 4, 128))?;
+    let slot = Tensor::new(&[1i64], &dev)?;
+    let cu = Tensor::new(&[0u32, n as u32], &dev)?;
+    let beta = Tensor::rand(0f32, 1., (n, 4), &dev)?;
+    for decay in [0f32, 0.02, 2.] {
+        let g = Tensor::full(-decay, (n, 4), &dev)?.contiguous()?;
+        let mut state = Tensor::rand(-0.1f32, 0.1, (2, 4, 128, 128), &dev)?;
+        let mut expected = state.copy()?;
+        let serial = gated_delta_rule_recurrence_varlen_gqa(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &mut expected,
+            &slot,
+            &cu,
+            0.08838835,
+            None,
+        )?;
+        let actual =
+            try_chunked_prefill(&q, &k, &v, &g, &beta, &mut state, &slot, 0.08838835)?.unwrap();
+        let err = (actual.to_dtype(DType::F32)? - serial.to_dtype(DType::F32)?)?.abs()?;
+        let peak = err.max_all()?.to_scalar::<f32>()?;
+        let mean = err.mean_all()?.to_scalar::<f32>()?;
+        let drift = (expected - state)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            peak <= 0.002 && mean < 2e-6 && drift < 1e-4,
+            "decay {decay}, peak {peak}, mean {mean}, state {drift}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn unpack_projected_matches_strided_slices() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for n in [2, 7, 128] {
+        let random = |width| {
+            Tensor::randn(0f32, 0.2, (n + 1, width), &dev)?
+                .to_dtype(DType::BF16)?
+                .narrow(0, 1, n)
+        };
+        let qkvz = random(12288)?;
+        let ba = random(64)?;
+        let [qkv, z, b, a] = try_unpack_projected(&qkvz, &ba, 8192, 4096, 32)?.unwrap();
+        for (actual, expected) in [
+            (qkv, qkvz.narrow(1, 0, 8192)?),
+            (z, qkvz.narrow(1, 8192, 4096)?),
+            (b, ba.narrow(1, 0, 32)?),
+            (a, ba.narrow(1, 32, 32)?),
+        ] {
+            assert_eq!(
+                (actual - expected)?
+                    .to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?,
+                0.
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn tiled_prefill_conv_matches_snapshot_path() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::randn(0f32, 1., (512, 8192), &dev)?.to_dtype(DType::BF16)?;
+    let w = Tensor::randn(0f32, 1., (8192, 1, 4), &dev)?.to_dtype(DType::BF16)?;
+    let cu = Tensor::new(&[0u32, 512], &dev)?;
+    let mut s = Tensor::randn(0f32, 1., (1, 8192, 3), &dev)?;
+    let mut r = s.copy()?;
+    let snapshots = Tensor::zeros((512, 8192, 3), DType::BF16, &dev)?;
+    let actual = causal_conv1d_fwd(&x, &w, None, &mut s, None, Some(&cu), true)?;
+    let reference = causal_conv1d_fwd(&x, &w, None, &mut r, Some(&snapshots), Some(&cu), true)?;
+    for (a, b) in [(actual, reference), (s, r)] {
+        assert_eq!(
+            (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?,
+            0.
+        );
+    }
+    Ok(())
+}
+
+/// Gather the selected convolution and recurrent snapshots into a single
+/// launch. Return false before touching the cache for other model layouts.
+#[cfg(feature = "cuda")]
+pub fn try_restore_rows(
+    cache: &mut crate::mamba_cache::MambaCache,
+    layers: &[(usize, &Tensor, &Tensor)],
+    slot: usize,
+    index: usize,
+) -> Result<bool> {
+    if cache.num_gdn_layers() != layers.len() || !(1..=64).contains(&layers.len()) {
+        return Ok(false);
+    }
+    let dev = layers[0].1.device();
+    if !dev.is_cuda() {
+        return Ok(false);
+    }
+    let mut ptrs = Vec::with_capacity(layers.len() * 4);
+    for (i, &(layer, conv, rec)) in layers.iter().enumerate() {
+        if layer != i {
+            return Ok(false);
+        }
+        let dst = cache.conv_state(layer);
+        let state = cache.recurrent_state(layer);
+        for (t, row, width, dtype) in [
+            (conv, index, 24576, DType::BF16),
+            (rec, index, 524288, DType::F32),
+            (dst, slot, 24576, DType::F32),
+            (state, slot, 524288, DType::F32),
+        ] {
+            let n = t.dim(0)?;
+            if row >= n
+                || t.elem_count() / n != width
+                || t.dtype() != dtype
+                || !t.is_contiguous()
+                || !dev.same_device(t.device())
+            {
+                return Ok(false);
+            }
+            let base = crate::qwen4::get_cuda_ptr(t)?;
+            if (base as usize) % 16 != 0 {
+                return Ok(false);
+            }
+            ptrs.push(base.wrapping_byte_add(row * width * dtype.size_in_bytes()));
+        }
+    }
+    let status = unsafe {
+        crate::kernels::ffi::gdn_restore_rows(
+            ptrs.as_ptr(),
+            layers.len() as i32,
+            crate::qwen4::get_cuda_stream(dev)?,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("GDN rollback launch failed: {status}");
+    }
+    Ok(true)
+}
+
+#[cfg(all(feature = "cuda", test))]
+#[test]
+fn restore_only_selected_slot_and_snapshot() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let mut cache = crate::mamba_cache::MambaCache::new(
+        2,
+        2,
+        8192,
+        4,
+        32,
+        128,
+        128,
+        DType::F32,
+        DType::F32,
+        &dev,
+    )?;
+    let conv = Tensor::randn(0f32, 1., (4, 8192, 3), &dev)?.to_dtype(DType::BF16)?;
+    let rec = Tensor::randn(0f32, 1., (4, 32, 128, 128), &dev)?;
+    let layers = [(0, &conv, &rec), (1, &conv, &rec)];
+    assert!(!try_restore_rows(&mut cache, &layers, 1, 4)?);
+    for row in [2, 0, 3] {
+        assert!(try_restore_rows(&mut cache, &layers, 1, row)?);
+        for i in 0..2 {
+            for (dst, src) in [
+                (cache.conv_state(i), &conv),
+                (cache.recurrent_state(i), &rec),
+            ] {
+                assert_eq!(dst.get(0)?.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+                assert_eq!(
+                    (dst.get(1)? - src.get(row)?.to_dtype(DType::F32)?)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?,
+                    0.
+                );
+            }
+        }
     }
     Ok(())
 }

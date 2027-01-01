@@ -4,8 +4,8 @@
 pub(crate) mod metal;
 #[cfg(feature = "metal")]
 pub use self::metal::{
-    hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal, qsa_prepare_packed,
-    qsa_sparse_attention,
+    hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal,
+    qsa_prepare_packed_with_history, qsa_sparse_attention, try_ple_gate, try_ple_short_conv,
 };
 
 #[cfg(feature = "cuda")]
@@ -18,7 +18,7 @@ use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::Storage;
 
 #[cfg(feature = "cuda")]
-fn get_cuda_ptr(t: &Tensor) -> Result<*const std::ffi::c_void> {
+pub(crate) fn get_cuda_ptr(t: &Tensor) -> Result<*const std::ffi::c_void> {
     let (s, l) = t.storage_and_layout();
     match (&*s, t.dtype()) {
         (Storage::Cuda(c), DType::BF16) => Ok(*c
@@ -50,7 +50,7 @@ fn get_cuda_ptr(t: &Tensor) -> Result<*const std::ffi::c_void> {
 }
 
 #[cfg(feature = "cuda")]
-fn get_cuda_i64_ptr(t: &Tensor) -> Result<*const i64> {
+pub(crate) fn get_cuda_i64_ptr(t: &Tensor) -> Result<*const i64> {
     let (s, l) = t.storage_and_layout();
     match (&*s, t.dtype()) {
         (Storage::Cuda(c), DType::I64) => Ok(*c
@@ -67,7 +67,7 @@ fn get_cuda_i64_ptr(t: &Tensor) -> Result<*const i64> {
 
 /// Kernel dtype selector: 0 = BF16, 1 = F16, 2 = F32 (matches the extern "C" ABI).
 #[cfg(feature = "cuda")]
-fn dtype_code(dtype: DType) -> Result<i32> {
+pub(crate) fn dtype_code(dtype: DType) -> Result<i32> {
     match dtype {
         DType::BF16 => Ok(0),
         DType::F16 => Ok(1),
@@ -91,15 +91,137 @@ fn check_same_dtype(op: &str, dtype: DType, tensors: &[&Tensor]) -> Result<()> {
 }
 
 #[cfg(feature = "cuda")]
-fn get_cuda_ptr_mut(t: &Tensor) -> Result<*mut std::ffi::c_void> {
+pub(crate) fn get_cuda_ptr_mut(t: &Tensor) -> Result<*mut std::ffi::c_void> {
     Ok(get_cuda_ptr(t)? as *mut std::ffi::c_void)
 }
 
 #[cfg(feature = "cuda")]
-fn get_cuda_stream(device: &Device) -> Result<i64> {
+pub(crate) fn get_cuda_stream(device: &Device) -> Result<i64> {
     match device {
         Device::Cuda(dev) => Ok(*dev.cu_stream() as i64),
         _ => candle_core::bail!("qwen4 kernels require CUDA device"),
+    }
+}
+
+/// Compute FP32 router logits and the FP32 inputs used by the GGUF experts.
+#[cfg(feature = "cuda")]
+pub fn try_gguf_router(x: &Tensor, gate: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, width) = x.dims2()?;
+    let device = x.device();
+    if !device.is_cuda()
+        || !(1..=8).contains(&tokens)
+        || width != 2048
+        || x.dtype() != DType::BF16
+        || gate.dtype() != DType::F32
+        || gate.dims() != [256, width]
+        || !gate.is_contiguous()
+        || !x.is_contiguous()
+        || !device.same_device(gate.device())
+    {
+        return Ok(None);
+    }
+    let src = get_cuda_ptr(x)?;
+    let weights = get_cuda_ptr(gate)?;
+    if (src as usize | weights as usize) % 16 != 0 {
+        return Ok(None);
+    }
+    // Each block writes a logit and expert zero fills the entire converted row.
+    unsafe {
+        let input = Tensor::empty_((tokens, width), DType::F32, device)?;
+        let logits = Tensor::empty_((tokens, 256), DType::F32, device)?;
+        let rc = crate::kernels::ffi::qwen4_gguf_router(
+            src,
+            weights,
+            get_cuda_ptr_mut(&input)?,
+            get_cuda_ptr_mut(&logits)?,
+            tokens as i32,
+            get_cuda_stream(device)?,
+        );
+        if rc != 0 {
+            candle_core::bail!("GGUF router launch failed: {rc}");
+        }
+        Ok(Some((input, logits)))
+    }
+}
+
+/// Qwen4 verify batches with eight routed SwiGLU experts per token.
+/// Return the weighted rows so callers retain the usual FP32 sum and all-reduce.
+#[cfg(feature = "cuda")]
+pub fn try_gguf_experts(
+    x: &Tensor,
+    gate: &candle_core::quantized::QTensor,
+    up: &candle_core::quantized::QTensor,
+    down: &candle_core::quantized::QTensor,
+    ids: &Tensor,
+    scores: &Tensor,
+) -> Result<Option<Tensor>> {
+    use candle_core::quantized::GgmlDType;
+    let (tokens, width) = x.dims2()?;
+    let device = x.device();
+    if !device.is_cuda()
+        || !(2..=8).contains(&tokens)
+        || width != 2048
+        || x.dtype() != DType::F32
+        || ids.dtype() != DType::U32
+        || scores.dtype() != DType::F32
+        || ids.dims() != [tokens, 8]
+        || scores.dims() != ids.dims()
+        || [x, ids, scores]
+            .iter()
+            .any(|t| !t.is_contiguous() || !device.same_device(t.device()))
+        || [gate, up, down]
+            .iter()
+            .any(|w| !device.same_device(&w.device()))
+        || gate.dtype() != up.dtype()
+    {
+        return Ok(None);
+    }
+    let gate_fmt = match gate.dtype() {
+        GgmlDType::Q4K => 1,
+        GgmlDType::Q5K => 4,
+        _ => return Ok(None),
+    };
+    let down_fmt = match down.dtype() {
+        GgmlDType::Q5K => 4,
+        GgmlDType::Q6K => 5,
+        _ => return Ok(None),
+    };
+    let (experts, n, k) = gate.shape().dims3()?;
+    if (n, k) != (512, 2048)
+        || !(1..=65536).contains(&experts)
+        || gate.shape() != up.shape()
+        || down.shape().dims() != [experts, 2048, 512]
+        || (down_fmt == 5 && down.device_ptr()? as usize % 4 != 0)
+    {
+        return Ok(None);
+    }
+    let routes = tokens * 8;
+    // The larger of the two quantized inputs is 16 Q8_1 blocks per route.
+    // Every stage fills its output before the next stage reads it on this stream.
+    unsafe {
+        let scratch = Tensor::empty_((routes, 16 * 36), DType::U8, device)?;
+        let mid = Tensor::empty_((routes, 512), DType::F32, device)?;
+        let out = Tensor::empty_((routes, 2048), DType::F32, device)?;
+        let rc = crate::kernels::ffi::qwen4_gguf_experts(
+            get_cuda_ptr(x)?,
+            gate.device_ptr()? as _,
+            up.device_ptr()? as _,
+            down.device_ptr()? as _,
+            get_cuda_ptr(ids)?,
+            get_cuda_ptr(scores)?,
+            get_cuda_ptr_mut(&mid)?,
+            get_cuda_ptr_mut(&scratch)?,
+            get_cuda_ptr_mut(&out)?,
+            tokens as i32,
+            experts as i32,
+            gate_fmt,
+            down_fmt,
+            get_cuda_stream(device)?,
+        );
+        if rc != 0 {
+            candle_core::bail!("Qwen4 GGUF expert launch failed: {rc}");
+        }
+        Ok(Some(out))
     }
 }
 
@@ -248,10 +370,12 @@ pub fn hc_read_grouped(
         .map(get_cuda_ptr_mut)
         .transpose()?
         .unwrap_or(std::ptr::null_mut());
-    if (tokens, hc, hidden, rank) == (1, 4, 2048, 256)
+    if tokens <= 8
+        && (hc, hidden, rank) == (4, 2048, 256)
         && dtype == DType::BF16
         && packed_down.layout().start_offset() % 8 == 0
         && up.layout().start_offset() % 8 == 0
+        && crate::cuda_utils::sm_version(device.as_cuda_device()?).unwrap_or(0) >= 80
     {
         unsafe {
             check(ffi::qwen4_hc_decode(
@@ -261,23 +385,26 @@ pub fn hc_read_grouped(
                 get_cuda_ptr_mut(&down)?,
                 inject_ptr,
                 get_cuda_ptr_mut(&mixed)?,
+                tokens as i32,
                 stream,
             ))?;
         }
         return Ok((mixed, inject));
     }
-    let packed = normed.matmul(&packed_down.t()?)?;
-    unsafe {
-        check(ffi::qwen4_hc_activate(
-            get_cuda_ptr(&packed)?,
-            get_cuda_ptr_mut(&down)?,
-            inject_ptr,
-            tokens as i32,
-            hc as i32,
-            rank as i32,
-            code,
-            stream,
-        ))?;
+    {
+        let packed = normed.matmul(&packed_down.t()?)?;
+        unsafe {
+            check(ffi::qwen4_hc_activate(
+                get_cuda_ptr(&packed)?,
+                get_cuda_ptr_mut(&down)?,
+                inject_ptr,
+                tokens as i32,
+                hc as i32,
+                rank as i32,
+                code,
+                stream,
+            ))?;
+        }
     }
     let logits = down.matmul(&up.t()?)?;
     unsafe {
@@ -615,7 +742,6 @@ pub fn qsa_select_decode_paged(
 /// [Q heads | K heads] projection. Weights include the RMSNorm offset.
 /// Pass cumulative query lengths for prefill, or None for one row per
 /// decode slot. Both outputs follow the rotary tables' dtype.
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_prepare_packed(
     packed: &Tensor,
@@ -632,6 +758,46 @@ pub fn qsa_prepare_packed(
     compress_ratio: usize,
     eps: f32,
     interleaved: bool,
+) -> Result<(Tensor, Tensor)> {
+    qsa_prepare_packed_with_history(
+        packed,
+        q_weight,
+        k_weight,
+        cos,
+        sin,
+        positions,
+        cu_seqlens_q,
+        slots,
+        pending_accum,
+        heads,
+        kv_heads,
+        compress_ratio,
+        eps,
+        interleaved,
+        None,
+    )
+}
+
+/// During verification, save the initial FP32 partial group and every
+/// prefix in [rows + sequences, dim]. Sequence i starts at cu[i] + i.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare_packed_with_history(
+    packed: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    positions: &Tensor,
+    cu_seqlens_q: Option<&Tensor>,
+    slots: &Tensor,
+    pending_accum: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    compress_ratio: usize,
+    eps: f32,
+    interleaved: bool,
+    history: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
     let (rows, width) = packed.dims2()?;
     let dim = q_weight.dims1()?;
@@ -703,6 +869,19 @@ pub fn qsa_prepare_packed(
         None if sequences == rows => std::ptr::null(),
         _ => candle_core::bail!("Qwen4 packed indexer sequence offsets do not match slots"),
     };
+    let history = match history {
+        None => std::ptr::null_mut(),
+        Some(t)
+            if !cu.is_null()
+                && t.dims() == [rows + sequences, dim]
+                && t.dtype() == DType::F32
+                && t.is_contiguous()
+                && dev.same_device(t.device()) =>
+        {
+            get_cuda_ptr_mut(t)? as *mut f32
+        }
+        _ => candle_core::bail!("invalid Qwen4 verification prefix buffer"),
+    };
     let stream = get_cuda_stream(dev)?;
     let input_dtype = dtype_code(packed.dtype())?;
     let norm_dtype = dtype_code(q_weight.dtype())?;
@@ -723,6 +902,7 @@ pub fn qsa_prepare_packed(
             get_cuda_ptr_mut(pending_accum)? as *mut f32,
             get_cuda_ptr_mut(&queries)?,
             get_cuda_ptr_mut(&groups)?,
+            history,
             rows as i32,
             sequences as i32,
             max_slots as i32,
@@ -748,7 +928,7 @@ pub fn qsa_prepare_packed(
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments, unused_variables)]
-pub fn qsa_prepare_packed(
+pub fn qsa_prepare_packed_with_history(
     packed: &Tensor,
     q_weight: &Tensor,
     k_weight: &Tensor,
@@ -763,8 +943,9 @@ pub fn qsa_prepare_packed(
     compress_ratio: usize,
     eps: f32,
     interleaved: bool,
+    history: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
-    candle_core::bail!("Qwen4 packed indexer requires cuda feature")
+    candle_core::bail!("Qwen4 packed indexer requires CUDA or Metal")
 }
 
 /// Update graph-resident partial QSA index keys and produce one fixed-shape
@@ -1188,7 +1369,9 @@ pub fn qsa_merge_topk_chunk(
         candle_core::bail!("QSA top-k merge dtype or device mismatch");
     }
     if !running_scores.is_contiguous() || !running_indices.is_contiguous() {
-        candle_core::bail!("QSA top-k merge requires contiguous running_scores and running_indices");
+        candle_core::bail!(
+            "QSA top-k merge requires contiguous running_scores and running_indices"
+        );
     }
     let (local_idx_owned, local_k) = match local_indices {
         Some(idx) => {
@@ -1198,7 +1381,9 @@ pub fn qsa_merge_topk_chunk(
                 || idx.dtype() != DType::U32
                 || !idx.device().same_device(chunk_scores.device())
             {
-                candle_core::bail!("QSA top-k merge local_indices shape, dtype, or device mismatch");
+                candle_core::bail!(
+                    "QSA top-k merge local_indices shape, dtype, or device mismatch"
+                );
             }
             (Some(idx.contiguous()?), lk)
         }
@@ -1342,12 +1527,27 @@ pub fn qsa_sparse_attention(
             "QSA sparse attention requires Flash KV pages [blocks, page, heads, dim]"
         );
     }
+    let q8 = key_cache.dtype() == DType::U8 && head_dim == 256 && key_cache.dim(3)? == 272;
+    let cache_width = if q8 { 272 } else { head_dim };
+    if q8
+        && (query.dtype() != DType::BF16
+            || num_heads != 8 * num_kv_heads
+            || [key_cache, value_cache].iter().any(|t| {
+                !t.is_contiguous()
+                    || !query.device().same_device(t.device())
+                    || t.layout().start_offset() % 4 != 0
+            })
+            || k_scales.is_some()
+            || v_scales.is_some())
+    {
+        candle_core::bail!("Qwen4 Q8_0 requires BF16 queries and eight query heads per KV head");
+    }
     if key_cache.dim(0)? != value_cache.dim(0)?
         || key_cache.dim(1)? != value_cache.dim(1)?
         || key_cache.dim(2)? != num_kv_heads
         || value_cache.dim(2)? != num_kv_heads
-        || key_cache.dim(3)? != head_dim
-        || value_cache.dim(3)? != head_dim
+        || key_cache.dim(3)? != cache_width
+        || value_cache.dim(3)? != cache_width
         || num_heads % num_kv_heads != 0
     {
         candle_core::bail!("QSA sparse attention KV cache shape mismatch");
@@ -1388,6 +1588,7 @@ pub fn qsa_sparse_attention(
         DType::BF16 => 0,
         DType::F16 => 1,
         DType::F32 => 2,
+        DType::U8 if q8 => 4,
         DType::U8 | DType::F8E4M3 => 3,
         other => candle_core::bail!("QSA sparse attention unsupported KV cache dtype {other:?}"),
     };
@@ -1663,6 +1864,61 @@ pub fn qsa_sparse_attention(
     candle_core::bail!("Qwen4 QSA sparse attention requires cuda feature")
 }
 
+/// Fused PLE gate for 2048-wide Qwen4 hyper-connection groups.
+#[cfg(feature = "cuda")]
+pub fn try_ple_gate(
+    key: &Tensor,
+    value: &Tensor,
+    query: &Tensor,
+    norms: [&Tensor; 3],
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, groups, width) = query.dims3()?;
+    let device = query.device();
+    let dtype = query.dtype();
+    if !matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+        || !device.is_cuda()
+        || width != 2048
+        || tokens == 0
+        || groups == 0
+        || tokens > i32::MAX as usize / groups
+        || key.dims() != query.dims()
+        || value.dims() != [tokens, width]
+        || norms.iter().any(|w| w.dims() != [groups, width])
+        || [key, value, query]
+            .into_iter()
+            .chain(norms)
+            .any(|x| x.dtype() != dtype || !x.is_contiguous() || !device.same_device(x.device()))
+    {
+        return Ok(None);
+    }
+    let shape = (tokens, groups * width);
+    // One block fills all 2048 channels of a token and group.
+    let gated = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let conv = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let status = unsafe {
+        crate::kernels::ffi::qwen4_ple_gate(
+            get_cuda_ptr(key)?,
+            get_cuda_ptr(value)?,
+            get_cuda_ptr(query)?,
+            get_cuda_ptr(norms[0])?,
+            get_cuda_ptr(norms[1])?,
+            get_cuda_ptr(norms[2])?,
+            get_cuda_ptr_mut(&gated)?,
+            get_cuda_ptr_mut(&conv)?,
+            (tokens * groups) as i32,
+            groups as i32,
+            eps,
+            dtype_code(dtype)?,
+            get_cuda_stream(device)?,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("qwen4_ple_gate CUDA error: {status}");
+    }
+    Ok(Some((gated, conv)))
+}
+
 /// Graph-safe single-token update for the Qwen4 PLE dilated causal conv.
 /// `conv_state` is [capacity, (kernel_size - 1) * dilation, channels].
 #[cfg(feature = "cuda")]
@@ -1841,6 +2097,61 @@ fn sparse_gqa_skips_masked_groups_and_includes_tail() -> candle_core::Result<()>
 
 #[cfg(all(test, feature = "cuda"))]
 #[test]
+fn sparse_gqa_bf16_matches_scaled_reference() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let random = |shape| Tensor::rand(-1f32, 1., shape, &dev)?.to_dtype(DType::BF16);
+    let k = random((8, 16, 2, 256))?;
+    let v = random((8, 16, 2, 256))?;
+    let pages = Tensor::new(&[[4u32, 2, 6, 0], [7, 5, 3, 1]], &dev)?;
+    let lens = Tensor::new(&[64u32, 64], &dev)?;
+    let offsets = Tensor::new(&[0u32, 64, 128], &dev)?;
+    let ones = Tensor::ones(2, DType::F32, &dev)?;
+    for prefill in [true, false] {
+        let positions: Vec<u32> = if prefill {
+            (0..64).chain(0..64).collect()
+        } else {
+            vec![62, 63]
+        };
+        let rows = positions.len();
+        let pos = Tensor::from_vec(positions, rows, &dev)?;
+        let q = Tensor::rand(-1f32, 1., (rows, 16, 256), &dev)?.to_dtype(DType::BF16)?;
+        let groups =
+            Tensor::new(&[[0u32, 1, 2, 3, 4, u32::MAX, 6, 7, 8, 9]], &dev)?.repeat((rows, 1))?;
+        // Explicit unit scales select the original FP32 tiled reduction.
+        let run = |scale| {
+            qsa_sparse_attention(
+                &q,
+                &k,
+                &v,
+                &groups,
+                &pos,
+                &pages,
+                &lens,
+                prefill.then_some(&offsets),
+                scale,
+                scale,
+                None,
+                None,
+                2,
+                4,
+                0.0625,
+                prefill,
+            )?
+            .to_dtype(DType::F32)
+        };
+        let reference = run(Some(&ones))?;
+        let error = (run(None)? - &reference)?.abs()?;
+        let excess = (error - (reference.abs()? * 0.01)?)?;
+        assert!(excess.max_all()?.to_scalar::<f32>()? < 0.0001);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
 fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
     let dev = Device::new_cuda(0)?;
     let sm = crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0);
@@ -1853,7 +2164,18 @@ fn grouped_hc_matches_candle_read_and_write() -> Result<()> {
         let norm = Tensor::rand(-0.25f32, 0.25, width, &dev)?.to_dtype(dtype)?;
         let down = Tensor::rand(-0.01f32, 0.01, (rank + hc, width), &dev)?.to_dtype(dtype)?;
         let up = Tensor::rand(-0.1f32, 0.1, (width, rank), &dev)?.to_dtype(dtype)?;
-        for (tokens, combine) in [(1, true), (1, false), (9, true), (3, false)] {
+        for (tokens, combine) in [
+            (1, true),
+            (1, false),
+            (2, true),
+            (3, false),
+            (4, true),
+            (5, false),
+            (6, true),
+            (7, false),
+            (8, true),
+            (9, true),
+        ] {
             let x = Tensor::rand(-2f32, 2., (tokens, width), &dev)?.to_dtype(dtype)?;
             let packed = down.narrow(0, 0, if combine { rank + hc } else { rank })?;
             let (mixed, gates) = hc_read_grouped(&x, &norm, &packed, &up, hc, 1e-6)?;
@@ -1906,11 +2228,12 @@ pub fn try_shared_decode(
     router: &Tensor,
 ) -> Result<Option<Tensor>> {
     let device = x.device();
-    let [1, hidden] = *x.dims() else {
+    let [rows, hidden] = *x.dims() else {
         return Ok(None);
     };
     let intermediate = gate.dim(0)?;
-    if !device.is_cuda()
+    if !(1..=8).contains(&rows)
+        || !device.is_cuda()
         || [hidden, intermediate]
             .iter()
             .any(|&n| n == 0 || n % 8 != 0 || n > i32::MAX as usize / 2)
@@ -1928,9 +2251,9 @@ pub fn try_shared_decode(
         return Ok(None);
     }
     let stream = get_cuda_stream(device)?;
-    // Both kernels fully initialize their output before any consumer runs.
-    let mid = unsafe { Tensor::empty_(intermediate + 1, DType::BF16, device) }?;
-    let out = unsafe { Tensor::empty_((1, hidden), DType::BF16, device) }?;
+    // Reserve one scalar gate and pad each row for 16-byte vector loads.
+    let mid = unsafe { Tensor::empty_((rows, intermediate + 8), DType::BF16, device) }?;
+    let out = unsafe { Tensor::empty_((rows, hidden), DType::BF16, device) }?;
     let rc = unsafe {
         crate::kernels::ffi::qwen4_shared_decode(
             get_cuda_ptr(x)?,
@@ -1942,6 +2265,7 @@ pub fn try_shared_decode(
             get_cuda_ptr_mut(&out)?,
             hidden as i32,
             intermediate as i32,
+            rows as i32,
             stream,
         )
     };
@@ -1970,17 +2294,21 @@ fn shared_decode_matches_bf16_mlp() -> Result<()> {
         let up = weight(n, h)?;
         let down = weight(h, n)?;
         let router = weight(1, h)?;
-        let x = Tensor::rand(-1f32, 1., (1, h), &dev)?.to_dtype(DType::BF16)?;
-        let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
-        let y = mid
-            .matmul(&down.t()?)?
-            .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
-        let out = try_shared_decode(&x, &gate, &up, &down, &router)?.unwrap();
-        let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
-        assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
-        assert!(try_shared_decode(&x, &gate, &up, &gate, &router)?.is_none());
-        assert!(try_shared_decode(&x.repeat((2, 1))?, &gate, &up, &down, &router)?.is_none());
-        assert!(try_shared_decode(&x.to_dtype(DType::F16)?, &gate, &up, &down, &router)?.is_none());
+        for rows in [1, 3, 5, 8] {
+            let x = Tensor::rand(-1f32, 1., (rows, h), &dev)?.to_dtype(DType::BF16)?;
+            let mid = (candle_nn::ops::silu(&x.matmul(&gate.t()?)?)? * x.matmul(&up.t()?)?)?;
+            let y = mid
+                .matmul(&down.t()?)?
+                .broadcast_mul(&candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?)?;
+            let out = try_shared_decode(&x, &gate, &up, &down, &router)?.unwrap();
+            let err = (out.to_dtype(DType::F32)? - y.to_dtype(DType::F32)?)?;
+            assert!(err.abs()?.max_all()?.to_scalar::<f32>()? < 0.01);
+            assert!(try_shared_decode(&x, &gate, &up, &gate, &router)?.is_none());
+            assert!(try_shared_decode(&x.repeat((9, 1))?, &gate, &up, &down, &router)?.is_none());
+            assert!(
+                try_shared_decode(&x.to_dtype(DType::F16)?, &gate, &up, &down, &router)?.is_none()
+            );
+        }
     }
     Ok(())
 }
@@ -1989,17 +2317,18 @@ fn shared_decode_matches_bf16_mlp() -> Result<()> {
 #[test]
 fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    let (rows, n_heads, head_dim, groups, compress_ratio) = (17usize, 4usize, 128usize, 600usize, 4usize);
+    let (rows, n_heads, head_dim, groups, compress_ratio) =
+        (17usize, 4usize, 128usize, 600usize, 4usize);
     let q = Tensor::rand(-1.0f32, 1.0, (rows, n_heads, head_dim), &dev)?;
     let k = Tensor::rand(-1.0f32, 1.0, (groups, head_dim), &dev)?;
     // Cover rows with negative positions, fewer visible groups than topk,
     // exact topk visibility, partial chunks, and full visibility.
     let pos_vec: Vec<i64> = (0..rows)
         .map(|i| match i {
-            0 => -2,              // negative position -> 0 visible groups
-            1 => 7,               // 2 visible groups (< topk)
-            2 => 63,              // 16 visible groups
-            3 => 259,             // 65 visible groups
+            0 => -2,  // negative position -> 0 visible groups
+            1 => 7,   // 2 visible groups (< topk)
+            2 => 63,  // 16 visible groups
+            3 => 259, // 65 visible groups
             _ => ((i * 150 + 50).min(groups * compress_ratio - 1)) as i64,
         })
         .collect();
@@ -2017,7 +2346,10 @@ fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
 
     // Test both topk=16 (bitonic/small-k selector) and topk=64 (radix selector),
     // with tail chunks both > topk and < topk.
-    for (topk, tile_ks) in [(16usize, [192usize, 196usize]), (64usize, [192usize, 190usize])] {
+    for (topk, tile_ks) in [
+        (16usize, [192usize, 196usize]),
+        (64usize, [192usize, 190usize]),
+    ] {
         let expected = qsa_select_topk(&dense_scores, topk)?.to_vec2::<u32>()?;
         for tile_k in tile_ks {
             let running_scores = Tensor::zeros((rows, topk), DType::F32, &dev)?;
@@ -2060,5 +2392,630 @@ fn qsa_tiled_fused_scoring_and_merge_matches_dense_topk() -> Result<()> {
             assert_eq!(actual, expected, "mismatch for topk={topk} tile_k={tile_k}");
         }
     }
+    Ok(())
+}
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn gguf_verify_experts_match_indexed() -> Result<()> {
+    use crate::moe::moe_gemm_gguf;
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::Module;
+    use GgmlDType::{Q4K, Q5K, Q6K};
+    let dev = Device::new_cuda(0)?;
+    let weights = |ty, n, k| {
+        let w = Tensor::rand(-0.1f32, 0.1, (8, n, k), &dev)?;
+        QTensor::quantize_on_device(&w, ty, &dev)
+    };
+    for (gu, dn) in [(Q4K, Q6K), (Q5K, Q5K)] {
+        let gate = weights(gu, 512, 2048)?;
+        let up = weights(gu, 512, 2048)?;
+        let down = weights(dn, 2048, 512)?;
+        for t in [2, 3, 5, 8] {
+            let x = Tensor::rand(-1f32, 1., (t, 2048), &dev)?;
+            let ids = Tensor::from_vec(
+                (0..t * 8).map(|i| ((i * 5 + i / 8) % 8) as u32).collect(),
+                (t, 8),
+                &dev,
+            )?;
+            let scores = Tensor::rand(0.02f32, 0.4, (t, 8), &dev)?;
+            let rows = Tensor::arange(0u32, (8 * t) as u32, &dev)?;
+            let run =
+                |x, w, scales| moe_gemm_gguf(x, w, scales, &rows, &ids, 8, false, DType::BF16);
+            let g = run(&x, &gate, &None)?;
+            let u = run(&x, &up, &None)?;
+            let mid = (u * candle_nn::Activation::Silu.forward(&g)?)?;
+            let expected = run(&mid, &down, &Some(scores.clone()))?;
+            let actual = try_gguf_experts(&x, &gate, &up, &down, &ids, &scores)?.unwrap();
+            let err = (actual - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert_eq!(err, 0., "{gu:?} {dn:?} t={t}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn gguf_router_logits_and_inputs() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let gate = Tensor::rand(-0.1f32, 0.1, (256, 2048), &dev)?;
+    for n in [1, 3, 5, 8] {
+        let x = Tensor::rand(-1f32, 1., (n, 2048), &dev)?.to_dtype(DType::BF16)?;
+        let (input, logits) = try_gguf_router(&x, &gate)?.unwrap();
+        let expected = x.to_dtype(DType::F32)?;
+        assert_eq!(input.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        let err = (logits - expected.matmul(&gate.t()?)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(err < 1e-4, "router max error {err}");
+        assert!(try_gguf_router(&input, &gate)?.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn qsa_top512_preserves_ties_and_padding() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for capacity in [4096, 8145, 16384, 16400] {
+        let scores: Vec<f32> = (0..capacity).map(|i| ((i * 173) % 47) as f32).collect();
+        let visible = [0, 1, 17, 511, 512, 513, 1024, capacity];
+        let pos = Tensor::new(&visible.map(|v| (v * 4) as i64 - 1), &dev)?;
+        let x = Tensor::from_slice(&scores, (1, capacity), &dev)?.repeat((visible.len(), 1))?;
+        let y = qsa_select_topk_positions(&x, 512, &pos, 4)?.to_vec2::<u32>()?;
+        for (n, row) in visible.into_iter().zip(y) {
+            let mut ids = (0..n as u32).collect::<Vec<_>>();
+            ids.sort_by_key(|&i| -(scores[i as usize] as i32));
+            ids.resize(512, i32::MAX as u32);
+            assert_eq!(row, ids);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "flash"))]
+#[test]
+fn qsa_q8_matches_unpacking_physical_pages() -> Result<()> {
+    use half::f16;
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let shape = (2, 32, 1, 272);
+    let k = Tensor::rand(-1f32, 1., (64, 1, 256), &dev)?.to_dtype(DType::BF16)?;
+    let v = Tensor::rand(-1f32, 1., (64, 1, 256), &dev)?.to_dtype(DType::BF16)?;
+    let kc = Tensor::zeros(shape, DType::U8, &dev)?;
+    let vc = kc.zeros_like()?;
+    let slots = Tensor::from_vec((0..64i64).map(|i| i ^ 32).collect(), 64, &dev)?;
+    crate::q8_cache::store(&k, &v, &kc, &vc, &slots)?;
+    let unpack = |data: &Tensor, input: &Tensor| -> Result<Tensor> {
+        let bytes = data.flatten_all()?.to_vec1::<u8>()?;
+        let src = input
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut out = Vec::new();
+        for (i, block) in bytes.chunks_exact(34).enumerate() {
+            let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+            for &code in &block[2..] {
+                let value = (code as i8) as f32 * scale;
+                assert!(
+                    (value - src[out.len() ^ (32 * 256)]).abs() < 0.0045,
+                    "block {i}"
+                );
+                out.push(value);
+            }
+        }
+        Tensor::from_vec(out, (2, 32, 1, 256), &dev)?.to_dtype(DType::BF16)
+    };
+    let kr = unpack(&kc, &k)?;
+    let vr = unpack(&vc, &v)?;
+    let pages = Tensor::new(&[[1u32, 0]], &dev)?;
+    let lens = Tensor::new(&[63u32], &dev)?;
+    for prefill in [true, false] {
+        let n = if prefill { 63 } else { 1 };
+        let q = Tensor::rand(-1f32, 1., (n, 8, 256), &dev)?.to_dtype(DType::BF16)?;
+        let pos = Tensor::arange(63 - n as u32, 63u32, &dev)?;
+        let cu = Tensor::new(&[0u32, n as u32], &dev)?;
+        let groups = Tensor::arange(0u32, 16, &dev)?
+            .reshape((1, 16))?
+            .repeat((n, 1))?;
+        let run = |keys, values| {
+            qsa_sparse_attention(
+                &q,
+                keys,
+                values,
+                &groups,
+                &pos,
+                &pages,
+                &lens,
+                prefill.then_some(&cu),
+                None,
+                None,
+                None,
+                None,
+                1,
+                4,
+                0.0625,
+                prefill,
+            )
+        };
+        let err = (run(&kc, &vc)?.to_dtype(DType::F32)? - run(&kr, &vr)?.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(err <= 0.004, "Q8_0 unpack max error {err}");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn ple_gate_matches_model_rounding() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
+    let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
+    for dtype in [DType::BF16, DType::F16, DType::F32] {
+        let (tokens, groups, h) = (128, 4, 2048);
+        let random = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &dev)?.to_dtype(dtype);
+        let key = random(&[tokens, groups, h])?;
+        let query = random(&[tokens, groups, h])?;
+        let value = random(&[tokens, h])?;
+        let wk = random(&[groups, h])?;
+        let wq = random(&[groups, h])?;
+        let wc = random(&[groups, h])?;
+        let eps = 1e-6;
+        let norm = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
+            let x = x.to_dtype(DType::F32)?;
+            let var = x.sqr()?.mean_keepdim(2)?;
+            x.broadcast_div(&(var + eps)?.sqrt()?)?
+                .broadcast_mul(&(w.to_dtype(DType::F32)? + 1.)?)?
+                .to_dtype(dtype)
+        };
+        let kn = norm(&key, &wk)?.to_dtype(DType::F32)?;
+        let qn = norm(&query, &wq)?.to_dtype(DType::F32)?;
+        let dot = (kn * qn)?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?
+            .sum_keepdim(2)?
+            .to_dtype(dtype)?;
+        let d = (dot.to_dtype(DType::F32)? / (h as f64).sqrt())?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?;
+        let zeros = d.zeros_like()?;
+        let sign = (d.gt(&zeros)?.to_dtype(DType::F32)? - d.lt(&zeros)?.to_dtype(DType::F32)?)?;
+        let mag = d.abs()?.maximum(1e-6f64)?.sqrt()?.to_dtype(dtype)?;
+        let g = candle_nn::ops::sigmoid(&(sign * mag.to_dtype(DType::F32)?)?)?.to_dtype(dtype)?;
+        let gated = g
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&value.unsqueeze(1)?.to_dtype(DType::F32)?)?
+            .to_dtype(dtype)?;
+        let conv = norm(&gated, &wc)?;
+        let (got, got_conv) =
+            try_ple_gate(&key, &value, &query, [&wk, &wq, &wc], eps as f32)?.unwrap();
+        for (label, actual, expected) in [("gated", got, gated), ("conv", got_conv, conv)] {
+            let diff = (actual.to_dtype(DType::F32)?
+                - expected.flatten_from(1)?.to_dtype(DType::F32)?)?
+            .abs()?;
+            let max = diff.max_all()?.to_scalar::<f32>()?;
+            let mean = diff.mean_all()?.to_scalar::<f32>()?;
+            assert_eq!(max, 0., "{dtype:?} {label} max {max} mean {mean}");
+        }
+    }
+    Ok(())
+}
+/// Score the BF16 query and compressed key tiles directly, retaining FP32
+/// accumulation and output for the selector. Neither input is requantized.
+#[cfg(feature = "cuda")]
+pub fn qsa_prefill_dots(q: &Tensor, k: &Tensor) -> Result<Tensor> {
+    use candle_core::cuda_backend::{
+        cudarc::cublas::{self, sys, CudaBlas},
+        WrapErr,
+    };
+    use std::cell::RefCell;
+    let (m, d) = q.dims2()?;
+    let (n, kd) = k.dims2()?;
+    if d != kd || !q.device().same_device(k.device()) {
+        candle_core::bail!("QSA score tile dimension or device mismatch");
+    }
+    let dev = q.device().as_cuda_device()?;
+    if d != 128
+        || m == 0
+        || n == 0
+        || m.max(n) > i32::MAX as usize
+        || [q, k]
+            .iter()
+            .any(|t| t.dtype() != DType::BF16 || !t.is_contiguous())
+        || crate::cuda_utils::sm_version(dev).unwrap_or(0) < 80
+    {
+        return q
+            .to_dtype(DType::F32)?
+            .matmul(&k.to_dtype(DType::F32)?.t()?);
+    }
+    thread_local! {
+        static BLAS: RefCell<Option<(candle_core::cuda_backend::DeviceId, CudaBlas)>> = const {RefCell::new(None)};
+    }
+    // GEMM writes the full output tile with beta=0.
+    let out = unsafe { Tensor::empty_((m, n), DType::F32, q.device())? };
+    BLAS.with(|slot| -> Result<()> {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|v| v.0) != Some(dev.id()) {
+            *slot = Some((dev.id(), CudaBlas::new(dev.cuda_device()).w()?));
+        }
+        let blas = &slot.as_ref().unwrap().1;
+        unsafe {
+            cublas::result::gemm_ex(
+                *blas.handle(),
+                sys::cublasOperation_t::CUBLAS_OP_T,
+                sys::cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                d as i32,
+                &1f32 as *const f32 as *const _,
+                get_cuda_ptr(k)?,
+                sys::cudaDataType_t::CUDA_R_16BF,
+                d as i32,
+                get_cuda_ptr(q)?,
+                sys::cudaDataType_t::CUDA_R_16BF,
+                d as i32,
+                &0f32 as *const f32 as *const _,
+                get_cuda_ptr_mut(&out)?,
+                sys::cudaDataType_t::CUDA_R_32F,
+                n as i32,
+                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        }
+        .w()
+    })?;
+    Ok(out)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn qsa_prefill_scores_keep_fp32_output() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let q = Tensor::randn(0f32, 0.3, (129, 128), &dev)?
+        .to_dtype(DType::BF16)?
+        .narrow(0, 1, 128)?;
+    let k = Tensor::randn(0f32, 0.3, (1129, 128), &dev)?.to_dtype(DType::BF16)?;
+    let got = qsa_prefill_dots(&q, &k)?;
+    let reference = q
+        .to_dtype(DType::F32)?
+        .matmul(&k.to_dtype(DType::F32)?.t()?)?;
+    assert_eq!(got.dtype(), DType::F32);
+    let err = (got - reference)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(err < 2e-5, "QSA FP32 score error {err}");
+    Ok(())
+}
+
+/// Prepare an FP32 router input or apply one BF16 shared-expert scale per row.
+#[cfg(feature = "cuda")]
+pub fn try_prefill_row(x: &Tensor, gate: Option<&Tensor>) -> Result<Option<Tensor>> {
+    let Ok((rows, 2048)) = x.dims2() else {
+        return Ok(None);
+    };
+    let dev = x.device();
+    if !(128..=1 << 20).contains(&rows)
+        || !dev.is_cuda()
+        || x.dtype() != DType::BF16
+        || !x.is_contiguous()
+        || x.layout().start_offset() % 8 != 0
+    {
+        return Ok(None);
+    }
+    let (scale, dtype) = if let Some(g) = gate {
+        if g.dims() != [rows, 1]
+            || g.dtype() != DType::BF16
+            || !g.is_contiguous()
+            || !dev.same_device(g.device())
+        {
+            return Ok(None);
+        }
+        (get_cuda_ptr(g)?, DType::BF16)
+    } else {
+        (std::ptr::null(), DType::F32)
+    };
+    // Each thread writes eight adjacent channels of its row.
+    let out = unsafe { Tensor::empty_((rows, 2048), dtype, dev)? };
+    let rc = unsafe {
+        crate::kernels::ffi::qwen4_prefill_row(
+            get_cuda_ptr(x)?,
+            scale,
+            get_cuda_ptr_mut(&out)?,
+            rows as i32,
+            get_cuda_stream(dev)?,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("Qwen4 prefill row operation failed: {rc}");
+    }
+    Ok(Some(out))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn prefill_row_matches_cast_and_shared_scale() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let x = Tensor::randn(0f32, 1., (258, 2048), &dev)?
+        .to_dtype(DType::BF16)?
+        .narrow(0, 1, 257)?;
+    let g = Tensor::rand(0f32, 1., (258, 1), &dev)?
+        .to_dtype(DType::BF16)?
+        .narrow(0, 1, 257)?;
+    for (scale, reference) in [
+        (None, x.to_dtype(DType::F32)?),
+        (Some(&g), x.broadcast_mul(&g)?),
+    ] {
+        let out = try_prefill_row(&x, scale)?.unwrap();
+        assert_eq!(
+            (out - reference)?
+                .to_dtype(DType::F32)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?,
+            0.
+        );
+    }
+    Ok(())
+}
+
+/// Apply a dilated depthwise convolution and SiLU to a sequence preceded
+/// by its history. The caller decides which rows to commit after verification.
+#[cfg(feature = "cuda")]
+pub fn try_ple_short_conv(
+    input: &Tensor,
+    weight: &Tensor,
+    rows: usize,
+    dilation: usize,
+) -> Result<Option<Tensor>> {
+    let dev = input.device();
+    let Ok((width, taps)) = weight.dims2() else {
+        return Ok(None);
+    };
+    let dtype = input.dtype();
+    if !dev.is_cuda()
+        || !matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+        || [rows, width, taps, dilation]
+            .iter()
+            .any(|&s| s == 0 || s > i32::MAX as usize)
+        || rows.saturating_mul(width).div_ceil(256) > i32::MAX as usize
+        || input.dims() != [rows + (taps - 1) * dilation, width]
+        || !input.is_contiguous()
+        || weight.dtype() != DType::F32
+        || !weight.is_contiguous()
+        || (taps == 4 && weight.layout().start_offset() % 4 != 0)
+        || !dev.same_device(weight.device())
+    {
+        return Ok(None);
+    }
+    // Each thread writes one channel of one output row.
+    let y = unsafe { Tensor::empty_((rows, width), dtype, dev)? };
+    let rc = unsafe {
+        crate::kernels::ffi::qwen4_ple_short_conv(
+            get_cuda_ptr(input)?,
+            get_cuda_ptr(weight)?,
+            get_cuda_ptr_mut(&y)?,
+            rows as i32,
+            width as i32,
+            taps as i32,
+            dilation as i32,
+            dtype_code(dtype)?,
+            get_cuda_stream(dev)?,
+        )
+    };
+    if rc != 0 {
+        candle_core::bail!("PLE convolution failed: {rc}");
+    }
+    Ok(Some(y))
+}
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn ple_short_conv_matches_separate_taps() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
+    let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
+    for dtype in [DType::BF16, DType::F16, DType::F32] {
+        for (n, d, h, k) in [
+            (2, 1, 8192, 4),
+            (8, 3, 8192, 4),
+            (257, 3, 8192, 4),
+            (19, 2, 513, 3),
+        ] {
+            let w = Tensor::randn(0f32, 0.5, (h, k), &dev)?;
+            let len = n + (k - 1) * d;
+            let x = Tensor::randn(0f32, 1., (len + 1, h), &dev)?
+                .to_dtype(dtype)?
+                .narrow(0, 1, len)?;
+            let y = try_ple_short_conv(&x, &w, n, d)?.unwrap();
+            let x = x.to_dtype(DType::F32)?;
+            let tap = |i| {
+                x.narrow(0, i * d, n)?
+                    .broadcast_mul(&w.narrow(1, i, 1)?.reshape(h)?)
+            };
+            let mut acc = tap(0)?;
+            for i in 1..k {
+                acc = (acc + tap(i)?)?;
+            }
+            let z = acc.to_dtype(dtype)?.to_dtype(DType::F32)?;
+            let reference = (&z * candle_nn::ops::sigmoid(&z)?)?.to_dtype(dtype)?;
+            assert_eq!(
+                (y - reference)?
+                    .to_dtype(DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?,
+                0.,
+                "{dtype:?} {n} rows"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn qsa_verify_split_merge_matches_generic() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    if crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    // 512 groups of four plus the trailing tokens give 65 splits. Padding
+    // the group list to 520 selects the generic merge with one empty split.
+    let q = Tensor::rand(-1f32, 1., (3, 8, 256), &dev)?.to_dtype(DType::BF16)?;
+    let k = Tensor::rand(-1f32, 1., (33, 64, 1, 256), &dev)?.to_dtype(DType::BF16)?;
+    let v = Tensor::rand(-1f32, 1., k.shape(), &dev)?.to_dtype(DType::BF16)?;
+    let pages = Tensor::arange(0u32, 33, &dev)?
+        .reshape((1, 33))?
+        .repeat((3, 1))?;
+    let lens = Tensor::new(&[1u32, 128, 2051], &dev)?;
+    let pos = Tensor::new(&[0u32, 127, 2050], &dev)?;
+    let run = |topk: u32| {
+        let groups = Tensor::arange(0u32, topk, &dev)?
+            .reshape((1, topk as usize))?
+            .repeat((3, 1))?;
+        qsa_sparse_attention(
+            &q, &k, &v, &groups, &pos, &pages, &lens, None, None, None, None, None, 1, 4, 0.0625,
+            false,
+        )?
+        .to_dtype(DType::F32)
+    };
+    let error = (run(512)? - run(520)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert_eq!(error, 0.0);
+    Ok(())
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
+    let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
+    let dim = 128;
+    let weights = Tensor::ones(dim, DType::F32, &dev)?;
+    let cos = Tensor::ones((32, dim / 2), DType::F32, &dev)?;
+    let sin = cos.zeros_like()?;
+    let slots = Tensor::new(&[1i64], &dev)?;
+    let history = Tensor::zeros((9, dim), DType::F32, &dev)?;
+    for width in [8usize, 5, 2] {
+        let cu = Tensor::new(&[0u32, width as u32], &dev)?;
+        let input = Tensor::rand(-1f32, 1., (width, 5 * dim), &dev)?;
+        for start in 8..12i64 {
+            let positions = Tensor::arange(start, start + width as i64, &dev)?;
+            let initial = Tensor::rand(-1f32, 1., (2, dim), &dev)?;
+            // Metal storage clones alias. Replay each prefix from independent state.
+            let accum = initial.force_contiguous()?;
+            let saved = history.narrow(0, 0, width + 1)?;
+            let (queries, groups) = qsa_prepare_packed_with_history(
+                &input,
+                &weights,
+                &weights,
+                &cos,
+                &sin,
+                &positions,
+                Some(&cu),
+                &slots,
+                &accum,
+                4,
+                1,
+                4,
+                1e-6,
+                false,
+                Some(&saved),
+            )?;
+            for keep in 1..=width {
+                let reference = initial.force_contiguous()?;
+                let (q, g) = qsa_prepare_packed(
+                    &input.narrow(0, 0, keep)?,
+                    &weights,
+                    &weights,
+                    &cos,
+                    &sin,
+                    &positions.narrow(0, 0, keep)?,
+                    Some(&Tensor::new(&[0u32, keep as u32], &dev)?),
+                    &slots,
+                    &reference,
+                    4,
+                    1,
+                    4,
+                    1e-6,
+                    false,
+                )?;
+                let expected = reference.get(1)?.to_vec1::<f32>()?;
+                assert_eq!(saved.get(keep)?.to_vec1::<f32>()?, expected);
+                if keep == width {
+                    assert_eq!(accum.to_vec2::<f32>()?, reference.to_vec2::<f32>()?);
+                    assert_eq!(queries.to_vec3::<f32>()?, q.to_vec3::<f32>()?);
+                    assert_eq!(groups.to_vec2::<f32>()?, g.to_vec2::<f32>()?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn qsa_verify_history_separates_sequences_and_pools_key_heads() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    let dev = candle_core::Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = candle_core::Device::new_metal(0)?;
+    let dim = 128;
+    let w = Tensor::ones(dim, candle_core::DType::F32, &dev)?;
+    let cos = Tensor::ones((32, dim / 2), candle_core::DType::F32, &dev)?;
+    let pos = Tensor::new(&[2i64, 3, 4, 8, 9], &dev)?;
+    let offsets = Tensor::new(&[0u32, 3, 5], &dev)?;
+    let slots = Tensor::new(&[1i64, 0], &dev)?;
+    let pending = Tensor::full(30f32, (2, dim), &dev)?.contiguous()?;
+    let input = Tensor::from_vec(
+        (0..5)
+            .flat_map(|r| {
+                [1f32, 1., r as f32, r as f32 + 2.]
+                    .into_iter()
+                    .flat_map(|v| std::iter::repeat_n(v, dim))
+            })
+            .collect(),
+        (5, 4 * dim),
+        &dev,
+    )?;
+    let saved = Tensor::zeros((7, dim), candle_core::DType::F32, &dev)?;
+    qsa_prepare_packed_with_history(
+        &input,
+        &w,
+        &w,
+        &cos,
+        &cos.zeros_like()?,
+        &pos,
+        Some(&offsets),
+        &slots,
+        &pending,
+        2,
+        2,
+        4,
+        1e-6,
+        false,
+        Some(&saved),
+    )?;
+    for (row, value) in saved
+        .to_vec2::<f32>()?
+        .iter()
+        .zip([30., 31., 0., 3., 0., 4., 9.])
+    {
+        assert_eq!(row, &vec![value; dim]);
+    }
+    assert_eq!(
+        pending.to_vec2::<f32>()?,
+        vec![vec![9.; dim], vec![3.; dim]]
+    );
     Ok(())
 }

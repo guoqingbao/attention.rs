@@ -184,7 +184,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(
   2) This implementation assumes k is small, but will work for any k.
 */
 
-template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM, typename IndType>
+template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM, typename IndType, bool NormalizeEight = false>
 __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     void topkGatingSoftmax(const float* input, const bool* finished, float* output, const int num_rows, IndType* indices,
         int* source_rows, const int k, const int start_expert, const int end_expert)
@@ -310,6 +310,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     int start_col = first_elt_read_by_thread;
     static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
 
+    float selected = 0.f, selected_sum = 0.f;
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         // First, each thread does the local argmax
@@ -351,7 +352,15 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         }
 
         // Write the max for this k iteration to global memory.
-        if (thread_group_idx == 0)
+        if constexpr (NormalizeEight) {
+            // Every lane has the winning probability. Keep the same serial
+            // sum and FP32 divide as the separate eight-route normalization.
+            if (thread_group_idx == k_idx) {
+                selected = max_val;
+                indices[k * thread_row + k_idx] = expert;
+            }
+            selected_sum += max_val;
+        } else if (thread_group_idx == 0)
         {
             // Add a guard to ignore experts not included by this node
             const bool node_uses_expert = expert >= start_expert && expert < end_expert;
@@ -380,6 +389,11 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
             }
         }
     }
+    if constexpr (NormalizeEight) {
+        if (thread_group_idx < 8)
+            output[8 * thread_row + thread_group_idx] = selected / selected_sum;
+    }
+
 }
 
 namespace detail
@@ -561,6 +575,64 @@ __global__ void topkSelectKernel(
     }
 }
 
+// A DFlash vocabulary shard fits in registers. Load it once, then
+// invalidate each winner locally. The second pass merges the shards
+// with the same descending-score, ascending-index ordering.
+template <int ITEMS>
+__global__ void shard_top16(const float* scores, float* values, uint32_t* ids, int n) {
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    scores += size_t(blockIdx.x) * n;
+    __shared__ unsigned maxima[8], indices[8];
+    unsigned keys[ITEMS];
+    #pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int i = t + j * 256;
+        const float x = i < n ? scores[i] : -INFINITY;
+        const unsigned u = x == 0.f ? 0u : __float_as_uint(x);
+        // Ordered IEEE keys. Reserve zero for missing and removed entries.
+        keys[j] = i >= n || isnan(x) ? 0u : (u & 0x80000000u ? ~u : u ^ 0x80000000u);
+    }
+    for (int k = 0; k < 16; ++k) {
+        unsigned best = 0, index = 0xffffffffu;
+        #pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            if (keys[j] > best) {
+                best = keys[j];
+                index = t + j * 256;
+            }
+        }
+        #pragma unroll
+        for (int stage = 0; stage < 2; ++stage) {
+#if __CUDA_ARCH__ >= 800
+            const unsigned m = __reduce_max_sync(0xffffffff, best);
+            index = __reduce_min_sync(0xffffffff, best == m ? index : 0xffffffffu);
+            best = m;
+#else
+            #pragma unroll
+            for (int offset = 16; offset; offset /= 2) {
+                unsigned v = __shfl_xor_sync(0xffffffff, best, offset);
+                unsigned i = __shfl_xor_sync(0xffffffff, index, offset);
+                if (v > best || (v == best && i < index)) { best = v; index = i; }
+            }
+#endif
+            if (!stage) {
+                if (!lane) { maxima[warp] = best; indices[warp] = index; }
+                __syncthreads();
+                best = lane < 8 ? maxima[lane] : 0;
+                index = lane < 8 ? indices[lane] : 0xffffffffu;
+                __syncthreads();
+            }
+        }
+        if (t == 0) {
+            ids[blockIdx.x * 16 + k] = best ? index : 0;
+            values[blockIdx.x * 16 + k] = best ? scores[index] : -FLT_MAX;
+        }
+        #pragma unroll
+        for (int j = 0; j < ITEMS; ++j)
+            if (t + j * 256 == index) keys[j] = 0;
+    }
+}
+
 // Fused sigmoid + optional bias + topk + weight gather kernel.
 // Replaces 4 separate kernels: sigmoid, bias_add, topk_select, gather.
 // Computes sigmoid(logits), adds bias for expert selection, finds top-k,
@@ -636,6 +708,13 @@ extern "C" void topk_select(
     cudaStream_t stream)
 {
     constexpr int TPB = 256;
+    if (topk == 16 && num_experts >= 1024 && num_experts <= 4096) {
+        if (num_experts <= 2048)
+            vllm::moe::shard_top16<8><<<num_tokens, TPB, 0, stream>>>(scores, topk_weights, topk_indices, num_experts);
+        else
+            vllm::moe::shard_top16<16><<<num_tokens, TPB, 0, stream>>>(scores, topk_weights, topk_indices, num_experts);
+        return;
+    }
     vllm::moe::topkSelectKernel<TPB><<<num_tokens, TPB, 0, stream>>>(
         scores, topk_weights, topk_indices, num_experts, topk);
 }
@@ -686,4 +765,11 @@ extern "C" void topk_softmax(
     if (softmax_workspace != nullptr) {
         cudaFreeAsync(softmax_workspace, stream);
     }
+}
+
+extern "C" int normalized_top8_softmax(const float* logits, float* weights, uint32_t* ids,
+                                        int tokens, cudaStream_t stream) {
+    vllm::moe::topkGatingSoftmax<8, 256, 1, 16, 32, uint32_t, true>
+        <<<tokens, dim3(32, 1), 0, stream>>>(logits, nullptr, weights, tokens, ids, nullptr, 8, 0, 256);
+    return cudaGetLastError();
 }

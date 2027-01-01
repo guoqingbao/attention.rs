@@ -45,6 +45,8 @@ pub mod gdn;
 pub mod gguf_embedding;
 pub mod gguf_linear;
 #[cfg(feature = "cuda")]
+pub mod gguf_verify;
+#[cfg(feature = "cuda")]
 pub mod ihc;
 pub mod mamba_cache;
 pub mod mla;
@@ -60,6 +62,8 @@ pub mod swiglu;
 
 #[cfg(feature = "flash")]
 pub mod flash;
+#[cfg(feature = "flash")]
+mod q8_cache;
 
 #[cfg(feature = "metal-flash")]
 pub mod metal_flash;
@@ -655,19 +659,23 @@ impl PagedAttention {
                 .reshape(((), kv_heads, q_head_dim))?;
             let slot_mapping = input_metadata.slot_mapping.flatten_all()?;
 
-            let is_fp8_kv = self.k_scale.is_some();
-            if !is_fp8_kv {
-                self.maybe_update_kv_scales(&k, &v)?;
+            if q8_cache::is_packed(key_cache, head_dim) {
+                crate::q8_cache::store(&k, &v, key_cache, value_cache, &slot_mapping)?;
+            } else {
+                let is_fp8_kv = self.k_scale.is_some();
+                if !is_fp8_kv {
+                    self.maybe_update_kv_scales(&k, &v)?;
+                }
+                crate::flash::flash_reshape_and_cache(
+                    &k,
+                    &v,
+                    key_cache,
+                    value_cache,
+                    self.k_scale.as_ref(),
+                    self.v_scale.as_ref(),
+                    &slot_mapping,
+                )?;
             }
-            crate::flash::flash_reshape_and_cache(
-                &k,
-                &v,
-                key_cache,
-                value_cache,
-                self.k_scale.as_ref(),
-                self.v_scale.as_ref(),
-                &slot_mapping,
-            )?;
 
             // Turbo8 keeps the standard FP8 cache for prefill and QSA key
             // lookup, while decode consumes the compressed 4-bit values.
@@ -708,6 +716,15 @@ impl PagedAttention {
             let context_lens = input_metadata.context_lens.as_ref().ok_or_else(|| {
                 candle_core::Error::Msg("Qwen4 QSA requires context lengths".into())
             })?;
+            let expanded = if q8_cache::is_packed(key_cache, head_dim) {
+                q8_cache::expand(key_cache, value_cache, input_metadata, q.dtype())?
+            } else {
+                None
+            };
+            let (key_cache, value_cache, block_tables) = match &expanded {
+                Some((k, v, table)) => (k, v, table),
+                None => (key_cache, value_cache, block_tables),
+            };
             crate::qwen4::qsa_sparse_attention(
                 &q,
                 key_cache,
@@ -1072,6 +1089,38 @@ impl PagedAttention {
         input_metadata: &InputMetadata,
         softcapping: Option<f64>,
     ) -> Result<Tensor> {
+        #[cfg(feature = "flash")]
+        if let (Some(keys), Some(values)) = (&key_cache, &value_cache) {
+            if q8_cache::is_packed(keys, self.head_dim) {
+                let (q, k, v, _, _, _) = Self::packed_qkv(query, key, value)?;
+                q8_cache::store(
+                    &k,
+                    &v,
+                    keys,
+                    values,
+                    &input_metadata.slot_mapping.flatten_all()?,
+                )?;
+                if input_metadata.is_prefill && input_metadata.block_tables.is_none() {
+                    return self.sdp_prefill(
+                        query,
+                        key,
+                        value,
+                        attention_mask,
+                        input_metadata,
+                        softcapping,
+                    );
+                }
+                return q8_cache::attention(
+                    &q,
+                    keys,
+                    values,
+                    input_metadata,
+                    self.scale,
+                    softcapping.unwrap_or_default() as f32,
+                    self.sliding_window,
+                );
+            }
+        }
         // head_dim > 256: FlashAttn/FlashInfer don't support it.
         // TurboQuant: only native flash path supports turbo KV cache.
         // Both cases force use of native flash path below.
@@ -1155,6 +1204,33 @@ impl PagedAttention {
                     // FlashInfer's inclusive left distance counts only earlier keys.
                     let window_left = self.sliding_window.map(|n| n.saturating_sub(1) as i32);
                     if input_metadata.is_prefill {
+                        // All queries in a single speculative block share the page
+                        // table. Use each appended position as its causal upper bound.
+                        #[cfg(feature = "flash")]
+                        if input_metadata.is_mtp_verify
+                            && fm.indptr.elem_count() == 2
+                            && group_size == 16
+                            && head_size == 128
+                            && softcapping.unwrap_or_default() == 0.
+                        {
+                            if let (Some(k), Some(v), Some(pos)) = (
+                                key_cache.as_ref(),
+                                value_cache.as_ref(),
+                                fm.positions.as_ref(),
+                            ) {
+                                if let Some(out) = crate::flash::verify_gqa(
+                                    &query,
+                                    k,
+                                    v,
+                                    &fm.indices,
+                                    pos,
+                                    self.scale,
+                                    self.sliding_window,
+                                )? {
+                                    return Ok(out);
+                                }
+                            }
+                        }
                         let plan_info = fm.prefill_plan_info.as_ref().ok_or_else(|| {
                             candle_core::Error::msg(
                                 "flashinfer prefill requires prefill_plan_info (plan+run path)",

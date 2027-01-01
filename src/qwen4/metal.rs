@@ -90,7 +90,7 @@ fn offsets(cu: Option<&Tensor>, rows: usize, seqs: usize) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn qsa_prepare_packed(
+pub fn qsa_prepare_packed_with_history(
     x: &Tensor,
     qw: &Tensor,
     kw: &Tensor,
@@ -105,6 +105,7 @@ pub fn qsa_prepare_packed(
     ratio: usize,
     eps: f32,
     interleaved: bool,
+    history: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
     let (rows, width) = x.dims2()?;
     let dim = qw.dims1()?;
@@ -134,6 +135,17 @@ pub fn qsa_prepare_packed(
     {
         bail!("invalid Qwen4 packed projection, rotary tables or sequence state");
     }
+    if let Some(buffer) = history {
+        if cu.is_none()
+            || buffer.dims() != [rows + seqs, dim]
+            || buffer.dtype() != DType::F32
+            || !buffer.is_contiguous()
+            || !x.device().same_device(buffer.device())
+            || buffer.elem_count() > u32::MAX as usize
+        {
+            bail!("invalid Qwen4 verification prefix buffer");
+        }
+    }
     let p = [
         rows as u32,
         seqs as u32,
@@ -150,8 +162,9 @@ pub fn qsa_prepare_packed(
         ty(cos)?,
         eps.to_bits(),
     ];
-    let q = Tensor::zeros((rows, heads, dim), cos.dtype(), x.device())?;
-    let groups = Tensor::zeros((rows, dim), cos.dtype(), x.device())?;
+    // q4_prepare writes every query and group, including masked rows.
+    let q = unsafe { Tensor::empty_((rows, heads, dim), cos.dtype(), x.device())? };
+    let groups = unsafe { Tensor::empty_((rows, dim), cos.dtype(), x.device())? };
     dispatch(
         "q4_prepare",
         &p,
@@ -175,7 +188,7 @@ pub fn qsa_prepare_packed(
     dispatch(
         "q4_pending",
         &p,
-        &[Some(x), Some(pos), cu, Some(slots), Some(pending)],
+        &[Some(x), Some(pos), cu, Some(slots), Some(pending), history],
         seqs,
         1,
         128,
@@ -381,6 +394,159 @@ pub fn qsa_paged_groups_metal(
         selected.slice_set(&indices, 0, start)?;
     }
     Ok(Some(selected))
+}
+
+/// Gather local GGUF heads from Candle's F32 Q8_0 result, or split an
+/// already ordered projection. The order is built once by GgufQkvz::new.
+pub(crate) fn try_gdn_unpack(
+    qkvz: &Tensor,
+    ba: &Tensor,
+    value: usize,
+    order: Option<&Tensor>,
+) -> Result<Option<[Tensor; 4]>> {
+    let (rows, stride) = qkvz.dims2()?;
+    let total = order.map_or(stride, Tensor::elem_count);
+    let (ba_rows, channels) = ba.dims2()?;
+    let heads = channels / 2;
+    let src_dtype = if order.is_some() {
+        DType::F32
+    } else {
+        ba.dtype()
+    };
+    let dev = ba.device();
+    let Ok(kind) = ty(ba) else {
+        return Ok(None);
+    };
+    // A single ordered row is already four contiguous views.
+    if !dev.is_metal()
+        || rows == 0
+        || (order.is_none() && rows == 1)
+        || heads == 0
+        || value == 0
+        || value >= total
+        || total > stride
+        || ba_rows != rows
+        || channels % 2 != 0
+        || qkvz.dtype() != src_dtype
+        || order.is_some_and(|ids| ids.dtype() != DType::U32 || ids.dims() != [total])
+        || [qkvz, ba].iter().any(|t| {
+            !t.is_contiguous() || !dev.same_device(t.device()) || t.elem_count() > u32::MAX as usize
+        })
+    {
+        return Ok(None);
+    }
+    let width = total - value;
+    // The grid covers every local column of both projections for each row.
+    let alloc = |w| unsafe { Tensor::empty_((rows, w), ba.dtype(), dev) };
+    let out = [alloc(width)?, alloc(value)?, alloc(heads)?, alloc(heads)?];
+    dispatch(
+        "q4_gdn_unpack",
+        &[
+            stride as u32,
+            width as u32,
+            value as u32,
+            heads as u32,
+            kind,
+        ],
+        &[
+            Some(qkvz),
+            Some(ba),
+            order,
+            Some(&out[0]),
+            Some(&out[1]),
+            Some(&out[2]),
+            Some(&out[3]),
+        ],
+        total.max(heads).div_ceil(256),
+        rows,
+        256,
+    )?;
+    Ok(Some(out))
+}
+
+/// Fuse the three grouped norms and gate for 2048-wide Qwen4 streams.
+pub fn try_ple_gate(
+    key: &Tensor,
+    value: &Tensor,
+    query: &Tensor,
+    norms: [&Tensor; 3],
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, groups, width) = query.dims3()?;
+    let device = query.device();
+    let dtype = query.dtype();
+    let Ok(kind) = ty(query) else {
+        return Ok(None);
+    };
+    if !device.is_metal()
+        || width != 2048
+        || tokens == 0
+        || groups == 0
+        || query.elem_count() > u32::MAX as usize
+        || key.dims() != query.dims()
+        || value.dims() != [tokens, width]
+        || norms.iter().any(|w| w.dims() != [groups, width])
+        || [key, value, query]
+            .into_iter()
+            .chain(norms)
+            .any(|x| x.dtype() != dtype || !x.is_contiguous() || !device.same_device(x.device()))
+    {
+        return Ok(None);
+    }
+    let shape = (tokens, groups * width);
+    // Each group writes all 2048 outputs to both tensors before either is read.
+    let gated = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let conv = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let [wk, wq, wc] = norms;
+    dispatch(
+        "q4_ple_gate",
+        &[groups as u32, kind, eps.to_bits()],
+        &[key, value, query, wk, wq, wc, &gated, &conv].map(Some),
+        tokens * groups,
+        1,
+        256,
+    )?;
+    Ok(Some((gated, conv)))
+}
+
+/// Apply the dilated taps and SiLU without committing speculative history.
+pub fn try_ple_short_conv(
+    input: &Tensor,
+    weight: &Tensor,
+    rows: usize,
+    dilation: usize,
+) -> Result<Option<Tensor>> {
+    let Ok((width, taps)) = weight.dims2() else {
+        return Ok(None);
+    };
+    let Ok(kind) = ty(input) else {
+        return Ok(None);
+    };
+    let device = input.device();
+    if !device.is_metal()
+        || [rows, width, taps, dilation]
+            .iter()
+            .any(|&n| n == 0 || n > u32::MAX as usize)
+        || input.dims() != [rows + (taps - 1) * dilation, width]
+        || input.elem_count() > u32::MAX as usize
+        || !input.is_contiguous()
+        || weight.dtype() != DType::F32
+        || !weight.is_contiguous()
+        || !device.same_device(weight.device())
+    {
+        return Ok(None);
+    }
+    // The grid covers every channel in each output row.
+    let y = unsafe { Tensor::empty_((rows, width), input.dtype(), device)? };
+    dispatch(
+        "q4_ple_short_conv",
+        &[width as u32, taps as u32, dilation as u32, kind],
+        &[Some(input), Some(weight), Some(&y)],
+        width.div_ceil(128),
+        rows,
+        128,
+    )?;
+    Ok(Some(y))
 }
 
 pub fn ple_conv_update_slots(
@@ -740,7 +906,7 @@ mod tests {
         )?;
         let pos = Tensor::new(&[0i64, 1, 0], &dev)?;
         let cu = Tensor::new(&[0u32, 2, 3], &dev)?;
-        let (q, g) = qsa_prepare_packed(
+        let (q, g) = crate::qwen4::qsa_prepare_packed(
             &x,
             &w,
             &w,
@@ -764,7 +930,7 @@ mod tests {
         let g = g.to_vec2::<f32>()?;
         assert!(g[0].iter().all(|&v| v == 0.));
         assert!((g[1][1] - 2f32.sqrt()).abs() < 1e-5);
-        let (_, g) = qsa_prepare_packed(
+        let (_, g) = crate::qwen4::qsa_prepare_packed(
             &x.narrow(0, 0, 2)?,
             &w,
             &w,
@@ -785,6 +951,111 @@ mod tests {
             assert!((a - b / 1.75f32.sqrt()).abs() < 1e-5);
         }
         assert_eq!(state.to_vec2::<f32>()?[2], [1., 2., 0., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_index_outputs_are_zero() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let pos = Tensor::new(&[2i64, 3, 4, -1], &dev)?;
+        let slots = Tensor::new(&[0i64, -1, 1, 2], &dev)?;
+        let pending = Tensor::zeros((3, 128), DType::F32, &dev)?;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let x = Tensor::ones((4, 384), dtype, &dev)?;
+            let w = Tensor::ones(128, dtype, &dev)?;
+            let cos = Tensor::ones((4, 16), dtype, &dev)?;
+            let (q, groups) = qsa_prepare_packed_with_history(
+                &x,
+                &w,
+                &w,
+                &cos,
+                &cos.zeros_like()?,
+                &pos,
+                None,
+                &slots,
+                &pending,
+                2,
+                1,
+                4,
+                1e-6,
+                false,
+                None,
+            )?;
+            let zero = |t: Tensor| t.to_dtype(DType::F32)?.abs()?.max_all()?.to_scalar::<f32>();
+            assert_eq!(zero(groups)?, 0.);
+            assert_eq!(zero(q.narrow(0, 2, 2)?)?, 0.);
+            assert!(zero(q.narrow(0, 0, 2)?)? > 0.9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_verify_matches_cpu_softmax_with_partial_groups() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        // Eight proposals, two query heads, one KV head. Skip the first
+        // three groups, select 512, then include only the causal partial tail.
+        let pages = Tensor::arange(0u32, 33, &dev)?.reshape((1, 33))?;
+        let groups = Tensor::arange(3u32, 515, &dev)?
+            .reshape((1, 512))?
+            .repeat((8, 1))?;
+        let pos = Tensor::arange(2064i64, 2072, &dev)?;
+        let lens = Tensor::new(&[2072u32], &dev)?;
+        let cu = Tensor::new(&[0u32, 8], &dev)?;
+        for dtype in [DType::F16, DType::BF16] {
+            let q = Tensor::rand(-1f32, 1., (8, 2, 256), &dev)?.to_dtype(dtype)?;
+            let k = Tensor::rand(-1f32, 1., (33, 64, 1, 256), &dev)?.to_dtype(dtype)?;
+            let v = Tensor::rand(-1f32, 1., k.shape(), &dev)?.to_dtype(dtype)?;
+            let y = qsa_sparse_attention(
+                &q,
+                &k,
+                &v,
+                &groups,
+                &pos,
+                &pages,
+                &lens,
+                Some(&cu),
+                None,
+                None,
+                None,
+                None,
+                1,
+                4,
+                0.0625,
+                true,
+            )?;
+            let cpu = |t: &Tensor| t.to_dtype(DType::F32)?.reshape(((), 256))?.to_vec2::<f32>();
+            let (k, v) = (cpu(&k)?, cpu(&v)?);
+            let mut peak = 0f64;
+            for (i, (q, y)) in cpu(&q)?.iter().zip(cpu(&y)?).enumerate() {
+                let end = 2065 + i / 2;
+                let mut sum = 0.;
+                let mut out = [0f64; 256];
+                for t in (12..2060).chain(end / 4 * 4..end) {
+                    let dot = q
+                        .iter()
+                        .zip(&k[t])
+                        .map(|(&a, &b)| a as f64 * b as f64)
+                        .sum::<f64>();
+                    let weight = (dot / 16.).exp();
+                    sum += weight;
+                    for (o, &val) in out.iter_mut().zip(&v[t]) {
+                        *o += weight * val as f64;
+                    }
+                }
+                for (value, actual) in out.iter().zip(y) {
+                    assert!(actual.is_finite());
+                    peak = peak.max((value / sum - actual as f64).abs());
+                }
+            }
+            eprintln!("sparse verify {dtype:?} max absolute error {peak:.8}");
+            assert!(
+                peak < if dtype == DType::F16 {
+                    0.000062
+                } else {
+                    0.00049
+                }
+            );
+        }
         Ok(())
     }
 

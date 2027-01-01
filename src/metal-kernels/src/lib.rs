@@ -7,6 +7,8 @@ use once_cell::sync::OnceCell;
 use std::sync::{OnceLock, RwLock};
 use std::{collections::HashMap, ffi::c_void};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod arm_gguf;
 pub mod utils;
 use utils::EncoderProvider;
 
@@ -4018,6 +4020,31 @@ fn gdn_norm_threads(dim: i32) -> u64 {
     } else {
         256
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_gdn_split_norm(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    buffers: [(&Buffer, usize); 4],
+    tokens: u32,
+    keys: u32,
+    heads: u32,
+) -> Result<(), MetalKernelError> {
+    let name = format!("gdn_split_norm_{}", gdn_type_name(ty)?);
+    let pipeline = kernels.load_pipeline(device, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    let [x, q, k, v] = buffers;
+    set_params!(encoder, (x, q, k, v, keys, heads, 128u32, 1e-6f32));
+    encoder.dispatch_thread_groups(
+        MTLSize::new((tokens * heads) as u64, 1, 1),
+        MTLSize::new(32, 1, 1),
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

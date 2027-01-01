@@ -44,7 +44,9 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/moe_gemm_gguf.cu");
     println!("cargo:rerun-if-changed=src/gguf/gguf.cuh");
     println!("cargo:rerun-if-changed=src/gguf_gemm.cu");
+    println!("cargo:rerun-if-changed=src/gguf_extended.cu");
     println!("cargo:rerun-if-changed=src/gguf_gemm_multi.cu");
+    println!("cargo:rerun-if-changed=src/gguf_verify.cu");
     println!("cargo:rerun-if-changed=src/moe_gguf_small_m.cu");
     println!("cargo:rerun-if-changed=src/deepseek41.cu");
     println!("cargo:rerun-if-changed=src/deepseek41_prefill.cuh");
@@ -82,6 +84,9 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa.cu");
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa_sparse.cu");
     println!("cargo:rerun-if-changed=src/gdn.cu");
+    println!("cargo:rerun-if-changed=src/gdn_chunk.cu");
+    println!("cargo:rerun-if-changed=src/gdn_q8.cu");
+    println!("cargo:rerun-if-changed=src/q8_cache.cu");
     println!("cargo:rerun-if-changed=src/gdn_flashinfer_prefill.cu");
     println!("cargo:rerun-if-changed=src/mxfp4_gemm.cu");
     println!("cargo:rerun-if-changed=src/mxfp4_gemm_wmma.cu");
@@ -109,6 +114,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/fast_topk.cu");
     println!("cargo:rerun-if-changed=src/flash/flash_instantiate.cu");
     println!("cargo:rerun-if-changed=src/flash/flash_decode.cu");
+    println!("cargo:rerun-if-changed=src/flash/verify_gqa.cu");
     println!("cargo:rerun-if-changed=src/flash/flash_prefill_paged.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_prefill_paged_fp8.cuh");
     println!("cargo:rerun-if-changed=src/flash/flash_decode_paged.cuh");

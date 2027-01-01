@@ -16,6 +16,7 @@
  */
 #include "gguf/gguf.cuh"
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -78,6 +79,17 @@ __device__ __forceinline__ void load_words8(const uint8_t *src, int *w) {
     }
 }
 
+// Q6_K blocks have a 210-byte stride. Both 32-byte payload slices
+// are followed by other fields in the same block, so the ninth aligned
+// word is readable. The shift selects the right halfword on odd blocks.
+__device__ __forceinline__ void load_q6_words(const uint8_t* p, uint32_t* w) {
+    const unsigned offset = reinterpret_cast<uintptr_t>(p) & 2;
+    const auto* src = reinterpret_cast<const uint32_t*>(p - offset);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        w[i] = __funnelshift_r(src[i], src[i + 1], offset * 8);
+}
+
 // Unpack one 32-value subblock of a K-quant weight block into int8 lanes.
 // `sub` is the 0..7 subblock index inside the superblock.
 template <int FMT>
@@ -96,14 +108,16 @@ __device__ __forceinline__ void unpack_subblock(
         const bool low = (s8 & 3) < 2;
 
         uint32_t qw[8];
-        load_words8<2>(ql, reinterpret_cast<int *>(qw));
+        load_q6_words(ql, qw);
         uint32_t hw[8];
-        load_words8<2>(qh, reinterpret_cast<int *>(hw));
+        load_q6_words(qh, hw);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t nib = low ? (qw[i] & 0x0F0F0F0Fu) : ((qw[i] >> 4) & 0x0F0F0F0Fu);
             const uint32_t hi = (hw[i] >> shift) & 0x03030303u;
-            w[i] = static_cast<uint32_t>(nib | (hi << 4)) - 0x20202020u;
+            // Subtract in independent bytes. A scalar subtraction borrows
+            // into the next quantized weight whenever a code is below 32.
+            w[i] = __vsub4(nib | (hi << 4), 0x20202020u);
         }
         scale = __half2float(b->d);
         minv = 0.0f;
@@ -182,8 +196,19 @@ __global__ void gguf_gemm_multi_kernel(
             const uint8_t *wrow = weights + static_cast<size_t>(row) * w_row_bytes;
             if constexpr (FMT == FMT_Q8_0) {
                 const block_q8_0 *b = reinterpret_cast<const block_q8_0 *>(wrow) + sub;
-                load_words8<2>(reinterpret_cast<const uint8_t *>(b->qs),
-                               reinterpret_cast<int *>(w[r]));
+                // Two Q8_0 blocks occupy 17 aligned words. A shifted
+                // load on the first payload can read the next scale.
+                if ((size_k % 64) == 0 && (reinterpret_cast<uintptr_t>(wrow) & 3) == 0) {
+                    const auto* pair = reinterpret_cast<const uint32_t*>(wrow) + (sub / 2) * 17;
+                    const int offset = (sub & 1) * 8;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        w[r][i] = __funnelshift_rc(pair[offset + i], pair[offset + i + 1],
+                                                   16 + (sub & 1) * 16);
+                } else {
+                    load_words8<2>(reinterpret_cast<const uint8_t*>(b->qs),
+                                   reinterpret_cast<int*>(w[r]));
+                }
                 scale[r] = __half2float(b->d);
                 minv[r] = 0.0f;
             } else {
@@ -245,8 +270,9 @@ __global__ void gguf_gemm_multi_kernel(
     }
 }
 
+template<typename T>
 __global__ void gguf_quantize_q8_1_multi(
-    const float *__restrict__ x, void *__restrict__ vy, int kx, int kx_padded) {
+    const T *__restrict__ x, void *__restrict__ vy, int kx, int kx_padded) {
     const int ix = blockDim.x * blockIdx.x + threadIdx.x;
     if (ix >= kx_padded) return;
     const int iy = blockDim.y * blockIdx.y + threadIdx.y;
@@ -255,7 +281,7 @@ __global__ void gguf_quantize_q8_1_multi(
     const int ib = i_padded / QK8_1;
     const int iqs = i_padded % QK8_1;
 
-    const float xi = ix < kx ? x[iy * kx + ix] : 0.0f;
+    const float xi = ix < kx ? float(x[iy * kx + ix]) : 0.0f;
     float amax = fabsf(xi);
     float sum = xi;
     amax = warp_reduce_max(amax);
@@ -271,7 +297,7 @@ __global__ void gguf_quantize_q8_1_multi(
 } // namespace
 
 extern "C" void gguf_gemm_multi(
-    const float *inputs, const void *weights, float *outputs, int size_m, int size_n,
+    const void *inputs, int bf16, const void *weights, float *outputs, int size_m, int size_n,
     int size_k, int quant_type, cudaStream_t stream) {
     constexpr int k_row_padding = 512;
     if (size_m <= 0 || size_n <= 0 || size_k <= 0 || (size_k % Q8_BLOCK) != 0) return;
@@ -285,8 +311,13 @@ extern "C" void gguf_gemm_multi(
     }
     constexpr int quant_threads = 256;
     dim3 qgrid((k_padded + quant_threads - 1) / quant_threads, size_m, 1);
-    gguf_quantize_q8_1_multi<<<qgrid, dim3(quant_threads, 1, 1), 0, stream>>>(
-        inputs, input_q8, size_k, k_padded);
+    if (bf16) {
+        gguf_quantize_q8_1_multi<<<qgrid, quant_threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(inputs), input_q8, size_k, k_padded);
+    } else {
+        gguf_quantize_q8_1_multi<<<qgrid, quant_threads, 0, stream>>>(
+            static_cast<const float*>(inputs), input_q8, size_k, k_padded);
+    }
 
     const dim3 block(WARP, WARPS_PER_BLOCK, 1);
     const q8_block_p *y = reinterpret_cast<const q8_block_p *>(input_q8);
@@ -319,10 +350,27 @@ extern "C" void gguf_gemm_multi(
     } while (0)
 
     switch (quant_type) {
-        case 0: GGUF_MULTI_DISPATCH(FMT_Q8_0); break;
+        case 0:
+            // With eight draft rows, four outputs per warp leave small Q8
+            // projections with too few resident warps to hide load latency.
+            if (size_m >= 5 && size_m <= 8 && size_n <= 4096) {
+                GGUF_MULTI_LAUNCH(FMT_Q8_0, 8, 1);
+            } else if (size_m >= 5 && size_m <= 8) {
+                GGUF_MULTI_LAUNCH(FMT_Q8_0, 8, 2);
+            } else {
+                GGUF_MULTI_DISPATCH(FMT_Q8_0);
+            }
+            break;
         case 1: GGUF_MULTI_DISPATCH(FMT_Q4_K); break;
         case 4: GGUF_MULTI_DISPATCH(FMT_Q5_K); break;
-        case 5: GGUF_MULTI_DISPATCH(FMT_Q6_K); break;
+        case 5:
+            // Two rows leave room for the two independent Q6_K scales.
+            if (size_m >= 5 && size_m <= 8) {
+                GGUF_MULTI_LAUNCH(FMT_Q6_K, 8, 2);
+            } else {
+                GGUF_MULTI_DISPATCH(FMT_Q6_K);
+            }
+            break;
         default: break;
     }
 #undef GGUF_MULTI_DISPATCH

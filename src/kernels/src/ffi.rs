@@ -1,4 +1,13 @@
 use core::ffi::{c_int, c_void};
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GdnQ8Layout {
+    pub hidden: i32,
+    pub key: i32,
+    pub value: i32,
+    pub heads: i32,
+}
+
 #[allow(dead_code)]
 extern "C" {
     pub fn ihc_decode(
@@ -575,6 +584,48 @@ extern "C" {
         stream: i64,
     );
 
+    pub fn gguf_prefill_swiglu_bf16(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut c_void,
+        count: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_prefill_row(
+        x: *const c_void,
+        scale: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        stream: i64,
+    ) -> i32;
+
+    pub fn qwen4_gguf_router(
+        x: *const c_void,
+        gate: *const c_void,
+        input: *mut c_void,
+        logits: *mut c_void,
+        tokens: i32,
+        stream: i64,
+    ) -> i32;
+
+    pub fn qwen4_gguf_experts(
+        x: *const c_void,
+        gate: *const c_void,
+        up: *const c_void,
+        down: *const c_void,
+        ids: *const c_void,
+        scores: *const c_void,
+        mid: *mut c_void,
+        scratch: *mut c_void,
+        out: *mut c_void,
+        tokens: i32,
+        experts: i32,
+        gate_fmt: i32,
+        down_fmt: i32,
+        stream: i64,
+    ) -> i32;
+
     pub fn moe_gemm_gguf(
         input: *const f32,      // input [size_m, size_k]
         weights: *const c_void, // weights [num_experts, size_n, size_k]
@@ -590,6 +641,45 @@ extern "C" {
         gguf_dtype: i32, // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5  (for weights)
         stream: i64,
     );
+
+    pub fn verify_gqa_f16(
+        query: *const c_void,
+        keys: *const c_void,
+        values: *const c_void,
+        pages: *const u32,
+        positions: *const u32,
+        scratch: *mut f32,
+        output: *mut c_void,
+        rows: c_int,
+        kv_heads: c_int,
+        page_size: c_int,
+        window: c_int,
+        splits: c_int,
+        scale: f32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn gguf_verify_pack(
+        weights: *const c_void,
+        tiles: *mut c_void,
+        scratch: *mut c_void,
+        n: c_int,
+        groups: c_int,
+        format: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn gguf_verify_forward(
+        input: *const f32,
+        tiles: *const c_void,
+        scratch: *mut c_void,
+        output: *mut f32,
+        m: c_int,
+        n: c_int,
+        groups: c_int,
+        format: c_int,
+        stream: i64,
+    ) -> c_int;
 
     pub fn gguf_pack_iq3_s(
         weights: *const c_void,
@@ -611,6 +701,21 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn gguf_extended_cuda(
+        format: i32,
+        w: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        order: *const u32,
+        ids: *const u32,
+        gains: *const f32,
+        k: u32,
+        n: u32,
+        m: u32,
+        count: u32,
+        repeat: u32,
+        stream: i64,
+    ) -> c_int;
     pub fn gguf_gather_rows_cuda(
         table: *const u8,
         ids: *const u32,
@@ -645,7 +750,8 @@ extern "C" {
     // Small-M GGUF matmul (decode batches, M <= 32). Unpacks each weight
     // subblock once and reuses it across all tokens.
     pub fn gguf_gemm_multi(
-        input: *const f32,
+        input: *const c_void,
+        bf16: i32,
         weights: *const c_void,
         output: *mut f32,
         size_m: i32,
@@ -866,6 +972,23 @@ extern "C" {
         data_type: i32,
         stream: i64,
     );
+
+    pub fn dflash_softmax_bf16(
+        scores: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        scale: f32,
+        stream: i64,
+    ) -> i32;
+
+    pub fn normalized_top8_softmax(
+        logits: *const f32,
+        weights: *mut f32,
+        ids: *mut u32,
+        tokens: i32,
+        stream: i64,
+    ) -> i32;
 
     pub fn topk_softmax(
         gating_output: *const f32,      // in： [num_tokens, num_experts]
@@ -2155,6 +2278,17 @@ extern "C" {
         stream: i64,
     ) -> i32;
 
+    pub fn gdn_split_norm_bf16(
+        x: *const c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        rows: c_int,
+        key_heads: c_int,
+        heads: c_int,
+        stream: i64,
+    ) -> c_int;
+
     pub fn gdn_verify_conv_bf16(
         x: *const c_void,
         weight: *const c_void,
@@ -2780,7 +2914,68 @@ extern "C" {
         stream: i64,
     );
 
-    // Grouped-Query varlen recurrence (num_k_heads != num_v_heads, fused q_scale)
+    pub fn gdn_q8_pack(
+        weight: *const c_void,
+        tiles: *mut c_void,
+        layout: GdnQ8Layout,
+        key_heads: i32,
+        rank: i32,
+        world: i32,
+        stream: i64,
+    ) -> i32;
+    pub fn gdn_restore_rows(layers: *const *const c_void, count: i32, stream: i64) -> i32;
+    pub fn gdn_q8_expand(
+        tiles: *const c_void,
+        out: *mut c_void,
+        layout: GdnQ8Layout,
+        bf16: bool,
+        stream: i64,
+    ) -> i32;
+    pub fn gdn_q8_project(
+        x: *const c_void,
+        tiles: *const c_void,
+        ba: *const c_void,
+        qkv: *mut c_void,
+        z: *mut c_void,
+        beta: *mut c_void,
+        alpha: *mut c_void,
+        rows: i32,
+        layout: GdnQ8Layout,
+        bf16: bool,
+        stream: i64,
+    ) -> i32;
+    pub fn gdn_unpack_bf16(
+        qkvz: *const c_void,
+        ba: *const c_void,
+        qkv: *mut c_void,
+        z: *mut c_void,
+        b: *mut c_void,
+        a: *mut c_void,
+        n: i32,
+        width: i32,
+        z_width: i32,
+        heads: i32,
+        stream: i64,
+    ) -> i32;
+
+    pub fn gdn_chunk_bf16(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        g: *const c_void,
+        beta: *const c_void,
+        state: *mut c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        slots: *const i64,
+        capacity: i32,
+        n: i32,
+        h: i32,
+        kh: i32,
+        scale: f32,
+        stream: i64,
+    ) -> i32;
+
     pub fn gated_delta_rule_recurrence_varlen_gqa_bf16(
         q: *const c_void,
         k: *const c_void,
@@ -4371,13 +4566,14 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
-    pub fn ds_compressor_bf16_linear_f32(
+    pub fn dense_linear_f32(
         x: *const c_void,
         weight: *const c_void,
         out: *mut f32,
         seq_len: c_int,
         in_dim: c_int,
         out_dim: c_int,
+        bf16: bool,
         stream: i64,
     ) -> c_int;
 
@@ -4840,6 +5036,7 @@ extern "C" {
         output: *mut c_void,
         hidden: c_int,
         intermediate: c_int,
+        rows: c_int,
         stream: i64,
     ) -> c_int;
     pub fn qwen4_hc_decode(
@@ -4849,6 +5046,7 @@ extern "C" {
         down: *mut c_void,
         inject: *mut c_void,
         mixed: *mut c_void,
+        tokens: i32,
         stream: i64,
     ) -> c_int;
     pub fn qwen4_hc_group_norm(
@@ -4890,6 +5088,34 @@ extern "C" {
         seq_len: c_int,
         hc: c_int,
         hidden: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_ple_short_conv(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        rows: c_int,
+        width: c_int,
+        taps: c_int,
+        dilation: c_int,
+        dtype: c_int,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn qwen4_ple_gate(
+        key: *const c_void,
+        value: *const c_void,
+        query: *const c_void,
+        wk: *const c_void,
+        wq: *const c_void,
+        wc: *const c_void,
+        gated: *mut c_void,
+        conv: *mut c_void,
+        rows: c_int,
+        groups: c_int,
+        eps: f32,
         dtype: c_int,
         stream: i64,
     ) -> c_int;
@@ -4982,6 +5208,7 @@ extern "C" {
         accum: *mut f32,
         queries: *mut c_void,
         groups: *mut c_void,
+        history: *mut f32,
         rows: c_int,
         sequences: c_int,
         max_slots: c_int,
@@ -5104,6 +5331,58 @@ extern "C" {
         local_k: c_int,
         stream: i64,
     ) -> c_int;
+
+    pub fn q8_cache_store(
+        k: *const c_void,
+        v: *const c_void,
+        keys: *mut c_void,
+        values: *mut c_void,
+        slots: *const i64,
+        capacity: i64,
+        tokens: i32,
+        width: i32,
+        dtype: i32,
+        stream: i64,
+    ) -> i32;
+    pub fn q8_cache_expand(
+        keys: *const c_void,
+        values: *const c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        table: *const u32,
+        lengths: *const u32,
+        mapped: *mut u32,
+        seqs: i32,
+        stride: i32,
+        pages: i32,
+        bs: i32,
+        width: i32,
+        capacity: i32,
+        dtype: i32,
+        stream: i64,
+    ) -> i32;
+    pub fn q8_cache_attention(
+        q: *const c_void,
+        keys: *const c_void,
+        values: *const c_void,
+        table: *const u32,
+        lengths: *const u32,
+        cu: *const u32,
+        out: *mut c_void,
+        rows: i32,
+        seqs: i32,
+        stride: i32,
+        pages: i32,
+        bs: i32,
+        heads: i32,
+        kv: i32,
+        dim: i32,
+        scale: f32,
+        cap: f32,
+        window: i32,
+        dtype: i32,
+        stream: i64,
+    ) -> i32;
 
     pub fn qwen4_qsa_sparse_attention(
         query: *const c_void,

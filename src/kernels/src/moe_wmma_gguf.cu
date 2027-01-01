@@ -70,6 +70,39 @@ constexpr int N_BLK = WARPS_N * WMMA_N; // 32
 #define CEILDIV(A, B) (((A) + (B)-1) / (B))
 
 #ifndef NO_BF16_KERNEL
+// Q6_K blocks have only two-byte alignment. Each group of eight
+// lanes expands 128 values using a pair of 16-bit loads per word.
+__device__ __forceinline__ void unpack_q6(nv_bfloat16* dst, const block_q6_K* block) {
+    const int part = threadIdx.x / 8;
+    const int col = (threadIdx.x % 8) * 4;
+    const uint8_t* lo = block->ql + part * 64 + col;
+    const uint8_t* hi = block->qh + part * 32 + col;
+    const auto read = [](const uint8_t* p) {
+        auto u = reinterpret_cast<const uint16_t*>(p);
+        return unsigned(u[0]) | (unsigned(u[1]) << 16);
+    };
+    const unsigned high = read(hi);
+    const half2 d = __half2half2(block->d);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned low = read(lo + (i % 2) * 32);
+        const unsigned q = ((low >> ((i / 2) * 4)) & 0x0f0f0f0fu)
+                         | (((high >> (2 * i)) & 0x03030303u) << 4);
+        const half2 scale = __half2half2(__int2half_rn(block->scales[part * 8 + 2 * i + col / 16]));
+        uint2 result;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const unsigned bits = __byte_perm(q, 0x64646464u, p ? 0x4342 : 0x4140);
+            const half2 values = __hsub2(reinterpret_cast<const half2&>(bits), __float2half2_rn(1056.f));
+            const half2 v = __hmul2(__hmul2(values, scale), d);
+            const nv_bfloat162 pair = __float22bfloat162_rn(__half22float2(v));
+            if (p) result.y = reinterpret_cast<const unsigned&>(pair);
+            else result.x = reinterpret_cast<const unsigned&>(pair);
+        }
+        *reinterpret_cast<uint2*>(dst + part * 128 + i * 32 + col) = result;
+    }
+}
+
 // Eight lanes decode a K block. Each lane loads 16 adjacent bytes and
 // shares the same scales across four groups of four values. Keep the
 // scalar path's half arithmetic before converting the WMMA tile to BF16.
@@ -231,7 +264,7 @@ __forceinline__ __device__ void dequantize_block_warp(
  * @tparam T         Type of input/output (float, half, etc.)
  * @tparam qk        Quantization block size (e.g., 32)
  * @tparam block_q_t Type representing a single GGUF block (e.g., block_q8_0)
- * @tparam lanes Threads cooperating to dequantize one weight block (32 or 64)
+ * @tparam lanes Threads cooperating to dequantize one weight block (8, 16, 32 or 64)
  *
  * Kernel Parameters:
  * @param input             Input matrix [size_m, size_k]
@@ -247,7 +280,7 @@ __forceinline__ __device__ void dequantize_block_warp(
  * @param size_k            Input feature dimension
  * @param gguf_dtype        GGUF quantization type ID (e.g., Q8_0)
 */
-template<typename T, int qk, typename block_q_t, int lanes, int gguf_dtype, int Tiles>
+template<typename T, int qk, typename block_q_t, int lanes, int gguf_dtype, int Tiles, int ColumnTiles = Tiles>
 __global__ void moe_gemm_gguf_prefill_kernel(
     const T* __restrict__ input,
     const uint8_t* __restrict__ weights, // Now uint8_t*
@@ -260,16 +293,16 @@ __global__ void moe_gemm_gguf_prefill_kernel(
     const int32_t size_n,
     const int32_t size_k
 ) {
-    constexpr int rows = M_BLK * Tiles, cols = N_BLK * Tiles;
-    const int expert_id = lanes == 8 ? blockIdx.y : blockIdx.x;
-    const int n_tile_idx = lanes == 8 ? blockIdx.x : blockIdx.y;
+    constexpr int rows = M_BLK * Tiles, cols = N_BLK * ColumnTiles;
+    const int expert_id = lanes <= 16 ? blockIdx.z : blockIdx.x;
+    const int n_tile_idx = lanes <= 16 ? blockIdx.x : blockIdx.y;
 
     if (expert_id < 0 || expert_id >= num_experts) return;
     const int segment_start = expert_offsets[expert_id];
     const int segment_end = expert_offsets[expert_id + 1];
     const int num_rows_in_segment = segment_end - segment_start;
 
-    const int first_row = blockIdx.z * rows;
+    const int first_row = (lanes <= 16 ? blockIdx.y : blockIdx.z) * rows;
     if (first_row >= num_rows_in_segment) return;
     constexpr int BLOCK_THREADS = WARPS_PER_BLOCK * Tiles * 32;
     
@@ -298,14 +331,26 @@ __global__ void moe_gemm_gguf_prefill_kernel(
     VecT zero_vec;
     zero_vec.x = zero_vec.y = zero_vec.z = zero_vec.w = 0.0f;
     
-    for (int m_base = first_row; m_base < num_rows_in_segment; m_base += gridDim.z * rows) {
+    for (int m_base = first_row; m_base < num_rows_in_segment; m_base += (lanes <= 16 ? gridDim.y : gridDim.z) * rows) {
         
-        // Eight warps cover 64x64 for long segments. Each warp reuses
-        // the same activation fragment for two adjacent weight fragments.
-        fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> c_frag[Tiles];
+        // For long segments each of the eight warps reuses
+        // one activation fragment across adjacent weight fragments.
+        fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> c_frag[ColumnTiles];
         #pragma unroll
-        for (int j = 0; j < Tiles; ++j) fill_fragment(c_frag[j], 0.0f);
+        for (int j = 0; j < ColumnTiles; ++j) fill_fragment(c_frag[j], 0.0f);
 
+        // Each warp stages eight rows. Reuse the route lookup across K tiles.
+        // Tail rows read token zero and are discarded by the output scatter.
+        int tokens[8];
+        if constexpr (lanes <= 16 && ColumnTiles == 4) {
+            static_assert(qk == 256 && rows == 64 && BLOCK_THREADS == 256);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = m_base + warpId + 8 * i;
+                const int route = row < num_rows_in_segment ? sorted_token_ids[segment_start + row] : 0;
+                tokens[i] = topk_weights ? route : route / topk;
+            }
+        }
         // K-Loop: Strides by GGUF block size `qk`
         for (int k_base = 0; k_base < size_k; k_base += qk) {
             
@@ -319,34 +364,50 @@ __global__ void moe_gemm_gguf_prefill_kernel(
                 int m_seg = m_base + m_local;
                 int k_global = k_base + k_local;
 
-                if (m_seg < num_rows_in_segment && k_global < size_k) {
-                    int token_pair_index = segment_start + m_seg; 
-                    int token_index = sorted_token_ids[token_pair_index];
-                    int input_index = token_index / (topk_weights? 1: topk);
-                    *reinterpret_cast<VecT*>(&A_sh[m_local * stride + k_local]) = *reinterpret_cast<const VecT*>(
-                        &input[(size_t)input_index * size_k + k_global]
-                    );
-                } else {
-                    *reinterpret_cast<VecT*>(&A_sh[m_local * stride + k_local]) = zero_vec;
+                T* dst = A_sh + m_local * stride + k_local;
+#if __CUDA_ARCH__ >= 800
+                if constexpr (lanes <= 16 && ColumnTiles == 4) {
+                    static_assert(VEC_SIZE * sizeof(T) == 16);
+                    const T* src = input + (size_t)tokens[m_local / 8] * size_k + k_global;
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                                 :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+                } else
+#endif
+                {
+                    const bool valid = m_seg < num_rows_in_segment && k_global < size_k;
+                    const int route = valid ? sorted_token_ids[segment_start + m_seg] : 0;
+                    const int token = topk_weights ? route : route / topk;
+                    const T* src = input + (size_t)token * size_k + k_global;
+                    *reinterpret_cast<VecT*>(dst) = valid ? *reinterpret_cast<const VecT*>(src) : zero_vec;
                 }
             }
+#if __CUDA_ARCH__ >= 800
+            if constexpr (lanes <= 16 && ColumnTiles == 4)
+                asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
 
             // Each group reads its compressed rows directly. Staging whole
             // blocks per lane would duplicate both loads and shared writes.
             const size_t k_offset = (k_base / qk) * block_size_bytes;
             constexpr int groups = BLOCK_THREADS / lanes;
-            #pragma unroll 2
+            #pragma unroll 1
             for (int row = threadIdx.y; row < cols; row += groups) {
-                if (n_base + row < size_n) {
+                if (ColumnTiles == 4 || n_base + row < size_n) {
                     const uint8_t* src = expert_w + (n_base + row) * expert_w_row_stride_bytes + k_offset;
 #ifndef NO_BF16_KERNEL
-                    if constexpr (lanes == 8)
+                    if constexpr (lanes == 16)
+                        unpack_q6(B_sh + row * stride, reinterpret_cast<const block_q6_K*>(src));
+                    else if constexpr (lanes == 8)
                         unpack_k_block(B_sh + row * stride, reinterpret_cast<const block_q_t*>(src));
                     else
 #endif
                         dequantize_block_warp(B_sh + row * stride, src, gguf_dtype);
                 }
             }
+#if __CUDA_ARCH__ >= 800
+            if constexpr (lanes <= 16 && ColumnTiles == 4)
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
             __syncthreads();
 
             // Inner WMMA Loop
@@ -358,9 +419,9 @@ __global__ void moe_gemm_gguf_prefill_kernel(
                 const int m = warp_m_idx * WMMA_M;
                 load_matrix_sync(af, A_sh + m * stride + k_tile, stride);
                 #pragma unroll
-                for (int j = 0; j < Tiles; ++j) {
+                for (int j = 0; j < ColumnTiles; ++j) {
                     fragment<matrix_b, WMMA_M, WMMA_N, WMMA_K, T, col_major> bf;
-                    const int n = (warp_n_idx * Tiles + j) * WMMA_N;
+                    const int n = (warp_n_idx * ColumnTiles + j) * WMMA_N;
                     load_matrix_sync(bf, B_sh + n * stride + k_tile, stride);
                     mma_sync(c_frag[j], af, bf, c_frag[j]);
                 }
@@ -372,15 +433,15 @@ __global__ void moe_gemm_gguf_prefill_kernel(
         // Reuse the input tile storage after the final K step.
         static_assert((rows + cols) * stride * sizeof(T) >= rows * cols * sizeof(float));
         #pragma unroll
-        for (int j = 0; j < Tiles; ++j) {
+        for (int j = 0; j < ColumnTiles; ++j) {
             const int m = warp_m_idx * WMMA_M;
-            const int n = (warp_n_idx * Tiles + j) * WMMA_N;
+            const int n = (warp_n_idx * ColumnTiles + j) * WMMA_N;
             store_matrix_sync(C_sh + m * cols + n, c_frag[j], cols, mem_row_major);
         }
         __syncthreads();
 
         // Store four adjacent channels with each route and scale lookup.
-        if constexpr (lanes == 8 && Tiles == 2) {
+        if constexpr (lanes <= 16 && Tiles == 2) {
             if (size_n % 4 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
                 #pragma unroll
                 for (int i = threadId * 4; i < rows * cols; i += BLOCK_THREADS * 4) {
@@ -425,8 +486,8 @@ __global__ void moe_gemm_gguf_prefill_kernel(
     } // end m_base loop
 }
 
-// The 64x64 BF16 K-quant tile needs 66 KiB. Keep the 32x32 tile on devices
-// with a smaller per-block shared memory limit.
+// BF16 K-quant tiles use 99 KiB at 64x128 and 66 KiB at 64x64. Fall back
+// to 32x32 when neither fits in per-block shared memory.
 static bool can_use_large_tile(int bytes) {
     int device, capacity;
     return cudaGetDevice(&device) == cudaSuccess &&
@@ -447,18 +508,27 @@ static void launch_prefill(
     // per column tile, even when the mean segment is short.
     auto grid_for = [&](int width, bool packed) {
         const int columns = CEILDIV(size_n, width);
-        const int depth = CEILDIV(tiles, width / N_BLK);
-        return packed ? dim3(columns, num_experts, min(depth * 4, 32))
+        const int depth = CEILDIV(tiles, min(width / N_BLK, 2));
+        return packed ? dim3(columns, min(depth * 4, 32), num_experts)
                       : dim3(num_experts, columns, min(depth, 16));
     };
 #define LAUNCH(TYPE, QK, BLOCK, LANES) \
     case TYPE: { \
         constexpr int bytes = (M_BLK + N_BLK) * (QK + 8) * sizeof(T); \
-        constexpr bool packed = std::is_same_v<T, nv_bfloat16> && (TYPE == 1 || TYPE == 4) && QK == 256; \
-        constexpr int lanes = packed ? 8 : LANES; \
+        constexpr bool packed = std::is_same_v<T, nv_bfloat16> && (TYPE == 1 || TYPE == 4 || TYPE == 5) && QK == 256; \
+        constexpr int lanes = packed ? (TYPE == 5 ? 16 : 8) : LANES; \
         const dim3 grid = grid_for(N_BLK, packed); \
         const dim3 block(lanes, WARPS_PER_BLOCK * 32 / lanes); \
         if constexpr (std::is_same_v<T, nv_bfloat16> && (TYPE == 1 || TYPE == 4 || TYPE == 5)) { \
+            auto wide = moe_gemm_gguf_prefill_kernel<T, QK, BLOCK, lanes, TYPE, 2, 4>; \
+            if (size_m >= num_experts * 64 && size_n % 128 == 0 && can_use_large_tile(3 * bytes) && \
+                cudaFuncSetAttribute(wide, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * bytes) == cudaSuccess) { \
+                const dim3 big_grid = grid_for(128, packed); \
+                wide<<<big_grid, dim3(lanes, 256 / lanes), 3 * bytes, stream>>>( \
+                    static_cast<const T*>(input), weights, sorted_token_ids, expert_offsets, \
+                    topk_weights, output, num_experts, topk, size_m, size_n, size_k); \
+                break; \
+            } \
             auto large = moe_gemm_gguf_prefill_kernel<T, QK, BLOCK, lanes, TYPE, 2>; \
             if (size_m >= num_experts * (packed ? 32 : 64) && size_n % 64 == 0 && can_use_large_tile(2 * bytes) && \
                 cudaFuncSetAttribute(large, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * bytes) == cudaSuccess) { \
@@ -528,4 +598,20 @@ extern "C" void moe_gemm_gguf_prefill(
     }
     cudaFreeAsync(expert_counts, stream);
     cudaFreeAsync(expert_offsets, stream);
+}
+
+// Store the BF16 input to the grouped down projection in one pass.
+__global__ void gguf_prefill_swiglu(const float* gate, const float* up,
+                                    nv_bfloat16* out, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float g = gate[i];
+        out[i] = __float2bfloat16(up[i] * (g / (1.f + expf(-g))));
+    }
+}
+
+extern "C" int gguf_prefill_swiglu_bf16(const float* gate, const float* up,
+                                        nv_bfloat16* out, int count, cudaStream_t stream) {
+    gguf_prefill_swiglu<<<(count - 1) / 256 + 1, 256, 0, stream>>>(gate, up, out, count);
+    return cudaGetLastError();
 }

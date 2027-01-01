@@ -92,7 +92,9 @@ template <typename T>
     float sum_f = 0.0f;
 
     // Iterate over K in chunks of qk, with each lane handling elements stride-apart
-    for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
+    if (gguf_format >= 34) {
+        sum_f = extended::dot_row(gguf_format, w_row, x_ptr, size_k, qk, block_size_bytes, simd_lane_id);
+    } else for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
         device const uint8_t *block_ptr = w_row + long(k_block) * long(block_size_bytes);
         int k_base = k_block * qk;
 
@@ -495,43 +497,40 @@ template <typename T>
 
     int tid = int(lane_id);
 
-    // K-loop: process qk elements at a time
-    const int k_step = min(qk, 32);
+    // K-loop: always step 32 elements so simdgroup 8x8 MMA tiles stay full
+    // even when qk < 32 (e.g. F8_E4M3 with qk = 1).
+    const int k_step = 32;
 
-    for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
-        int k_base = k_block * qk;
-
-        // For K-quant blocks (qk=256), we need multiple sub-iterations
-        int sub_steps = qk / k_step;
-
-        for (int sub = 0; sub < sub_steps; ++sub) {
-            int k_sub_base = k_base + sub * k_step;
-
-            // Load A tile: input rows
-            for (int i = 0; i < GEMM_BLOCK_M; ++i) {
-                int gc = k_sub_base + tid;
-                half val = half(0);
-                if (expert_ids_local[i] >= 0 && gc < size_k) {
-                    val = static_cast<half>(float(input[long(input_tokens_local[i]) * long(size_k) + gc]));
-                }
-                s_a[i][tid] = val;
+    for (int k_sub_base = 0; k_sub_base < size_k; k_sub_base += k_step) {
+        // Load A tile: input rows
+        for (int i = 0; i < GEMM_BLOCK_M; ++i) {
+            int gc = k_sub_base + tid;
+            half val = half(0);
+            if (expert_ids_local[i] >= 0 && gc < size_k) {
+                val = static_cast<half>(float(input[long(input_tokens_local[i]) * long(size_k) + gc]));
             }
+            s_a[i][tid] = val;
+        }
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Load B tile: dequantize weight column for this K sub-block
-            if (ref_expert >= 0) {
-                device const uint8_t *w_expert = weights + long(ref_expert) * expert_stride;
+        // Load B tile: dequantize weight column for this K sub-block
+        if (ref_expert >= 0) {
+            device const uint8_t *w_expert = weights + long(ref_expert) * expert_stride;
 
-                for (int n_local = 0; n_local < GEMM_BLOCK_N; ++n_local) {
-                    int gn = col_base + n_local;
-                    if (gn < size_n) {
-                        device const uint8_t *w_block = w_expert + long(gn) * blocks_per_row * long(block_size_bytes) + long(k_block) * long(block_size_bytes);
+            for (int n_local = 0; n_local < GEMM_BLOCK_N; ++n_local) {
+                int gn = col_base + n_local;
+                if (gn < size_n) {
+                    device const uint8_t *w_row = w_expert + long(gn) * blocks_per_row * long(block_size_bytes);
 
-                        // Each lane dequantizes elements at stride
-                        for (int i = tid; i < k_step; i += 32) {
-                            int elem_in_block = sub * k_step + i;
-                            float dq_val = 0.0f;
+                    // Each lane dequantizes elements at stride
+                    for (int i = tid; i < k_step; i += 32) {
+                        int gk = k_sub_base + i;
+                        float dq_val = 0.0f;
+                        if (gk < size_k) {
+                            int k_block = gk / qk;
+                            int elem_in_block = gk % qk;
+                            device const uint8_t *w_block = w_row + long(k_block) * long(block_size_bytes);
 
                             switch (gguf_type) {
                                 case 0: { // Q8_0
@@ -750,44 +749,46 @@ template <typename T>
                                     break;
                                 }
                                 default:
+                                    dq_val = extended::decode(gguf_type, w_block, elem_in_block);
+                                    if (gguf_type == 39) dq_val = clamp(dq_val, -65504.f, 65504.f);
                                     break;
                             }
+                        }
 
-                            s_b[i][n_local] = half(dq_val);
-                        }
-                    } else {
-                        for (int i = tid; i < k_step; i += 32) {
-                            s_b[i][n_local] = half(0);
-                        }
+                        s_b[i][n_local] = half(dq_val);
                     }
-                }
-            } else {
-                for (int r = 0; r < k_step; ++r) {
-                    for (int c = tid; c < GEMM_BLOCK_N; c += 32) {
-                        s_b[r][c] = half(0);
+                } else {
+                    for (int i = tid; i < k_step; i += 32) {
+                        s_b[i][n_local] = half(0);
                     }
                 }
             }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Compute via simdgroup_matrix MMA — 8x8 tiles
-            for (int k_tile = 0; k_tile < k_step; k_tile += 8) {
-                simdgroup_matrix<half, 8, 8> fragA;
-                simdgroup_matrix<half, 8, 8> fragB;
-
-                for (int row_tile = 0; row_tile < GEMM_BLOCK_M / 8; ++row_tile) {
-                    for (int col_tile = 0; col_tile < GEMM_BLOCK_N / 8; ++col_tile) {
-                        simdgroup_load(fragA, &s_a[row_tile * 8][k_tile], 32, ulong2(0, 0), false);
-                        simdgroup_load(fragB, &s_b[k_tile][col_tile * 8], GEMM_BLOCK_N, ulong2(0, 0), false);
-                        simdgroup_multiply_accumulate(acc[row_tile][col_tile], fragA, fragB, acc[row_tile][col_tile]);
-                    }
+        } else {
+            for (int r = 0; r < k_step; ++r) {
+                for (int c = tid; c < GEMM_BLOCK_N; c += 32) {
+                    s_b[r][c] = half(0);
                 }
             }
+        }
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } // sub-step loop
-    } // k_block loop
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Compute via simdgroup_matrix MMA — 8x8 tiles
+        for (int k_tile = 0; k_tile < k_step; k_tile += 8) {
+            simdgroup_matrix<half, 8, 8> fragA;
+            simdgroup_matrix<half, 8, 8> fragB;
+
+            for (int row_tile = 0; row_tile < GEMM_BLOCK_M / 8; ++row_tile) {
+                for (int col_tile = 0; col_tile < GEMM_BLOCK_N / 8; ++col_tile) {
+                    simdgroup_load(fragA, &s_a[row_tile * 8][k_tile], 32, ulong2(0, 0), false);
+                    simdgroup_load(fragB, &s_b[k_tile][col_tile * 8], GEMM_BLOCK_N, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(acc[row_tile][col_tile], fragA, fragB, acc[row_tile][col_tile]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } // k_sub_base loop
 
     // Store results
     threadgroup float s_out[GEMM_BLOCK_M][GEMM_BLOCK_N];

@@ -748,16 +748,17 @@ cudaError_t ds_apply_rope_hidden_strided(
   return cudaGetLastError();
 }
 
-// Row-major BF16 X @ W^T -> F32.  cuBLAS is invoked with the standard
+// Row-major BF16 or FP16 X @ W^T -> F32.  cuBLAS is invoked with the standard
 // column-major swap-and-transpose layout so the output buffer can be consumed
 // directly by the compressor epilogue as [seq_len, out_dim].
-cudaError_t ds_compressor_bf16_linear_f32(
-    const __nv_bfloat16 *x,
-    const __nv_bfloat16 *weight,
+cudaError_t dense_linear_f32(
+    const void *x,
+    const void *weight,
     float *out,
     int seq_len,
     int in_dim,
     int out_dim,
+    bool bf16,
     cudaStream_t stream) {
   if (x == nullptr || weight == nullptr || out == nullptr || seq_len <= 0 ||
       in_dim <= 0 || out_dim <= 0) {
@@ -785,10 +786,10 @@ cudaError_t ds_compressor_bf16_linear_f32(
       in_dim,
       &alpha,
       weight,
-      CUDA_R_16BF,
+      bf16 ? CUDA_R_16BF : CUDA_R_16F,
       in_dim,
       x,
-      CUDA_R_16BF,
+      bf16 ? CUDA_R_16BF : CUDA_R_16F,
       in_dim,
       &beta,
       out,
