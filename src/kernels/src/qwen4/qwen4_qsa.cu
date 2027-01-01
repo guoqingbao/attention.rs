@@ -569,15 +569,15 @@ __global__ void qwen4_qsa_update_prefill_accum_kernel(
   if (slot < 0 || slot >= max_slots) return;
 
   const int64_t start_pos = positions[start];
-  // Single-sequence verification may commit any prefix of this short block.
-  // Record the running sum before the block and after each accepted row.
+  // Each sequence gets one initial sum followed by one sum per proposal.
+  // Its segment begins at cu[seq] + seq, including previous initial sums.
   if (history) {
     float running = start_pos % compress_ratio ? accum[slot * head_dim + dim] : 0.f;
-    history[dim] = running;
+    history[((int64_t)start + seq) * head_dim + dim] = running;
     for (int row = start; row < end; ++row) {
       running += qsa_key(raw_keys, row, dim, stride, kv_heads, head_dim);
       if ((positions[row] + 1) % compress_ratio == 0) running = 0.f;
-      history[(int64_t)(row + 1) * head_dim + dim] = running;
+      history[((int64_t)row + seq + 1) * head_dim + dim] = running;
     }
     accum[slot * head_dim + dim] = running;
     return;

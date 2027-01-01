@@ -5,7 +5,7 @@ pub(crate) mod metal;
 #[cfg(feature = "metal")]
 pub use self::metal::{
     hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal,
-    qsa_prepare_packed, qsa_sparse_attention, try_ple_gate, try_ple_short_conv,
+    qsa_prepare_packed_with_history, qsa_sparse_attention, try_ple_gate, try_ple_short_conv,
 };
 
 #[cfg(feature = "cuda")]
@@ -742,7 +742,6 @@ pub fn qsa_select_decode_paged(
 /// [Q heads | K heads] projection. Weights include the RMSNorm offset.
 /// Pass cumulative query lengths for prefill, or None for one row per
 /// decode slot. Both outputs follow the rotary tables' dtype.
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_prepare_packed(
     packed: &Tensor,
@@ -779,8 +778,8 @@ pub fn qsa_prepare_packed(
     )
 }
 
-/// For single-sequence CUDA verification, save the initial FP32 partial group
-/// and each subsequent prefix in the graph's stable [rows + 1, dim] buffer.
+/// During verification, save the initial FP32 partial group and every
+/// prefix in [rows + sequences, dim]. Sequence i starts at cu[i] + i.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_prepare_packed_with_history(
@@ -873,9 +872,8 @@ pub fn qsa_prepare_packed_with_history(
     let history = match history {
         None => std::ptr::null_mut(),
         Some(t)
-            if sequences == 1
-                && !cu.is_null()
-                && t.dims() == [rows + 1, dim]
+            if !cu.is_null()
+                && t.dims() == [rows + sequences, dim]
                 && t.dtype() == DType::F32
                 && t.is_contiguous()
                 && dev.same_device(t.device()) =>
@@ -930,7 +928,7 @@ pub fn qsa_prepare_packed_with_history(
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments, unused_variables)]
-pub fn qsa_prepare_packed(
+pub fn qsa_prepare_packed_with_history(
     packed: &Tensor,
     q_weight: &Tensor,
     k_weight: &Tensor,
@@ -945,8 +943,9 @@ pub fn qsa_prepare_packed(
     compress_ratio: usize,
     eps: f32,
     interleaved: bool,
+    history: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
-    candle_core::bail!("Qwen4 packed indexer requires cuda feature")
+    candle_core::bail!("Qwen4 packed indexer requires CUDA or Metal")
 }
 
 /// Update graph-resident partial QSA index keys and produce one fixed-shape
@@ -2956,5 +2955,62 @@ fn qsa_verify_history_matches_every_incremental_prefix() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+#[test]
+fn qsa_verify_history_separates_sequences_and_pools_key_heads() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    let dev = candle_core::Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = candle_core::Device::new_metal(0)?;
+    let dim = 128;
+    let w = Tensor::ones(dim, candle_core::DType::F32, &dev)?;
+    let cos = Tensor::ones((32, dim / 2), candle_core::DType::F32, &dev)?;
+    let pos = Tensor::new(&[2i64, 3, 4, 8, 9], &dev)?;
+    let offsets = Tensor::new(&[0u32, 3, 5], &dev)?;
+    let slots = Tensor::new(&[1i64, 0], &dev)?;
+    let pending = Tensor::full(30f32, (2, dim), &dev)?.contiguous()?;
+    let input = Tensor::from_vec(
+        (0..5)
+            .flat_map(|r| {
+                [1f32, 1., r as f32, r as f32 + 2.]
+                    .into_iter()
+                    .flat_map(|v| std::iter::repeat_n(v, dim))
+            })
+            .collect(),
+        (5, 4 * dim),
+        &dev,
+    )?;
+    let saved = Tensor::zeros((7, dim), candle_core::DType::F32, &dev)?;
+    qsa_prepare_packed_with_history(
+        &input,
+        &w,
+        &w,
+        &cos,
+        &cos.zeros_like()?,
+        &pos,
+        Some(&offsets),
+        &slots,
+        &pending,
+        2,
+        2,
+        4,
+        1e-6,
+        false,
+        Some(&saved),
+    )?;
+    for (row, value) in saved
+        .to_vec2::<f32>()?
+        .iter()
+        .zip([30., 31., 0., 3., 0., 4., 9.])
+    {
+        assert_eq!(row, &vec![value; dim]);
+    }
+    assert_eq!(
+        pending.to_vec2::<f32>()?,
+        vec![vec![9.; dim], vec![3.; dim]]
+    );
     Ok(())
 }

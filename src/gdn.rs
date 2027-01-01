@@ -1,8 +1,10 @@
 // GDN (Gated Delta Net) operations module
 // Provides Rust interfaces for GDN CUDA and Metal kernels used in Qwen3.5's linear attention layers.
 
+mod projection;
 #[cfg_attr(feature = "metal", path = "gdn/verify_metal.rs")]
 pub mod verify;
+pub use projection::{unpack_projected, GgufQkvz};
 
 #[cfg(feature = "cuda")]
 use candle_core as candle;
@@ -3609,153 +3611,6 @@ fn unpack_projected_matches_strided_slices() -> Result<()> {
                 0.
             );
         }
-    }
-    Ok(())
-}
-
-/// Packed Qwen4 GDN QKVZ weights. The tile layout replaces the source
-/// Q8_0 matrix, retaining every quant and scale without a resident BF16 copy.
-#[cfg(feature = "cuda")]
-pub struct Q8Qkvz(Tensor);
-
-#[cfg(feature = "cuda")]
-impl Q8Qkvz {
-    pub fn new(weight: &candle_core::quantized::QTensor) -> Result<Self> {
-        let dev = weight.device();
-        if weight.dtype() != candle_core::quantized::GgmlDType::Q8_0
-            || weight.shape().dims() != [12288, 2048]
-            || crate::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80
-        {
-            candle_core::bail!("packed QKVZ requires [12288,2048] Q8_0 on SM80+");
-        }
-        let tiles = cuda_full_write_output(12288 * 64 * 34, DType::U8, &dev)?;
-        let rc = unsafe {
-            ffi::gdn_q8_pack(
-                weight.device_ptr()?.cast(),
-                crate::qwen4::get_cuda_ptr_mut(&tiles)?,
-                *dev.as_cuda_device()?.cu_stream() as i64,
-            )
-        };
-        if rc != 0 {
-            candle_core::bail!("GDN Q8_0 pack failed: {rc}");
-        }
-        Ok(Self(tiles))
-    }
-
-    fn expand(&self) -> Result<Tensor> {
-        let dev = self.0.device();
-        let w = cuda_full_write_output((12288, 2048), DType::BF16, dev)?;
-        let rc = unsafe {
-            ffi::gdn_q8_expand(
-                crate::qwen4::get_cuda_ptr(&self.0)?,
-                get_cuda_mut_ptr(&w)?,
-                *dev.as_cuda_device()?.cu_stream() as i64,
-            )
-        };
-        if rc != 0 {
-            candle_core::bail!("GDN Q8_0 expansion failed: {rc}");
-        }
-        Ok(w)
-    }
-
-    pub fn forward(&self, x: &Tensor, ba: &Tensor) -> Result<[Tensor; 4]> {
-        let dev = self.0.device();
-        let (rows, k) = x.dims2()?;
-        if k != 2048
-            || ba.dims() != [64, 2048]
-            || [x, ba]
-                .iter()
-                .any(|t| !dev.same_device(t.device()) || t.dtype() != DType::BF16)
-        {
-            candle_core::bail!(
-                "GDN Q8_0 requires BF16 [tokens,2048] and [64,2048] on the weight device"
-            );
-        }
-        if !(1..=8).contains(&rows)
-            || [x, ba]
-                .iter()
-                .any(|t| !t.is_contiguous() || t.layout().start_offset() % 4 != 0)
-        {
-            let qkvz = x.matmul(&self.expand()?.t()?)?;
-            let ba = x.matmul(&ba.t()?)?;
-            if let Some(outputs) = try_unpack_projected(&qkvz, &ba, 8192, 4096, 32)? {
-                return Ok(outputs);
-            }
-            return Ok([
-                qkvz.narrow(1, 0, 8192)?.contiguous()?,
-                qkvz.narrow(1, 8192, 4096)?.contiguous()?,
-                ba.narrow(1, 0, 32)?.contiguous()?,
-                ba.narrow(1, 32, 32)?.contiguous()?,
-            ]);
-        }
-        let alloc = |w: usize| cuda_full_write_output((rows, w), DType::BF16, dev);
-        let y = [alloc(8192)?, alloc(4096)?, alloc(32)?, alloc(32)?];
-        let rc = unsafe {
-            ffi::gdn_q8_project(
-                get_cuda_const_ptr(x)?,
-                crate::qwen4::get_cuda_ptr(&self.0)?,
-                get_cuda_const_ptr(ba)?,
-                get_cuda_mut_ptr(&y[0])?,
-                get_cuda_mut_ptr(&y[1])?,
-                get_cuda_mut_ptr(&y[2])?,
-                get_cuda_mut_ptr(&y[3])?,
-                rows as i32,
-                *dev.as_cuda_device()?.cu_stream() as i64,
-            )
-        };
-        if rc != 0 {
-            candle_core::bail!("GDN Q8_0 projection failed: {rc}");
-        }
-        Ok(y)
-    }
-}
-
-#[cfg(all(test, feature = "cuda"))]
-#[test]
-fn q8_qkvz_preserves_weights_and_bf16_projection() -> Result<()> {
-    use candle_core::quantized::{GgmlDType, QTensor};
-    let dev = Device::new_cuda(0)?;
-    let w = Tensor::randn(0f32, 0.05, (12288, 2048), &dev)?;
-    let w = QTensor::quantize_on_device(&w, GgmlDType::Q8_0, &dev)?;
-    let packed = Q8Qkvz::new(&w)?;
-    let dense = w.dequantize(&dev)?.to_dtype(DType::BF16)?;
-    let restore = |offset| {
-        dense
-            .narrow(0, offset, 4096)?
-            .reshape((2, 16, 128, 2048))?
-            .transpose(0, 1)?
-            .contiguous()?
-            .reshape((4096, 2048))
-    };
-    let expected = Tensor::cat(
-        &[dense.narrow(0, 0, 4096)?, restore(4096)?, restore(8192)?],
-        0,
-    )?;
-    assert_eq!(
-        (packed.expand()? - &expected)?
-            .to_dtype(DType::F32)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?,
-        0.
-    );
-    for n in [1, 2, 3, 4, 5, 6, 7, 8, 11] {
-        let x = Tensor::randn(0f32, 0.5, (n, 2048), &dev)?.to_dtype(DType::BF16)?;
-        let ba = Tensor::randn(0f32, 0.05, (64, 2048), &dev)?.to_dtype(DType::BF16)?;
-        let [qkv, z, b, a] = packed.forward(&x, &ba)?;
-        let y = Tensor::cat(&[qkv, z], 1)?;
-        let ba_diff = (Tensor::cat(&[b, a], 1)?.to_dtype(DType::F32)?
-            - x.matmul(&ba.t()?)?.to_dtype(DType::F32)?)?
-        .abs()?;
-        assert!(ba_diff.max_all()?.to_scalar::<f32>()? <= 0.03125);
-        let reference = x.matmul(&expected.t()?)?;
-        let diff = (y.to_dtype(DType::F32)? - reference.to_dtype(DType::F32)?)?.abs()?;
-        let max = diff.max_all()?.to_scalar::<f32>()?;
-        let mean = diff.mean_all()?.to_scalar::<f32>()?;
-        assert!(
-            max <= 0.03125 && mean < 1e-5,
-            "rows {n} max {max} mean {mean}"
-        );
     }
     Ok(())
 }

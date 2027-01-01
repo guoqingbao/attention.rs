@@ -1,4 +1,13 @@
 use core::ffi::{c_int, c_void};
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GdnQ8Layout {
+    pub hidden: i32,
+    pub key: i32,
+    pub value: i32,
+    pub heads: i32,
+}
+
 #[allow(dead_code)]
 extern "C" {
     pub fn ihc_decode(
@@ -2905,10 +2914,23 @@ extern "C" {
         stream: i64,
     );
 
-    // Grouped-Query varlen recurrence (num_k_heads != num_v_heads, fused q_scale)
-    pub fn gdn_q8_pack(weight: *const c_void, tiles: *mut c_void, stream: i64) -> i32;
+    pub fn gdn_q8_pack(
+        weight: *const c_void,
+        tiles: *mut c_void,
+        layout: GdnQ8Layout,
+        key_heads: i32,
+        rank: i32,
+        world: i32,
+        stream: i64,
+    ) -> i32;
     pub fn gdn_restore_rows(layers: *const *const c_void, count: i32, stream: i64) -> i32;
-    pub fn gdn_q8_expand(tiles: *const c_void, out: *mut c_void, stream: i64) -> i32;
+    pub fn gdn_q8_expand(
+        tiles: *const c_void,
+        out: *mut c_void,
+        layout: GdnQ8Layout,
+        bf16: bool,
+        stream: i64,
+    ) -> i32;
     pub fn gdn_q8_project(
         x: *const c_void,
         tiles: *const c_void,
@@ -2918,6 +2940,8 @@ extern "C" {
         beta: *mut c_void,
         alpha: *mut c_void,
         rows: i32,
+        layout: GdnQ8Layout,
+        bf16: bool,
         stream: i64,
     ) -> i32;
     pub fn gdn_unpack_bf16(

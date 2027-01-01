@@ -104,12 +104,25 @@ kernel void q4_pending(
     constant Index& p [[buffer(0)]], device const uchar *x [[buffer(1)]],
     device const long *pos [[buffer(2)]], device const uint *cu [[buffer(3)]],
     device const long *slots [[buffer(4)]], device float *pending [[buffer(5)]],
+    device float *history [[buffer(6)]],
     uint seq [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
     uint begin = cu ? cu[seq] : seq, end = cu ? cu[seq+1] : seq+1;
     if (begin >= end || end > p.rows || d >= p.dim || ulong(slots[seq]) >= p.slots) return;
     uint last = uint(pos[end-1]);
     if (last >= p.max_pos) return;
     uint rem = (last+1)%p.ratio, idx=uint(slots[seq])*p.dim+d;
+    if (history) {
+        // Sequence i owns [cu[i]+i, cu[i+1]+i] including its initial sum.
+        float running = uint(pos[begin]) % p.ratio ? pending[idx] : 0.0f;
+        history[(begin + seq) * p.dim + d] = running;
+        for (uint row = begin; row < end; ++row) {
+            running += pooled_key(x, row, d, p);
+            if ((uint(pos[row]) + 1) % p.ratio == 0) running = 0.0f;
+            history[(row + seq + 1) * p.dim + d] = running;
+        }
+        pending[idx] = running;
+        return;
+    }
     float sum = rem > end-begin ? pending[idx] : 0.0f;
     for (uint r=end-min(end-begin,rem); r<end; ++r) sum += pooled_key(x,r,d,p);
     pending[idx] = sum;

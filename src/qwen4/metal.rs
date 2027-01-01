@@ -90,7 +90,7 @@ fn offsets(cu: Option<&Tensor>, rows: usize, seqs: usize) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn qsa_prepare_packed(
+pub fn qsa_prepare_packed_with_history(
     x: &Tensor,
     qw: &Tensor,
     kw: &Tensor,
@@ -105,6 +105,7 @@ pub fn qsa_prepare_packed(
     ratio: usize,
     eps: f32,
     interleaved: bool,
+    history: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
     let (rows, width) = x.dims2()?;
     let dim = qw.dims1()?;
@@ -133,6 +134,17 @@ pub fn qsa_prepare_packed(
         || !(1..=u32::MAX as usize).contains(&ratio)
     {
         bail!("invalid Qwen4 packed projection, rotary tables or sequence state");
+    }
+    if let Some(buffer) = history {
+        if cu.is_none()
+            || buffer.dims() != [rows + seqs, dim]
+            || buffer.dtype() != DType::F32
+            || !buffer.is_contiguous()
+            || !x.device().same_device(buffer.device())
+            || buffer.elem_count() > u32::MAX as usize
+        {
+            bail!("invalid Qwen4 verification prefix buffer");
+        }
     }
     let p = [
         rows as u32,
@@ -175,7 +187,7 @@ pub fn qsa_prepare_packed(
     dispatch(
         "q4_pending",
         &p,
-        &[Some(x), Some(pos), cu, Some(slots), Some(pending)],
+        &[Some(x), Some(pos), cu, Some(slots), Some(pending), history],
         seqs,
         1,
         128,
@@ -825,7 +837,7 @@ mod tests {
         )?;
         let pos = Tensor::new(&[0i64, 1, 0], &dev)?;
         let cu = Tensor::new(&[0u32, 2, 3], &dev)?;
-        let (q, g) = qsa_prepare_packed(
+        let (q, g) = crate::qwen4::qsa_prepare_packed(
             &x,
             &w,
             &w,
@@ -849,7 +861,7 @@ mod tests {
         let g = g.to_vec2::<f32>()?;
         assert!(g[0].iter().all(|&v| v == 0.));
         assert!((g[1][1] - 2f32.sqrt()).abs() < 1e-5);
-        let (_, g) = qsa_prepare_packed(
+        let (_, g) = crate::qwen4::qsa_prepare_packed(
             &x.narrow(0, 0, 2)?,
             &w,
             &w,
