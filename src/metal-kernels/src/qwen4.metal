@@ -412,6 +412,86 @@ kernel void q4_merge_topk_chunk(
     }
 }
 
+// Match Candle's 2048-wide reduction tree. Each of the 256 threads
+// folds columns 1024, 512 and 256 apart before sharing partial sums.
+inline float ple_sum(thread const float *x, threadgroup float *scratch, uint tid, float eps, bool rms) {
+    #pragma clang fp contract(off) reassociate(off)
+    scratch[tid] = ((x[0]+x[4])+(x[2]+x[6])) + ((x[1]+x[5])+(x[3]+x[7]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) scratch[tid] += scratch[tid+128];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) scratch[tid] += scratch[tid+64];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float total = simd_sum(scratch[tid] + scratch[tid+32]);
+        // Store the denominator before division to avoid contracting to rsqrt.
+        if (tid == 0) scratch[0] = rms ? sqrt(total/2048.f + eps) : total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float result = scratch[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
+// One threadgroup per (token, hyper-connection). Keep the model's
+// intermediate rounding boundaries, including the products before summing.
+kernel void q4_ple_gate(
+    constant uint *p [[buffer(0)]], device const uchar *key [[buffer(1)]],
+    device const uchar *value [[buffer(2)]], device const uchar *query [[buffer(3)]],
+    device const uchar *wk [[buffer(4)]], device const uchar *wq [[buffer(5)]],
+    device const uchar *wc [[buffer(6)]], device uchar *gated [[buffer(7)]],
+    device uchar *conv [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    uint groups = p[0], ty = p[1];
+    float eps = as_type<float>(p[2]);
+    uint base = row*2048 + tid, norm = (row%groups)*2048 + tid;
+    uint vbase = (row/groups)*2048 + tid;
+    threadgroup float scratch[256];
+    float k[8], q[8], a[8], b[8];
+    for (uint i=0; i<8; ++i) {
+        k[i] = load_x(key, base+i*256, ty);
+        q[i] = load_x(query, base+i*256, ty);
+        a[i] = k[i]*k[i];
+        b[i] = q[i]*q[i];
+    }
+    float krms = ple_sum(a, scratch, tid, eps, true);
+    float qrms = ple_sum(b, scratch, tid, eps, true);
+    for (uint i=0; i<8; ++i) {
+        uint w = norm+i*256;
+        float kn = rounded_x((k[i]/krms)*(1.f+load_x(wk,w,ty)),ty);
+        float qn = rounded_x((q[i]/qrms)*(1.f+load_x(wq,w,ty)),ty);
+        a[i] = rounded_x(kn*qn,ty);
+    }
+    float dot = rounded_x(ple_sum(a, scratch, tid, eps, false),ty);
+    float d = rounded_x(dot * 0.02209708691207961f,ty);
+    float mag = rounded_x(sqrt(max(abs(d),1e-6f)),ty);
+    float gate = rounded_x((1.f/(1.f+exp(-sign(d)*mag))),ty);
+    for (uint i=0; i<8; ++i) {
+        b[i] = rounded_x(gate*load_x(value,vbase+i*256,ty),ty);
+        store_x(gated,base+i*256,ty,b[i]);
+        a[i] = b[i]*b[i];
+    }
+    float rms = ple_sum(a, scratch, tid, eps, true);
+    for (uint i=0; i<8; ++i)
+        store_x(conv,base+i*256,ty,(b[i]/rms)*(1.f+load_x(wc,norm+i*256,ty)));
+}
+
+// Prefill and verification read the full window without mutating slot history.
+kernel void q4_ple_short_conv(
+    constant uint *p [[buffer(0)]], device const uchar *x [[buffer(1)]],
+    device const float *weights [[buffer(2)]], device uchar *out [[buffer(3)]],
+    uint2 id [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    uint width=p[0], taps=p[1], dilation=p[2], ty=p[3];
+    if (id.x>=width) return;
+    float acc = 0.f;
+    for (uint t=0; t<taps; ++t)
+        acc += load_x(x,(id.y+t*dilation)*width+id.x,ty)*weights[id.x*taps+t];
+    float z = rounded_x(acc,ty);
+    store_x(out,id.y*width+id.x,ty,z*(1.f/(1.f+exp(-z))));
+}
+
 kernel void q4_ple(
     constant uint *p [[buffer(0)]], device const uchar *x [[buffer(1)]],
     device const float *weights [[buffer(2)]], device uchar *state [[buffer(3)]],

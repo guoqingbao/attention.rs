@@ -685,6 +685,53 @@ pub fn gated_rmsnorm_sigmoid_mul(
         .to_dtype(x_c.dtype())
 }
 
+/// Split a packed convolution into contiguous heads for prefill and verification.
+#[cfg(feature = "metal")]
+pub fn try_split_norm(
+    x: &Tensor,
+    key_heads: usize,
+    value_heads: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let (n, width) = x.dims2()?;
+    let heads = key_heads.saturating_mul(2).saturating_add(value_heads);
+    if !x.device().is_metal()
+        || !matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+        || !x.is_contiguous()
+        || key_heads == 0
+        || value_heads == 0
+        || n == 0
+        || width != heads.saturating_mul(128)
+        || x.elem_count() > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    // Each SIMD group writes all 128 channels of one output head.
+    let output = |h: usize| unsafe { Tensor::empty_((n, h, 128), x.dtype(), x.device()) };
+    let (q, k, v) = (output(key_heads)?, output(key_heads)?, output(value_heads)?);
+    let slices = [
+        get_metal_slice(x)?,
+        get_metal_slice(&q)?,
+        get_metal_slice(&k)?,
+        get_metal_slice(&v)?,
+    ];
+    let dev = slices[0].storage.device();
+    let encoder = dev.command_encoder()?;
+    metal_kernels::call_gdn_split_norm(
+        dev.device(),
+        encoder.as_ref(),
+        metal_kernels::Kernels::default(),
+        x.dtype(),
+        slices
+            .each_ref()
+            .map(|s| (s.storage.buffer(), s.offset_in_bytes)),
+        n as u32,
+        key_heads as u32,
+        heads as u32,
+    )
+    .map_err(candle_core::Error::wrap)?;
+    Ok(Some((q, k, v)))
+}
+
 #[cfg(feature = "metal")]
 pub fn l2_norm_last_dim(input: &Tensor, eps: f64) -> Result<Tensor> {
     let input_c = ensure_contiguous(input)?;
@@ -3451,13 +3498,24 @@ pub fn try_split_norm(
     Ok(Some((q, k, v)))
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn split_norm_matches_contiguous_heads() -> Result<()> {
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
-    for n in [3, 8, 129] {
+    #[cfg(feature = "metal")]
+    let dev = candle_core::Device::new_metal(0)?;
+    for (n, dtype) in [
+        (3, DType::BF16),
+        (8, DType::BF16),
+        (129, DType::BF16),
+        #[cfg(feature = "metal")]
+        (8, DType::F32),
+        #[cfg(feature = "metal")]
+        (1, DType::F16),
+    ] {
         let x = Tensor::randn(0f32, 0.1, (n + 1, 8192), &dev)?
-            .to_dtype(DType::BF16)?
+            .to_dtype(dtype)?
             .narrow(0, 1, n)?;
         let (q, k, v) = try_split_norm(&x, 16, 32)?.unwrap();
         let norm =

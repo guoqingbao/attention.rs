@@ -383,6 +383,91 @@ pub fn qsa_paged_groups_metal(
     Ok(Some(selected))
 }
 
+/// Fuse the three grouped norms and gate for 2048-wide Qwen4 streams.
+pub fn try_ple_gate(
+    key: &Tensor,
+    value: &Tensor,
+    query: &Tensor,
+    norms: [&Tensor; 3],
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (tokens, groups, width) = query.dims3()?;
+    let device = query.device();
+    let dtype = query.dtype();
+    let Ok(kind) = ty(query) else {
+        return Ok(None);
+    };
+    if !device.is_metal()
+        || width != 2048
+        || tokens == 0
+        || groups == 0
+        || query.elem_count() > u32::MAX as usize
+        || key.dims() != query.dims()
+        || value.dims() != [tokens, width]
+        || norms.iter().any(|w| w.dims() != [groups, width])
+        || [key, value, query]
+            .into_iter()
+            .chain(norms)
+            .any(|x| x.dtype() != dtype || !x.is_contiguous() || !device.same_device(x.device()))
+    {
+        return Ok(None);
+    }
+    let shape = (tokens, groups * width);
+    // Each group writes all 2048 outputs to both tensors before either is read.
+    let gated = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let conv = unsafe { Tensor::empty_(shape, dtype, device)? };
+    let [wk, wq, wc] = norms;
+    dispatch(
+        "q4_ple_gate",
+        &[groups as u32, kind, eps.to_bits()],
+        &[key, value, query, wk, wq, wc, &gated, &conv].map(Some),
+        tokens * groups,
+        1,
+        256,
+    )?;
+    Ok(Some((gated, conv)))
+}
+
+/// Apply the dilated taps and SiLU without committing speculative history.
+pub fn try_ple_short_conv(
+    input: &Tensor,
+    weight: &Tensor,
+    rows: usize,
+    dilation: usize,
+) -> Result<Option<Tensor>> {
+    let Ok((width, taps)) = weight.dims2() else {
+        return Ok(None);
+    };
+    let Ok(kind) = ty(input) else {
+        return Ok(None);
+    };
+    let device = input.device();
+    if !device.is_metal()
+        || [rows, width, taps, dilation]
+            .iter()
+            .any(|&n| n == 0 || n > u32::MAX as usize)
+        || input.dims() != [rows + (taps - 1) * dilation, width]
+        || input.elem_count() > u32::MAX as usize
+        || !input.is_contiguous()
+        || weight.dtype() != DType::F32
+        || !weight.is_contiguous()
+        || !device.same_device(weight.device())
+    {
+        return Ok(None);
+    }
+    // The grid covers every channel in each output row.
+    let y = unsafe { Tensor::empty_((rows, width), input.dtype(), device)? };
+    dispatch(
+        "q4_ple_short_conv",
+        &[width as u32, taps as u32, dilation as u32, kind],
+        &[Some(input), Some(weight), Some(&y)],
+        width.div_ceil(128),
+        rows,
+        128,
+    )?;
+    Ok(Some(y))
+}
+
 pub fn ple_conv_update_slots(
     input: &Tensor,
     weights: &Tensor,

@@ -5,7 +5,7 @@ pub(crate) mod metal;
 #[cfg(feature = "metal")]
 pub use self::metal::{
     hc_write, ple_conv_update_slots, qsa_metal_workspace, qsa_paged_groups_metal,
-    qsa_prepare_packed, qsa_sparse_attention,
+    qsa_prepare_packed, qsa_sparse_attention, try_ple_gate, try_ple_short_conv,
 };
 
 #[cfg(feature = "cuda")]
@@ -2550,10 +2550,14 @@ fn qsa_q8_matches_unpacking_physical_pages() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn ple_gate_matches_model_rounding() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
     for dtype in [DType::BF16, DType::F16, DType::F32] {
         let (tokens, groups, h) = (128, 4, 2048);
         let random = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &dev)?.to_dtype(dtype);
@@ -2808,10 +2812,14 @@ pub fn try_ple_short_conv(
     }
     Ok(Some(y))
 }
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 #[test]
 fn ple_short_conv_matches_separate_taps() -> Result<()> {
+    use candle_core::{DType, Device};
+    #[cfg(feature = "cuda")]
     let dev = Device::new_cuda(0)?;
+    #[cfg(feature = "metal")]
+    let dev = Device::new_metal(0)?;
     for dtype in [DType::BF16, DType::F16, DType::F32] {
         for (n, d, h, k) in [
             (2, 1, 8192, 4),
