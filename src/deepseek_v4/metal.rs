@@ -785,29 +785,33 @@ impl Work {
             }
             p = Pass::new(dev, queue, order);
         }
-        self.routed(&p, l, staging)?;
+        self.routed(&p, &l.banks, l.router.0.n, l.routes(), staging)?;
+        self.post(&p, l.routes())?;
         Ok(p)
     }
-    fn routed(&self, p: &Pass<'_>, l: &Layer, staging: &[Buffer; 3]) -> Result<()> {
+
+    // Each projection has its own packing. Staging changes the expert
+    // indices to route order but preserves each bank's original row stride.
+    fn routed(
+        &self,
+        p: &Pass<'_>,
+        banks: &[Bank; 3],
+        experts: usize,
+        routes: usize,
+        staging: &[Buffer; 3],
+    ) -> Result<()> {
         let mv = |j: usize, x: &Buffer, y: &Buffer| {
-            let b = &l.banks[j];
+            let b = &banks[j];
             let (w, n, ids) = match &b.resident {
-                Some(w) => (w, l.router.0.n, &self.ids),
-                None => (&staging[j], l.routes(), &self.order),
+                Some(w) => (w, experts, &self.ids),
+                None => (&staging[j], routes, &self.order),
             };
-            b.matrix.apply(p, w, x, y, 0, l.routes(), n, ids, j != 2)
+            b.matrix.apply(p, w, x, y, 0, routes, n, ids, j != 2)
         };
         mv(0, &self.x, &self.gate)?;
         mv(1, &self.x, &self.up)?;
-        p.run(
-            "glu",
-            l.routes() * F / 256,
-            256,
-            &[&self.gate, &self.up],
-            &[],
-        )?;
-        mv(2, &self.gate, &self.down)?;
-        self.post(p, l.routes())
+        p.run("glu", routes * F / 256, 256, &[&self.gate, &self.up], &[])?;
+        mv(2, &self.gate, &self.down)
     }
 }
 

@@ -671,3 +671,91 @@ fn extended_packed_experts_match_candle() -> Result<()> {
     assert!(Matrix::new(&draft, 1, 32, 128)?.packed.is_none());
     Ok(())
 }
+
+// The 1214 IQ1_S checkpoint uses Q1_0 gate/up and IQ1_S down in layer 14.
+// Keep the real intermediate width. Three Q1_0 blocks per input row also
+// catch code that assumes all packed rows have a multiple of 256 elements.
+#[test]
+fn mixed_q1_iq1_routed_experts() -> Result<()> {
+    const WIDTH: usize = 384;
+    const EXPERTS: usize = 8;
+    let device = Device::new_metal(0)?;
+    let d = device.as_metal_device()?.device();
+    let queue = d.new_command_queue();
+    let mut work = Work::new(d);
+    let ids = [7u32, 2, 0, 6, 1, 4];
+    work.ids = upload(d, bytemuck::cast_slice(&ids));
+    let mut x = [0f32; WIDTH];
+    x[WIDTH - 1] = 1.;
+    work.x = floats(d, &x);
+
+    let bank = |ty: G, n: usize, c: usize, gate: bool| -> Result<Bank> {
+        let row = c / ty.block_size() * ty.type_size();
+        let mut data = memmap2::MmapMut::map_anon(EXPERTS * n * row)?;
+        for (id, expert) in data.chunks_exact_mut(n * row).enumerate() {
+            // Only the final hidden channel contributes. Use opposite signs
+            // for gate and up, and an expert-dependent scale on each bank.
+            let scale = half::f16::from_f32((id + 1) as f32 / 8.).to_le_bytes();
+            if ty == G::Q1_0 {
+                let block = &mut expert[n * row - ty.type_size()..];
+                block[..2].copy_from_slice(&scale);
+                if gate {
+                    block[17] = 0x80;
+                }
+            } else {
+                // IQ1_S codebook entry zero decodes to -0.875 times the scale.
+                for r in expert.chunks_exact_mut(row) {
+                    r[row - ty.type_size()..][..2].copy_from_slice(&scale);
+                }
+            }
+        }
+        let mut w = Weights::default();
+        w.insert_gguf(
+            "test".into(),
+            Arc::new(data.make_read_only()?),
+            0,
+            vec![EXPERTS, n, c],
+            ty,
+        )?;
+        let raw = w.get("test", &[EXPERTS, n, c])?;
+        Ok(Bank {
+            matrix: Matrix::new(raw, n, c, EXPERTS)?,
+            data: BankData::Packed(raw.clone()),
+            resident: None,
+        })
+    };
+    let mut banks = [
+        bank(G::Q1_0, F, WIDTH, true)?,
+        bank(G::Q1_0, F, WIDTH, false)?,
+        bank(G::IQ1_S, WIDTH, F, false)?,
+    ];
+    let staging = banks
+        .each_ref()
+        .map(|bank| d.new_buffer((K * bank.matrix.bytes) as u64, SHARED));
+    for resident in [false, true] {
+        for (bank, dst) in banks.iter_mut().zip(&staging) {
+            if resident {
+                let BankData::Packed(raw) = &bank.data else {
+                    unreachable!()
+                };
+                bank.resident = Some(upload(d, raw.bytes()));
+            } else {
+                bank.stage(&ids, dst)?;
+            }
+        }
+        work.down = floats(d, &[f32::NAN; K * WIDTH]);
+        let p = Pass::new(d, &queue, &work.order);
+        work.routed(&p, &banks, EXPERTS, K, &staging)?;
+        p.finish()?;
+        for (&id, row) in ids.iter().zip(read::<f32>(&work.down).chunks_exact(WIDTH)) {
+            let s = (id + 1) as f32 / 8.;
+            let expected = 0.875 * s * s * s / (1. + (-s).exp());
+            assert!(
+                row.iter().all(|&v| (v - expected).abs() < 1e-5),
+                "resident={resident}, expert={id}, expected={expected}, got={}",
+                row[0]
+            );
+        }
+    }
+    Ok(())
+}
