@@ -42,4 +42,4 @@ jobs:
           fi
       - name: Run DeepSeek Metal GPU tests
         if: steps.device.outputs.available == 'true'
-        run: cargo test --features metal --lib deepseek_v4::decoder::tests -- --test-threads=1
+        run: cargo test --features metal --lib deepseek_v4::decoder::tests -- --include-ignored --test-threads=1

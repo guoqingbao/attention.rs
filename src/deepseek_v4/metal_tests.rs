@@ -93,6 +93,15 @@ fn packed_experts_and_engram_rows() -> Result<()> {
     Ok(())
 }
 
+// Metal may normalize with a rounded reciprocal. Allow two FP32 epsilons
+// on nonzero attention outputs while checking skipped values exactly.
+fn check_normalized(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() <= 2. * f32::EPSILON * expected.abs(),
+        "expected {expected}, got {actual}"
+    );
+}
+
 #[test]
 fn paged_attention_sink_and_stable_index_selection() -> Result<()> {
     let device = Device::new_metal(0)?;
@@ -125,7 +134,9 @@ fn paged_attention_sink_and_stable_index_selection() -> Result<()> {
     assert!(picks[..511].iter().copied().eq(0..511));
     assert_eq!(picks[511], 1029);
     for row in read::<f32>(&w.out).chunks_exact(512) {
-        assert_eq!(&row[..448], &[1.; 448]);
+        for &v in &row[..448] {
+            check_normalized(v, 1.);
+        }
         assert_eq!(&row[448..], &[0.; 64]);
     }
     Ok(())
@@ -424,7 +435,7 @@ fn compressed_keys_follow_paged_ranking_and_skip_evicted_window_rows() -> Result
         p.finish()?;
         assert_eq!(read::<u32>(&w.pick)[511], 512);
         for head in read::<f32>(&w.out).chunks_exact(512) {
-            assert_eq!(head[0], 1.);
+            check_normalized(head[0], 1.);
             assert!(head[1..].iter().all(|&v| v == 0.));
         }
     }
@@ -486,7 +497,7 @@ fn dspark_reads_prefix_and_all_noise_rows_without_publishing_them() -> Result<()
         )?;
         p.finish()?;
         for head in read::<f32>(&w.out).chunks_exact(512) {
-            assert_eq!(head[0], 16.); // (7 + 7 + 14 + 21 + 28 + 35 + sink) / 7
+            check_normalized(head[0], 16.); // (7 + 7 + 14 + 21 + 28 + 35 + sink) / 7
             assert!(head[1..].iter().all(|&v| v == 0.));
         }
         assert_eq!(read::<f32>(&window), history);
