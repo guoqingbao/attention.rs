@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <cublas_v2.h>
 
 extern "C" int gguf_unpack_expert_cuda(const void *, const uint32_t *, void *, size_t, int, cudaStream_t);
@@ -86,6 +87,10 @@ struct alignas(16) QuantTile {
 };
 constexpr int MaxContext = 1024 * 1024;
 constexpr int LocalScores = 128 * 1024, RankTile = 32;
+// DeepSeek V4.1 Flash's second-level indexers reuse the block shortlist
+// computed by the last compressor, including the newest (possibly partial) block.
+constexpr int CandidateSource = 20, CandidateBlocks = 2048, BlockWidth = 8;
+constexpr int CandidateSpan = CandidateBlocks * BlockWidth;
 struct Work {
     State state;
     int pos, token;
@@ -98,6 +103,7 @@ struct Work {
     int expert_offset;
     alignas(16) float iq[4096], ik[128], iw[32], draft_rank[V / 8], latent[512];
     int pick[512];
+    alignas(16) int candidates[CandidateBlocks];
     float x[D], y[D], mix[8 * 25], a[24], f[24], qr[1280], q[H * 512], kv[512], out[H * 512], z[8192];
     // After indexing and before MoE these projections are dead. The
     // split decode kernel needs scratch separate from its selected rows.
@@ -779,14 +785,24 @@ __global__ void index_query(Work *w) {
     float s = exp2f(ceilf(log2f(fmaxf(1.e-30f, warp_reduce_max(fabsf(x)) / 6))));
     w->iq[j] = s * round4(x / s);
 }
-__global__ void rank_keys(Work *w, int src, int ratio) {
+// Candidate blocks are stored in chronological order, so only the final
+// block can be short. Never score an unwritten key or a future draft row.
+__device__ __forceinline__ int candidate_count(int n) {
+    return CandidateSpan - BlockWidth + (n - 1) % BlockWidth + 1;
+}
+__device__ __forceinline__ int key_index(const int *blocks, int i) {
+    return blocks ? blocks[i / BlockWidth] * BlockWidth + i % BlockWidth : i;
+}
+__global__ void rank_keys(Work *w, int src, int ratio, bool restrict_keys) {
     w += blockIdx.z;
     int i = blockIdx.x * 4 + threadIdx.y;
     int n = (w->pos + 1) / ratio;
+    const int *blocks = restrict_keys && n > CandidateSpan ? w->candidates : nullptr;
+    if (blocks) n = candidate_count(n);
     float *rank = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
     for (; i < n && n > 512; i += gridDim.x * 4) {
         int j = threadIdx.x * 4;
-        const auto &row = keys(w, (i + 1) * ratio - 1, src);
+        const auto &row = keys(w, (key_index(blocks, i) + 1) * ratio - 1, src);
         unsigned codes = row.index[j / 2] | (row.index[j / 2 + 1] << 8);
         float s = scale(row.exponent[j / 32]);
         float4 k = make_float4(s * fp4(codes), s * fp4(codes >> 4), s * fp4(codes >> 8), s * fp4(codes >> 12));
@@ -803,18 +819,12 @@ __device__ __forceinline__ unsigned score_key(float x) {
     unsigned bits = __float_as_uint(x);
     return bits ^ (bits >> 31 ? ~0u : 0x80000000u);
 }
-// Find the 512th score, then emit the selected positions in history order.
-// The small path keeps its keys locally. Long contexts use four byte passes
-// so the per-thread array and local-memory traffic stay bounded.
-__global__ void top512(Work *w, int ratio) {
-    w += blockIdx.z;
-    int n = (w->pos + 1) / ratio;
-    float *rank = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
-    if (n <= 512)
-        return;
+// Select by score and emit absolute positions in history order, breaking
+// ties by position. One CTA of 512 threads owns each query.
+__device__ void select_top(const float *rank, int n, int count, int *pick, const int *blocks) {
     int t = threadIdx.x;
     unsigned prefix = 0;
-    int left = 512;
+    int left = count;
     if (n <= 16384) {
         unsigned key[32];
         for (int i = t; i < n; i += 512)
@@ -881,13 +891,45 @@ __global__ void top512(Work *w, int ratio) {
         int ties = eq + (before >> 16);
         int idx = used + (before & 65535) + min(left, ties);
         if (i < n && (k > prefix || (k == prefix && ties < left)))
-            w->pick[idx] = i;
+            pick[idx] = key_index(blocks, i);
         used += total & 65535;
         eq += total >> 16;
         __syncthreads();
-        if (used + min(left, eq) == 512)
+        if (used + min(left, eq) == count)
             break;
     }
+}
+
+__global__ void top512(Work *w, int ratio, bool restrict_keys) {
+    w += blockIdx.z;
+    int n = (w->pos + 1) / ratio;
+    if (n <= 512) return;
+    const int *blocks = restrict_keys && n > CandidateSpan ? w->candidates : nullptr;
+    if (blocks) n = candidate_count(n);
+    float *rank = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
+    select_top(rank, n, 512, w->pick, blocks);
+}
+
+__global__ void shortlist(Work *w) {
+    w += blockIdx.z;
+    int n = w->pos + 1;
+    if (n <= CandidateSpan) return;
+    // Before q_b, q is free for the shorter rows. On long rows the full
+    // scores are external and the local ranking array fits 1M / 8 maxima.
+    static_assert(LocalScores >= MaxContext / BlockWidth && H * 512 >= LocalScores / BlockWidth);
+    const float *scores = n <= LocalScores ? w->rank : w->long_scores + size_t(blockIdx.z) * MaxContext;
+    float *maxima = n <= LocalScores ? w->q : w->rank;
+    int last = (n - 1) / BlockWidth;
+    for (int b = threadIdx.x; b < last; b += blockDim.x) {
+        float best = scores[b * BlockWidth];
+        #pragma unroll
+        for (int j = 1; j < BlockWidth; ++j)
+            best = fmaxf(best, scores[b * BlockWidth + j]);
+        maxima[b] = best;
+    }
+    if (!threadIdx.x) maxima[last] = CUDART_INF_F;
+    __syncthreads();
+    select_top(maxima, last + 1, CandidateBlocks, w->candidates, nullptr);
 }
 
 // Decode only selected rows, once per query, sharing them across all
@@ -1680,12 +1722,16 @@ void before_moe(cudaStream_t s, Work *w, const Layer *layer, int i, bool indexed
         // width. A stream finishes selecting each tile before reusing it.
         // Short prompts rank entirely in each Work's local score array.
         // Submit them in one launch even on a long-context server.
-        int tile = max_length <= LocalScores * ratio ? n : RankTile;
-        int blocks = std::min(512, (max_length / ratio + 3) / 4);
+        bool restrict_keys = i > CandidateSource;
+        int width = restrict_keys ? std::min(max_length, CandidateSpan) : max_length / ratio;
+        int tile = width <= LocalScores ? n : RankTile;
+        int blocks = std::min(512, (width + 3) / 4);
         for (int r = 0; r < n; r += tile) {
             int rows = std::min(tile, n - r);
-            rank_keys<<<dim3(blocks, 1, rows), dim3(32, 4), 0, s>>>(w + r, src, ratio);
-            top512<<<dim3(1, 1, rows), 512, 0, s>>>(w + r, ratio);
+            rank_keys<<<dim3(blocks, 1, rows), dim3(32, 4), 0, s>>>(w + r, src, ratio, restrict_keys);
+            top512<<<dim3(1, 1, rows), 512, 0, s>>>(w + r, ratio, restrict_keys);
+            if (i == CandidateSource && max_length > CandidateSpan)
+                shortlist<<<dim3(1, 1, rows), 512, 0, s>>>(w + r);
         }
     }
     mv<H * 512, 1280>(s, l.qb, w->qr, w->q, w, nullptr, false, n, ops);
@@ -2242,23 +2288,30 @@ extern "C" int ds41_rows(cudaStream_t s, Work *w, const uint8_t *src) {
 extern "C" int ds41_output(cudaStream_t s, Work *w, float *dst) {
     return cudaMemcpyAsync(dst, w->logits, sizeof(w->logits), cudaMemcpyDeviceToDevice, s);
 }
-// Stages after the last compressor need its exact packed row, including
-// the index scales. Each token's page table has already been uploaded.
+// Stages after the last compressor need its packed key and the per-query
+// block shortlist. Transport both as raw bits across pipeline boundaries.
+constexpr size_t SharedBytes = sizeof(SharedKeys) + CandidateBlocks * sizeof(int);
 __global__ void exchange_rows(Work *w, uint4 *data, bool send, bool shared) {
     constexpr int state = sizeof(State) / sizeof(uint4);
-    int width = state + (shared ? sizeof(SharedKeys) / sizeof(uint4) : 0);
+    constexpr int start = state + sizeof(SharedKeys) / sizeof(uint4);
+    int width = state + (shared ? SharedBytes / sizeof(uint4) : 0);
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     w += blockIdx.y;
     auto &remote = data[blockIdx.y * width + i];
+    if (i >= start && w->pos < CandidateSpan) {
+        if (send) remote = make_uint4(0, 0, 0, 0);
+        return;
+    }
     auto &local = i < state ? reinterpret_cast<uint4 *>(&w->state)[i]
-                            : reinterpret_cast<uint4 *>(&keys(w, w->pos, 3))[i - state];
+                  : i < start ? reinterpret_cast<uint4 *>(&keys(w, w->pos, 3))[i - state]
+                              : reinterpret_cast<uint4 *>(w->candidates)[i - start];
     if (send) remote = local;
     else local = remote;
 }
 extern "C" int ds41_exchange(cudaStream_t s, Work *w, float *data, bool send, int n, bool shared) {
     static_assert(sizeof(State) == (4 * D + 4) * sizeof(float));
-    size_t bytes = sizeof(State) + (shared ? sizeof(SharedKeys) : 0);
+    size_t bytes = sizeof(State) + (shared ? SharedBytes : 0);
     exchange_rows<<<dim3((bytes + 4095) / 4096, n), 256, 0, s>>>(w, reinterpret_cast<uint4 *>(data), send, shared);
     // Short prompts skip reranking. Reconstruct their selected rows once
     // after all keys in this wave are visible on the receiving device.
