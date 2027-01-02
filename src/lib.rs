@@ -27,7 +27,7 @@ use paged_attention::{paged_attention, reshape_and_cache};
 use scale_update::kv_scale_update;
 pub mod fused_rope;
 pub mod mask;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod sampler;
 pub mod sort;
 pub mod topk;

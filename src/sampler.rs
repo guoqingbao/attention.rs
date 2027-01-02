@@ -1,8 +1,7 @@
 use candle_core::{Result, Tensor};
 #[cfg(feature = "cuda")]
 use kernels::ffi;
-#[cfg(feature = "metal")]
-use metal;
+#[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "cuda")]
@@ -18,24 +17,23 @@ struct SamplingWorkspace {
     tokens: CudaSlice<u32>,
 }
 
+#[cfg(feature = "cuda")]
 pub struct Sampler {
     token_pos: AtomicU64,
-    #[cfg(feature = "cuda")]
     workspace: parking_lot::Mutex<Option<SamplingWorkspace>>,
 }
 
+#[cfg(feature = "cuda")]
 impl Sampler {
     pub fn new() -> Self {
         Self {
             token_pos: AtomicU64::new(0),
-            #[cfg(feature = "cuda")]
             workspace: parking_lot::Mutex::new(None),
         }
     }
 
     /// Sample all vocabulary entries with independent Philox draws per row.
     /// A negative infinity masks a token. Every row must have a finite candidate.
-    #[cfg(feature = "cuda")]
     pub fn sample_full_cuda(
         &self,
         logits: &Tensor,
@@ -109,7 +107,6 @@ impl Sampler {
         Ok(ids)
     }
 
-    #[cfg(feature = "cuda")]
     pub fn sample_cuda(
         &self,
         logits: &Tensor,
@@ -233,11 +230,69 @@ impl Sampler {
 
         Ok(host_out.into_iter().map(|x| x as u32).collect())
     }
+}
 
-    #[cfg(feature = "metal")]
-    pub fn sample(&self, _: &Tensor, _: usize, _: f32, _: f32, _: u64) -> Result<Vec<u32>> {
-        candle_core::bail!("Sampler requires CUDA or Metal device")
+/// Sample selected rows of a Metal logits matrix. Each draw supplies its
+/// (source row, temperature, independent seed). Results follow draw order.
+/// Reusing a seed replays the same noise, regardless of batch layout.
+#[cfg(feature = "metal")]
+pub fn sample_full_metal(logits: &Tensor, draws: &[(usize, f32, u64)]) -> Result<Vec<u32>> {
+    use candle_core::{backend::BackendStorage, DType, Storage};
+    let (batch, vocab) = logits.dims2()?;
+    if !logits.device().is_metal()
+        || !matches!(logits.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        candle_core::bail!("Expected F32, F16 or BF16 Metal logits");
     }
+    if draws.is_empty() {
+        return Ok(Vec::new());
+    }
+    if vocab == 0 || vocab > i32::MAX as usize || logits.elem_count() > u32::MAX as usize {
+        candle_core::bail!("Invalid sampling shape [{batch}, {vocab}]");
+    }
+    let mut rows = Vec::with_capacity(draws.len());
+    for &(row, temperature, seed) in draws {
+        if row >= batch || !temperature.is_finite() || temperature <= 0. {
+            candle_core::bail!("Invalid sampling row {row} or temperature {temperature}");
+        }
+        rows.push([
+            row as u32,
+            temperature.to_bits(),
+            seed as u32,
+            (seed >> 32) as u32,
+        ]);
+    }
+    let logits = logits.to_dtype(DType::F32)?.contiguous()?;
+    let tokens = Tensor::zeros(rows.len(), DType::U32, logits.device())?;
+    {
+        let (input, layout) = logits.storage_and_layout();
+        let (output, _) = tokens.storage_and_layout();
+        let (Storage::Metal(input), Storage::Metal(output)) = (&*input, &*output) else {
+            candle_core::bail!("Expected Metal buffers");
+        };
+        let dev = input.device();
+        let words = metal_kernels::sample_full_scratch_words(rows.len(), vocab);
+        let scratch = dev.new_buffer(words, DType::U32, "sample_full")?;
+        let encoder = dev.command_encoder()?;
+        metal_kernels::call_sample_full(
+            dev.device(),
+            encoder.as_ref(),
+            (input.buffer(), layout.start_offset() * size_of::<f32>()),
+            &scratch,
+            output.buffer(),
+            &rows,
+            vocab as u32,
+        )
+        .map_err(candle_core::Error::wrap)?;
+    }
+    let ids = tokens.to_vec1::<u32>()?;
+    if let Some(i) = ids.iter().position(|&id| id as usize >= vocab) {
+        candle_core::bail!(
+            "Invalid or fully masked logits in sampling row {}",
+            draws[i].0
+        );
+    }
+    Ok(ids)
 }
 
 /// Multi-block greedy sampling for small batches with large vocabularies.
@@ -379,6 +434,93 @@ mod full_sampling_tests {
             assert!(sampler.sample_full_cuda(&valid, temp, 0).is_err());
         }
         assert_eq!(sampler.sample_full_cuda(&valid, 1., 0)?, [0]);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    #[test]
+    fn full_metal_distribution_and_replay() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let logits = Tensor::from_slice(
+            &[0f32, 2f32.ln(), 4f32.ln(), f32::NEG_INFINITY],
+            (1, 4),
+            &dev,
+        )?;
+        let n = 16384;
+        for (temperature, weights) in [(1., [1., 2., 4.]), (0.5, [1., 4., 16.])] {
+            let draws: Vec<_> = (0..n).map(|seed| (0, temperature, seed << 32)).collect();
+            let ids = sample_full_metal(&logits, &draws)?;
+            assert_eq!(
+                &ids[120..140],
+                sample_full_metal(&logits, &draws[120..140])?
+            );
+            let mut counts = [0; 3];
+            for id in ids {
+                counts[id as usize] += 1;
+            }
+            for (count, weight) in counts.into_iter().zip(weights) {
+                let expected = weight / weights.iter().sum::<f64>();
+                assert!((count as f64 / n as f64 - expected).abs() < 0.02);
+            }
+        }
+        // Large equal logits must still sample both tokens at low temperature.
+        let ties = Tensor::full(1e6f32, (1, 2), &dev)?;
+        let draws: Vec<_> = (0..1024).map(|seed| (0, 1e-6, seed)).collect();
+        let sum: u32 = sample_full_metal(&ties, &draws)?.iter().sum();
+        assert!((440..585).contains(&sum));
+        Ok(())
+    }
+
+    #[test]
+    fn full_metal_views_masks_and_tails() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        for vocab in [1, 129, 151937, 248320] {
+            let mut data = vec![f32::NEG_INFINITY; vocab * 3];
+            data[vocab] = 0.;
+            data[3 * vocab - 1] = 0.;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let view = Tensor::from_slice(&data, (3, vocab), &dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, 2)?;
+                for input in [view.clone(), view.t()?.contiguous()?.t()?] {
+                    assert_eq!(
+                        sample_full_metal(&input, &[(1, 0.8, 3), (0, 1., 4)])?,
+                        [vocab as u32 - 1, 0]
+                    );
+                }
+            }
+        }
+        let flat = Tensor::zeros((1, 4097), DType::F32, &dev)?;
+        let draws: Vec<_> = (0..512).map(|seed| (0, 1., seed)).collect();
+        let ids = sample_full_metal(&flat, &draws)?;
+        assert!(ids.iter().any(|&id| id >= 3072));
+        assert!(ids.iter().any(|&id| id < 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn full_metal_invalid_inputs() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut data = vec![0f32; 258];
+            if bad == f32::NEG_INFINITY {
+                data[129..].fill(bad);
+            }
+            data[257] = bad;
+            let logits = Tensor::from_vec(data, (2, 129), &dev)?;
+            assert!(sample_full_metal(&logits, &[(0, 1., 1), (1, 1., 2)]).is_err());
+            assert!(sample_full_metal(&logits, &[(0, 1., 1)]).is_ok());
+        }
+        let logits = Tensor::zeros((1, 1), DType::F32, &dev)?;
+        for temp in [0., -1., f32::INFINITY, f32::NAN] {
+            assert!(sample_full_metal(&logits, &[(0, temp, 42)]).is_err());
+        }
+        assert!(sample_full_metal(&logits, &[(1, 1., 42)]).is_err());
         Ok(())
     }
 }
