@@ -207,10 +207,18 @@ kernel void pair(device float *kv, device const float *gate, device float *histo
         pair[512 + j] = gate[j];
     }
 }
+// The layer-20 shortlist contains logical blocks of eight keys, before
+// translation through the request's physical page table.
+constant constexpr uint BlockWidth = 8;
+inline uint key_index(device const uint *blocks, uint i) {
+    return blocks ? blocks[i / BlockWidth] * BlockWidth + i % BlockWidth : i;
+}
 kernel void rank(device const float *q, device const float *weights, device const float *keys,
-                 device const uint *pages, device uint *scores, constant uint &ratio,
-                 uint i [[threadgroup_position_in_grid]], uint t [[thread_index_in_simdgroup]]) {
-    uint k = slot(pages, (i + 1) * ratio - 1) * 128;
+                 device const uint *pages, device uint *scores, device const uint *blocks,
+                 constant uint2 &p, uint i [[threadgroup_position_in_grid]],
+                 uint t [[thread_index_in_simdgroup]]) {
+    uint logical = key_index(p.y ? blocks : nullptr, i);
+    uint k = slot(pages, (logical + 1) * p.x - 1) * 128;
     float v = 0;
     for (uint h = 0; h < 32; h++) {
         float dot = 0;
@@ -221,31 +229,68 @@ kernel void rank(device const float *q, device const float *weights, device cons
     uint bits = as_type<uint>(v);
     if (!t) scores[i] = bits ^ (bits >> 31 ? ~0u : 0x80000000u);
 }
-// Select the threshold by binary radix counts. Emit ties in position order.
-kernel void select(device const uint *scores, device uint *pick, constant uint &n,
-                   uint t [[thread_index_in_threadgroup]]) {
-    threadgroup float partial[8];
-    uint prefix = 0, left = 512;
+// Select the threshold by binary radix counts. Resolve ties in logical
+// order, using the same selection for individual keys and block maxima.
+inline void select_top(device const uint *scores, device uint *pick, device const uint *blocks,
+                       uint n, uint count, uint t, threadgroup uint *sums) {
+    uint prefix = 0, left = count;
     for (uint b = 1u << 31; b; b >>= 1) {
-        uint count = 0;
+        uint matches = 0;
         for (uint i = t; i < n; i += B)
-            count += ((scores[i] & (-b)) == (prefix | b));
-        uint total = uint(sum256(float(count), t, partial));
+            matches += ((scores[i] & (-b)) == (prefix | b));
+        uint group_count = simd_sum(matches);
+        if (!(t % 32)) sums[t / 32] = group_count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint total = simd_sum(t % 32 < 8 ? sums[t % 32] : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (total >= left)
             prefix |= b;
         else
             left -= total;
     }
-    if (!t) {
-        uint used = 0;
-        for (uint i = 0; i < n && used < 512; i++) {
-            uint s = scores[i];
-            if (s > prefix || (s == prefix && left)) {
-                pick[used++] = i;
-                left -= uint(s == prefix);
-            }
-        }
+    // Scan two counts per tile (greater, equal) packed into one uint.
+    // Only 256 lanes contribute, so neither half can overflow.
+    uint used = 0, lane = t % 32;
+    for (uint base = 0; base < n && used < count; base += B) {
+        uint i = base + t;
+        uint s = i < n ? scores[i] : 0;
+        uint flags = i < n ? uint(s > prefix) + (uint(s == prefix) << 16) : 0;
+        uint before = simd_prefix_exclusive_sum(flags);
+        if (lane == 31) sums[t / 32] = before + flags;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint group = lane < 8 ? sums[lane] : 0;
+        before += simd_shuffle(simd_prefix_exclusive_sum(group), t / 32);
+        uint total = simd_sum(group);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint ties = before >> 16;
+        if (flags && (s > prefix || ties < left))
+            pick[used + (before & 65535) + min(ties, left)] = key_index(blocks, i);
+        uint taken = min(left, total >> 16);
+        used += (total & 65535) + taken;
+        left -= taken;
     }
+}
+
+kernel void select(device const uint *scores, device uint *pick, device const uint *blocks,
+                   constant uint2 &p, uint t [[thread_index_in_threadgroup]]) {
+    threadgroup uint sums[8];
+    select_top(scores, pick, p.y ? blocks : nullptr, p.x, 512, t, sums);
+}
+
+kernel void shortlist(device const uint *scores, device uint *maxima, device uint *blocks,
+                      constant uint2 &p, uint t [[thread_index_in_threadgroup]]) {
+    uint last = (p.x - 1) / BlockWidth;
+    for (uint b = t; b < last; b += B) {
+        uint best = scores[b * BlockWidth];
+        for (uint j = 1; j < BlockWidth; ++j)
+            best = max(best, scores[b * BlockWidth + j]);
+        maxima[b] = best;
+    }
+    // Pin the newest block, even when partially filled or low scoring.
+    if (!t) maxima[last] = ~0u;
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint sums[8];
+    select_top(maxima, blocks, nullptr, last + 1, p.y, t, sums);
 }
 
 kernel void attention(device const float *q, device const float *window, device const float *keys,

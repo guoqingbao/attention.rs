@@ -15,6 +15,10 @@ use std::sync::Arc;
 mod dspark;
 use dspark::{Draft, DraftWeights};
 const K: usize = 6;
+const QUERY_SIZE: usize = 64 * 512;
+const CANDIDATE_BLOCKS: usize = 2048;
+const BLOCK_WIDTH: usize = 8;
+const CANDIDATE_SPAN: usize = CANDIDATE_BLOCKS * BLOCK_WIDTH;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 
 fn upload(dev: &metal::Device, data: &[u8]) -> Buffer {
@@ -551,6 +555,7 @@ struct Work {
     iq: Buffer,
     iw: Buffer,
     scores: Buffer,
+    candidates: Buffer,
     pick: Buffer,
     out: Buffer,
     z: Buffer,
@@ -576,7 +581,7 @@ impl Work {
             eg: alloc(6144),
             eg_kv: alloc(5 * D),
             qr: alloc(1280),
-            q: alloc(32768),
+            q: alloc(QUERY_SIZE),
             kv: alloc(512),
             ck: alloc(512),
             cg: alloc(512),
@@ -584,6 +589,7 @@ impl Work {
             iq: alloc(4096),
             iw: alloc(32),
             scores: alloc(MAX_CONTEXT),
+            candidates: alloc(CANDIDATE_BLOCKS),
             pick: alloc(512),
             out: alloc(32768),
             z: alloc(8192),
@@ -638,6 +644,61 @@ impl Work {
         p.run("inject", 4, 256, &[&self.h, &self.eg_kv, &e.gate], &[])
     }
 
+    // One Work is used for all layers of a single token, even when expert
+    // staging splits the forward pass across multiple command buffers.
+    fn rank(
+        &self,
+        p: &Pass<'_>,
+        index: &Buffer,
+        pages: &Buffer,
+        layer: usize,
+        n: usize,
+        ratio: u32,
+    ) -> Result<()> {
+        let restricted = layer > LAST_COMPRESSOR && n > CANDIDATE_SPAN;
+        // Blocks are chronological and the newest is always present. Its
+        // unfilled tail may contain stale KV from an earlier request.
+        let count = if restricted {
+            CANDIDATE_SPAN - BLOCK_WIDTH + (n - 1) % BLOCK_WIDTH + 1
+        } else {
+            n
+        };
+        p.run(
+            "rank",
+            count,
+            32,
+            &[
+                &self.iq,
+                &self.iw,
+                index,
+                pages,
+                &self.scores,
+                &self.candidates,
+            ],
+            &[ratio, restricted as u32],
+        )?;
+        p.run(
+            "select",
+            1,
+            256,
+            &[&self.scores, &self.pick, &self.candidates],
+            &[count as u32, restricted as u32],
+        )?;
+        if layer == LAST_COMPRESSOR && n > CANDIDATE_SPAN {
+            // q is unused until the following q_b projection. The shortlist
+            // is separate from this layer's global top 512.
+            const { assert!(MAX_CONTEXT.div_ceil(BLOCK_WIDTH) <= QUERY_SIZE) };
+            p.run(
+                "shortlist",
+                1,
+                256,
+                &[&self.scores, &self.q, &self.candidates],
+                &[n as u32, CANDIDATE_BLOCKS as u32],
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
@@ -648,8 +709,15 @@ impl Work {
         pages: &Buffer,
         pos: u32,
         slot: u32,
-        ratio: u32,
+        layer: usize,
     ) -> Result<()> {
+        let ratio = if layer < 2 {
+            0
+        } else if layer < LAST_COMPRESSOR {
+            2
+        } else {
+            1
+        };
         self.mix(p, &l.attn, &self.f, &self.a)?;
         l.qa.mv(p, &self.x, &self.qr)?;
         self.norm(p, &self.qr, &l.qn, 1280)?;
@@ -706,20 +774,14 @@ impl Work {
                 iq.mv(p, &self.qr, &self.iq)?;
                 iw.mv(p, &self.x, &self.iw)?;
                 p.run("rope", 16, 256, &[&self.iq, &self.iq], &[2, pos, 1, 0])?;
-                p.run(
-                    "rank",
+                self.rank(
+                    p,
+                    &keys.context("missing index history")?.index,
+                    pages,
+                    layer,
                     n as usize,
-                    32,
-                    &[
-                        &self.iq,
-                        &self.iw,
-                        &keys.context("missing index history")?.index,
-                        pages,
-                        &self.scores,
-                    ],
-                    &[ratio],
+                    ratio,
                 )?;
-                p.run("select", 1, 256, &[&self.scores, &self.pick], &[n])?;
             }
         }
         l.qb.mv(p, &self.qr, &self.q)?;
@@ -1116,24 +1178,8 @@ impl Decoder {
             if let Some(e) = &l.engram {
                 w.inject(&p, e, rows(usize::from(i == 14))?)?;
             }
-            let ratio = if i < 2 {
-                0
-            } else if i < 20 {
-                2
-            } else {
-                1
-            };
             let keys = i.checked_sub(2).map(|n| &self.keys[(n / 6).min(3)]);
-            w.attention(
-                &p,
-                l,
-                &self.windows[i],
-                keys,
-                &pages,
-                pos as u32,
-                slot,
-                ratio,
-            )?;
+            w.attention(&p, l, &self.windows[i], keys, &pages, pos as u32, slot, i)?;
             p = w.moe(p, l, &self.queue, &self.staging)?;
             self.counters[0] += K as u64;
             if l.banks[0].resident.is_none() {
