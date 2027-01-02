@@ -7,39 +7,25 @@ Sampling is the final step of LLM inference, where a token ID is selected from t
 - **Top-K Filtering**: Keeps only the $K$ tokens with the highest probabilities.
 - **Nucleus (Top-P) Sampling**: Keeps tokens such that cumulative probability exceeds $P$.
 
-## Fused Sampler
-The `Sampler` struct provides a `sample_cuda` method that performs softmax, filtering, and random selection entirely on the GPU.
+## Full-vocabulary sampling
 
-## Integration in `xInfer (vLLM.rs)`
+### Metal
 
-In `xInfer (vLLM.rs)`, the `LogitsProcessor` uses the fast GPU sampler for compatible strategies.
+Use `attention_rs::sampler::sample_full_metal(&logits, &draws)` on a Metal tensor shaped `[batch, vocab]`. Each draw specifies a row index, a positive finite temperature and an independent 64-bit seed. For example, `[(2, 0.8, 42), (0, 1.0, 43)]` samples row 2 first and row 0 second. Reusing a seed repeats its noise, even on a different row. xInfer generates a new seed in request order for each unrestricted draw.
 
-```rust
-use attention_rs::sampler::Sampler;
+The first kernel uses Philox and Gumbel-max to select one candidate per 128 logits. The second kernel reduces those candidates and returns one token ID per draw. FP16 and BF16 inputs are converted to FP32 on the device. Negative infinity masks a token. A fully masked row, a NaN or a positive infinity in a selected row returns an error. A fixed seed replays within this backend. CUDA and the previous host multinomial implementation use different random streams.
 
-pub struct LogitsProcessor {
-    // ...
-    fast_sampler: Arc<Mutex<Sampler>>,
-}
+### CUDA
 
-impl LogitsProcessor {
-    pub fn sample(&self, logits: &Tensor, sampling: &Sampling) -> Result<Vec<u32>> {
-        #[cfg(feature = "cuda")]
-        {
-            if let Some((k, p, t)) = get_params(sampling) {
-                let seed = self.rng.lock().next_u64();
-                let sampler = self.fast_sampler.lock().unwrap();
-                
-                // This call happens entirely on the GPU
-                // Only the resulting u32 token IDs are transferred back.
-                return sampler.sample_cuda(logits, k, p, t, seed);
-            }
-        }
-        
-        // Fallback to CPU sampling for complex cases...
-    }
-}
-```
+For temperature sampling without a candidate cutoff, use `Sampler::sample_full_cuda(&logits, temperature, seed)`. Passing `k = 0` and `p = 1.0` to `sample_cuda` selects the same implementation. Use a positive finite temperature. For greedy decoding use `greedy_argmax`.
+
+The CUDA kernel applies Gumbel-max directly to the logits. It generates an independent Philox random value for each candidate and selects the maximum of `logit + temperature * gumbel` in each row. With `batch` rows and `vocab` columns, only `batch` token IDs are copied back to the CPU. It supports FP32, FP16 and BF16 logits on supported CUDA devices. Negative infinity masks individual tokens. Fully masked rows, NaNs and positive infinities return an error.
+
+Keep one sampler per runner. It reuses a small GPU workspace and advances its random counter on each call. To replay a sequence, use a new sampler and the same seeds, input tensors and call order. The CPU multinomial implementation uses a different random stream.
+
+## Filtered sampling
+
+Use `sample_cuda` with a positive top-k for filtering. The CUDA filtered kernel keeps up to 256 candidates per row and applies top-p within those candidates. xInfer selects this path for top-k and nucleus sampling. Its unfiltered CUDA path is shared by ordinary decoding and sampled speculative verification.
 
 ## Detailed Example
 
@@ -65,8 +51,3 @@ let sampled_tokens = sampler.sample_cuda(
 
 println!("Sampled tokens: {:?}", sampled_tokens); // Vec<u32> length 4
 ```
-
-## Performance Benefits
-- **Zero Latency**: No need to sync large logit tensors to the CPU.
-- **High Throughput**: Can sample for thousands of sequences in parallel.
-- **Deterministic**: Fully supports seeding for reproducible generation.

@@ -4955,6 +4955,44 @@ pub fn call_dflash_grouped_conv(
     Ok(())
 }
 
+// One uint4 descriptor per draw, kept below Metal's 4 KiB setBytes limit.
+const DRAW_CHUNK: usize = 128;
+const DRAW_TILE: usize = 128;
+
+/// Three words per tile winner. Consecutive dispatches reuse scratch.
+pub fn sample_full_scratch_words(rows: usize, vocab: usize) -> usize {
+    3 * rows.min(DRAW_CHUNK) * vocab.div_ceil(DRAW_TILE)
+}
+
+pub fn call_sample_full(
+    device: &Device,
+    encoder: &ComputeCommandEncoderRef,
+    logits: (&Buffer, usize),
+    partials: &Buffer,
+    tokens: &Buffer,
+    rows: &[[u32; 4]],
+    vocab: u32,
+) -> Result<(), MetalKernelError> {
+    let kernels = Kernels::default();
+    let draw = kernels.load_pipeline(device, "sample_full_tiles".to_owned())?;
+    let finish = kernels.load_pipeline(device, "sample_full_finish".to_owned())?;
+    let tiles = vocab.div_ceil(DRAW_TILE as u32);
+    for (chunk, rows) in rows.chunks(DRAW_CHUNK).enumerate() {
+        let output = (tokens, chunk * DRAW_CHUNK * size_of::<u32>());
+        let count = rows.len() as u64;
+        encoder.set_compute_pipeline_state(&draw);
+        set_params!(encoder, (logits, partials, rows, vocab));
+        encoder.dispatch_thread_groups(
+            MTLSize::new(tiles.div_ceil(4) as u64, count, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        encoder.set_compute_pipeline_state(&finish);
+        set_params!(encoder, (partials, output, rows, tiles));
+        encoder.dispatch_thread_groups(MTLSize::new(count, 1, 1), MTLSize::new(32, 1, 1));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_vocab_topk(
     device: &Device,

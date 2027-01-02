@@ -407,3 +407,94 @@ extern "C" int greedy_argmax_f32(const float* logits, void* scratch, unsigned* t
     greedy_finish<<<batch, 1024, 0, stream>>>(partials, tokens);
     return cudaGetLastError();
 }
+
+// Full-vocabulary categorical sampling by Gumbel-max. No softmax, candidate
+// cutoff, or per-logit scratch. Keep the upper tail of the noise distribution
+// even when converting the largest Philox values to float would round to 1.
+namespace {
+struct Draw {
+    double score;
+    int id;
+};
+static_assert(sizeof(Draw) == 16, "Rust allocates two u64s per partial draw");
+
+__device__ __forceinline__ Draw better(Draw a, Draw b) {
+    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
+}
+
+__device__ __forceinline__ Draw warp_best(Draw best) {
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+        Draw other = {__shfl_down_sync(0xffffffff, best.score, delta),
+                      __shfl_down_sync(0xffffffff, best.id, delta)};
+        best = better(best, other);
+    }
+    return best;
+}
+
+template<class T>
+__global__ void draw_tiles(const T* logits, Draw* partials, int vocab, float temperature,
+                           uint64_t seed, uint64_t step) {
+    const int row = blockIdx.y;
+    const uint2 key = make_uint2(uint32_t(seed), uint32_t(seed >> 32));
+    const T* src = logits + size_t(row) * vocab;
+    Draw best = {-CUDART_INF, -1};
+    for (int tile = blockIdx.x; tile <= (vocab - 1) / CHUNK; tile += gridDim.x) {
+        // Each draw depends on the logical tile, never on the launch geometry.
+        uint4 rng = philox4x32_10(key, make_uint4(tile * THREADS + threadIdx.x,
+                                  row, uint32_t(step), uint32_t(step >> 32)));
+        const uint32_t bits[4] = {rng.x, rng.y, rng.z, rng.w};
+        #pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            int id = tile * CHUNK + j * THREADS + threadIdx.x;
+            if (id >= vocab) continue;
+            float logit = to_float(src[id]);
+            // Negative infinity masks a token. Propagate invalid rows to Rust.
+            if (logit == -CUDART_INF_F) continue;
+            double u = (double(bits[j]) + 0.5) * 0x1p-32;
+            float gumbel = -__logf(float(-log(u)));
+            // Avoid dividing logits by a tiny temperature or losing noise on ties.
+            double score = isnan(logit) ? CUDART_INF : double(logit) + double(temperature) * gumbel;
+            best = better(best, {score, id});
+        }
+    }
+    __shared__ Draw warps[THREADS / 32];
+    best = warp_best(best);
+    if (threadIdx.x % 32 == 0) warps[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        best = warp_best(threadIdx.x < THREADS / 32 ? warps[threadIdx.x] : Draw{-CUDART_INF, -1});
+        if (!threadIdx.x) partials[size_t(row) * gridDim.x + blockIdx.x] = best;
+    }
+}
+
+__global__ void finish_draw(const Draw* partials, int parts, unsigned* tokens) {
+    Draw best = {-CUDART_INF, -1};
+    for (int i = threadIdx.x; i < parts; i += 32)
+        best = better(best, partials[size_t(blockIdx.x) * parts + i]);
+    best = warp_best(best);
+    if (!threadIdx.x) tokens[blockIdx.x] = isfinite(best.score) ? unsigned(best.id) : ~0u;
+}
+} // namespace
+
+extern "C" int sampling_full(const void* logits, int dtype, void* scratch, unsigned* tokens,
+                              int batch, int vocab, int parts, float temperature,
+                              uint64_t seed, uint64_t step, cudaStream_t stream) {
+    auto* partials = static_cast<Draw*>(scratch);
+    auto launch = [&](auto* input) {
+        draw_tiles<<<dim3(parts, batch), THREADS, 0, stream>>>(
+            input, partials, vocab, temperature, seed, step);
+    };
+    switch (dtype) {
+        case 0: launch(static_cast<const float*>(logits)); break;
+        case 1: launch(static_cast<const __half*>(logits)); break;
+#ifndef NO_BF16_KERNEL
+        case 2: launch(static_cast<const __nv_bfloat16*>(logits)); break;
+#endif
+        default: return cudaErrorInvalidValue;
+    }
+    cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    finish_draw<<<batch, 32, 0, stream>>>(partials, parts, tokens);
+    return cudaGetLastError();
+}
