@@ -5,29 +5,108 @@ use kernels::ffi;
 use metal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "cuda")]
+use candle_core::cuda_backend::{
+    cudarc::driver::{CudaSlice, DevicePtr, DeviceSlice},
+    DeviceId, WrapErr,
+};
+
+#[cfg(feature = "cuda")]
+struct SamplingWorkspace {
+    device: DeviceId,
+    partials: CudaSlice<u64>,
+    tokens: CudaSlice<u32>,
+}
+
 pub struct Sampler {
-    /// Internal token position counter, auto-incremented on each sample call.
-    /// Wraps to 0 when approaching u32::MAX to avoid overflow.
     token_pos: AtomicU64,
+    #[cfg(feature = "cuda")]
+    workspace: parking_lot::Mutex<Option<SamplingWorkspace>>,
 }
 
 impl Sampler {
     pub fn new() -> Self {
         Self {
             token_pos: AtomicU64::new(0),
+            #[cfg(feature = "cuda")]
+            workspace: parking_lot::Mutex::new(None),
         }
     }
 
-    /// Increment token_pos and wrap to 0 if it reaches u32::MAX
-    fn next_token_pos(&self) -> u64 {
-        let current = self.token_pos.fetch_add(1, Ordering::Relaxed);
-        // Wrap around when approaching u32::MAX
-        if current >= u32::MAX as u64 {
-            self.token_pos.store(0, Ordering::Relaxed);
-            0
-        } else {
-            current
+    /// Sample all vocabulary entries with independent Philox draws per row.
+    /// A negative infinity masks a token. Every row must have a finite candidate.
+    #[cfg(feature = "cuda")]
+    pub fn sample_full_cuda(
+        &self,
+        logits: &Tensor,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>> {
+        use candle_core::cuda_backend::CudaStorageSlice;
+        let (batch, vocab) = logits.dims2()?;
+        if !temperature.is_finite() || temperature <= 0. {
+            candle_core::bail!("Full sampling needs a positive finite temperature");
         }
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if batch > 65535 || !(1..=i32::MAX as usize).contains(&vocab) {
+            candle_core::bail!("Invalid sampling shape [{batch}, {vocab}]");
+        }
+        let dev = logits.device().as_cuda_device()?;
+        dev.bind_to_thread().w()?;
+        let logits = logits.contiguous()?;
+        let (storage, layout) = logits.storage_and_layout();
+        let candle_core::Storage::Cuda(storage) = &*storage else {
+            candle_core::bail!("Sampler expects CUDA logits")
+        };
+        let offset = layout.start_offset();
+        let (input, dtype) = match &storage.slice {
+            CudaStorageSlice::F32(x) => (*x.slice(offset..).device_ptr(), 0),
+            CudaStorageSlice::F16(x) => (*x.slice(offset..).device_ptr(), 1),
+            CudaStorageSlice::BF16(x) => (*x.slice(offset..).device_ptr(), 2),
+            _ => candle_core::bail!("Expected F32, F16 or BF16 logits"),
+        };
+        // Each tile consumes 256 x 4 logits. Oversized rows loop over tiles.
+        // Two u64s store a partial score and ID including alignment padding.
+        let parts = vocab.div_ceil(1024).min(128);
+        let words = batch * parts * 2;
+        let mut workspace = self.workspace.lock();
+        if workspace.as_ref().is_none_or(|w| {
+            w.device != dev.id() || w.partials.len() < words || w.tokens.len() < batch
+        }) {
+            *workspace = Some(SamplingWorkspace {
+                device: dev.id(),
+                partials: unsafe { dev.alloc(words) }.w()?,
+                tokens: unsafe { dev.alloc(batch) }.w()?,
+            });
+        }
+        let buffers = workspace.as_ref().unwrap();
+        let step = self.token_pos.fetch_add(1, Ordering::Relaxed);
+        // Hold the storage and workspace through the synchronous token copy.
+        let rc = unsafe {
+            ffi::sampling_full(
+                input as *const _,
+                dtype,
+                *buffers.partials.device_ptr() as *mut _,
+                *buffers.tokens.device_ptr() as *mut _,
+                batch as i32,
+                vocab as i32,
+                parts as i32,
+                temperature,
+                seed,
+                step,
+                *dev.cu_stream() as i64,
+            )
+        };
+        if rc != 0 {
+            candle_core::bail!("Full sampling CUDA error: {rc}");
+        }
+        let ids = dev.dtoh_sync_copy(&buffers.tokens.slice(..batch)).w()?;
+        if let Some(row) = ids.iter().position(|&id| id as usize >= vocab) {
+            candle_core::bail!("Invalid or fully masked logits in sampling row {row}");
+        }
+        Ok(ids)
     }
 
     #[cfg(feature = "cuda")]
@@ -39,10 +118,14 @@ impl Sampler {
         temperature: f32,
         seed: u64,
     ) -> Result<Vec<u32>> {
-        let token_pos = self.next_token_pos();
-        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        if k == 0 && p == 1.0 {
+            if temperature == 0. {
+                return greedy_argmax(logits);
+            }
+            return self.sample_full_cuda(logits, temperature, seed);
+        }
+        let token_pos = self.token_pos.fetch_add(1, Ordering::Relaxed);
         use candle_core::cuda_backend::CudaStorageSlice;
-        use candle_core::cuda_backend::WrapErr;
         use candle_core::DType;
 
         let (b, v) = logits.dims2()?;
@@ -213,4 +296,89 @@ fn greedy_reduction_matches_candle_ties_and_slices() -> Result<()> {
         assert_eq!(greedy_argmax(&x)?, x.argmax(1)?.to_vec1::<u32>()?);
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod full_sampling_tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    #[test]
+    fn full_sampling_matches_probabilities_and_replays_seeds() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let rows = 16384;
+        let logits = Tensor::from_slice(
+            &[0f32, 2f32.ln(), 4f32.ln(), f32::NEG_INFINITY],
+            (1, 4),
+            &dev,
+        )?
+        .repeat((rows, 1))?;
+        let sampler = Sampler::new();
+        let replay = Sampler::new();
+        for (temp, weights) in [(1., [1., 2., 4.]), (0.5, [1., 4., 16.])] {
+            let ids = sampler.sample_full_cuda(&logits, temp, 42)?;
+            assert_eq!(ids, replay.sample_cuda(&logits, 0, 1., temp, 42)?);
+            let mut counts = [0; 3];
+            for id in ids {
+                counts[id as usize] += 1;
+            }
+            for (count, weight) in counts.into_iter().zip(weights) {
+                let expected = weight / weights.iter().sum::<f64>();
+                assert!((count as f64 / rows as f64 - expected).abs() < 0.02);
+            }
+        }
+        let next = sampler.sample_full_cuda(&logits, 1., 42)?;
+        assert_ne!(next, Sampler::new().sample_full_cuda(&logits, 1., 42)?);
+        assert_ne!(next, replay.sample_full_cuda(&logits, 1., 43)?);
+        Ok(())
+    }
+
+    #[test]
+    fn full_sampling_handles_offsets_strides_and_long_rows() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let sampler = Sampler::new();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for (batch, vocab) in [(1, 1), (6, 129280), (3, 151937), (1, 1025)] {
+                let mut scores = vec![f32::NEG_INFINITY; (batch + 1) * vocab];
+                let expected: Vec<u32> = (0..batch)
+                    .map(|row| {
+                        let id = vocab - 1 - row * 257;
+                        scores[(row + 1) * vocab + id] = 0.;
+                        id as u32
+                    })
+                    .collect();
+                let view = Tensor::from_vec(scores, (batch + 1, vocab), &dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, batch)?;
+                let strided = view.t()?.contiguous()?.t()?;
+                for logits in [&view, &strided] {
+                    assert_eq!(sampler.sample_full_cuda(logits, 1., 123)?, expected);
+                }
+            }
+        }
+        // With equal scores across many tiles, the tail beyond top-256 must
+        // remain available. This also exercises the final, partial tile.
+        let flat = Tensor::zeros((128, 4097), DType::F32, &dev)?;
+        let ids = sampler.sample_full_cuda(&flat, 1., 123)?;
+        assert!(ids.iter().any(|&id| id >= 3072));
+        assert!(ids.iter().any(|&id| id < 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn full_sampling_rejects_invalid_rows_and_temperatures() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let sampler = Sampler::new();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let other = if bad == f32::NEG_INFINITY { bad } else { 0. };
+            let logits = Tensor::from_slice(&[1., 0., other, bad], (2, 2), &dev)?;
+            assert!(sampler.sample_full_cuda(&logits, 1., 0).is_err());
+        }
+        let valid = Tensor::zeros((1, 1), DType::F32, &dev)?;
+        for temp in [0., -1., f32::INFINITY, f32::NAN] {
+            assert!(sampler.sample_full_cuda(&valid, temp, 0).is_err());
+        }
+        assert_eq!(sampler.sample_full_cuda(&valid, 1., 0)?, [0]);
+        Ok(())
+    }
 }

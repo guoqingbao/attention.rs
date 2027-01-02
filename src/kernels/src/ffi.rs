@@ -1055,6 +1055,20 @@ extern "C" {
         stream: i64,
     ) -> c_int;
 
+    pub fn sampling_full(
+        logits: *const c_void,
+        dtype: c_int,
+        scratch: *mut c_void,
+        tokens: *mut u32,
+        batch: c_int,
+        vocab: c_int,
+        parts: c_int,
+        temperature: f32,
+        seed: u64,
+        step: u64,
+        stream: i64,
+    ) -> c_int;
+
     pub fn sampling_f32(
         logits_d: *const f32,
         out_tokens_d: *mut i32,
