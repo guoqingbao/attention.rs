@@ -121,7 +121,13 @@ fn paged_attention_sink_and_stable_index_selection() -> Result<()> {
     scores[1029] = 1;
     let scores = upload(d, bytemuck::cast_slice(&scores));
     let p = Pass::new(d, &queue, &w.order);
-    p.run("select", 1, 256, &[&scores, &w.pick], &[1030])?;
+    p.run(
+        "select",
+        1,
+        256,
+        &[&scores, &w.pick, &w.candidates],
+        &[1030, 0],
+    )?;
     p.run(
         "attention",
         64,
@@ -394,12 +400,14 @@ fn compressed_keys_follow_paged_ranking_and_skip_evicted_window_rows() -> Result
     let device = Device::new_metal(0)?;
     let d = device.as_metal_device()?.device();
     let queue = d.new_command_queue();
-    let w = Work::new(d);
+    let w = Work {
+        iq: floats(d, &[1.; 4096]),
+        iw: floats(d, &[1.; 32]),
+        ..Work::new(d)
+    };
     let table = (0..17u32).rev().collect::<Vec<_>>();
     let pages = upload(d, bytemuck::cast_slice(&table));
     let slot = |pos: usize| table[pos / 64] as usize * 64 + pos % 64;
-    let query = floats(d, &[1.; 4096]);
-    let weights = floats(d, &[1.; 32]);
     let q = floats(d, &[0.; 64 * 512]);
     let sink = floats(d, &[0.; 64]);
     for ratio in [1usize, 2] {
@@ -417,14 +425,8 @@ fn compressed_keys_follow_paged_ranking_and_skip_evicted_window_rows() -> Result
         window[slot(pos - 128) * 512] = 10000.;
         let window = floats(d, &window);
         let p = Pass::new(d, &queue, &w.order);
-        p.run(
-            "rank",
-            513,
-            32,
-            &[&query, &weights, &index, &pages, &w.scores],
-            &[ratio as u32],
-        )?;
-        p.run("select", 1, 256, &[&w.scores, &w.pick], &[513])?;
+        let layer = if ratio == 1 { 20 } else { 14 };
+        w.rank(&p, &index, &pages, layer, 513, ratio as u32)?;
         p.run(
             "attention",
             64,
@@ -766,6 +768,136 @@ fn mixed_q1_iq1_routed_experts() -> Result<()> {
                 "resident={resident}, expert={id}, expected={expected}, got={}",
                 row[0]
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_blocks_and_paged_reranking_match_cpu() -> Result<()> {
+    fn top(mut ids: Vec<u32>, count: usize, score: impl Fn(u32) -> u32) -> Vec<u32> {
+        ids.sort_by_key(|&i| std::cmp::Reverse(score(i)));
+        ids.truncate(count);
+        ids.sort_unstable();
+        ids
+    }
+
+    let device = Device::new_metal(0)?;
+    let d = device.as_metal_device()?.device();
+    let queue = d.new_command_queue();
+    let mut w = Work::new(d);
+    w.iw = floats(d, &[1.; 32]);
+    // Two independent queries against the same paged history. The last
+    // block has the lowest source score. Poison any future positions.
+    let query = |col| {
+        let mut q = [0.; 4096];
+        q[col] = 1.;
+        floats(d, &q)
+    };
+    let table = (0..(MAX_CONTEXT / BLOCK_SIZE) as u32)
+        .rev()
+        .collect::<Vec<_>>();
+    let pages = upload(d, bytemuck::cast_slice(&table));
+    let mut data = vec![0.; MAX_CONTEXT * 128];
+    for n in [
+        16384u32,
+        16385,
+        16391,
+        16392,
+        65539,
+        MAX_CONTEXT as u32,
+        1025,
+    ] {
+        let last = (n - 1) / 8;
+        let source = |i: u32| if i / 8 == last { 0 } else { 1 + i * 31 % 997 };
+        let later = |i: u32| {
+            if i == n - 1 {
+                7
+            } else if i % 43 == 0 {
+                4
+            } else {
+                2
+            }
+        };
+        for i in 0..n.next_multiple_of(8) {
+            let slot = table[(i / 64) as usize] * 64 + i % 64;
+            let row = &mut data[slot as usize * 128..];
+            row[0] = source(i) as f32;
+            row[1] = if i < n { later(i) as f32 } else { 1000. };
+        }
+        let index = floats(d, &data);
+        let blocks = top((0..=last).collect(), 2048, |b| {
+            if b == last {
+                u32::MAX
+            } else {
+                (b * 8..b * 8 + 8).map(source).max().unwrap()
+            }
+        });
+        w.iq = query(0);
+        let p = Pass::new(d, &queue, &w.order);
+        w.rank(&p, &index, &pages, 20, n as usize, 1)?;
+        p.finish()?;
+        assert_eq!(
+            read::<u32>(&w.pick),
+            top((0..n).collect(), 512, source),
+            "global n={n}"
+        );
+        if n > 16384 {
+            assert_eq!(read::<u32>(&w.candidates), blocks, "blocks n={n}");
+        }
+        let keys = blocks
+            .iter()
+            .flat_map(|&b| b * 8..n.min(b * 8 + 8))
+            .collect();
+        let expected = top(keys, 512, later);
+        w.iq = query(1);
+        for layer in [24, 28] {
+            let p = Pass::new(d, &queue, &w.order);
+            w.rank(&p, &index, &pages, layer, n as usize, 1)?;
+            p.finish()?;
+            assert_eq!(read::<u32>(&w.pick), expected, "layer={layer} n={n}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal indexer benchmark"]
+fn bench_candidate_indexer() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let d = device.as_metal_device()?.device();
+    let queue = d.new_command_queue();
+    let w = Work {
+        iq: floats(d, &[1.; 4096]),
+        iw: floats(d, &[1.; 32]),
+        ..Work::new(d)
+    };
+    let table = (0..(MAX_CONTEXT / BLOCK_SIZE) as u32)
+        .rev()
+        .collect::<Vec<_>>();
+    let pages = upload(d, bytemuck::cast_slice(&table));
+    let data = (0..MAX_CONTEXT * 128)
+        .map(|i| (i % 997) as f32)
+        .collect::<Vec<_>>();
+    let index = floats(d, &data);
+    for n in [16384, 16385, 65536, MAX_CONTEXT] {
+        for layer in [20, 24] {
+            let run = || {
+                let p = Pass::new(d, &queue, &w.order);
+                for _ in 0..8 {
+                    w.rank(&p, &index, &pages, layer, n, 1)?;
+                }
+                p.finish()
+            };
+            run()?;
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let start = std::time::Instant::now();
+                run()?;
+                times.push(start.elapsed().as_secs_f64() * 1e6 / 8.);
+            }
+            times.sort_by(f64::total_cmp);
+            println!("{n} keys layer {layer}: {:.1} us/index (median)", times[4]);
         }
     }
     Ok(())

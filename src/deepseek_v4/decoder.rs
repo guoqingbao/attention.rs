@@ -791,11 +791,12 @@ fn upload_inputs(d: &Device, work: &[Ptr], rows: &[Token<'_>]) -> Result<()> {
 }
 
 // Batched workspaces are contiguous. Each boundary after the final
-// compressor also transports the current packed KV/index row verbatim.
+// compressor also transports the packed KV/index row and 2048 candidate
+// block IDs verbatim. Keep in sync with SharedBytes in deepseek41.cu.
 fn state_width(boundary: usize) -> usize {
     STATE
         + if boundary > LAST_COMPRESSOR {
-            368 / size_of::<f32>()
+            368 / size_of::<f32>() + 2048
         } else {
             0
         }

@@ -1,4 +1,4 @@
-// nvcc -std=c++20 -arch=sm_90 -O3 src/kernels/tests/deepseek41.cu src/kernels/src/gguf_gemm.cu -lcublas -lcublasLt -o /tmp/ds41-test
+// nvcc -std=c++20 -arch=sm_90 -O3 src/kernels/tests/deepseek41.cu src/kernels/src/gguf_gemm.cu src/kernels/src/gguf_extended.cu -lcublas -lcublasLt -o /tmp/ds41-test
 #include "../src/deepseek41.cu"
 #include "../src/expert_cache.cu"
 #include <algorithm>
@@ -13,6 +13,20 @@ static void check(cudaError_t e) {
         exit(1);
     }
 }
+
+// The decoder stores cache records just before its contiguous workspaces.
+constexpr int Layers = 40;
+static void allocate(Work **w, size_t n) {
+    Cache *base;
+    check(cudaMallocManaged(&base, ds41_cache_bytes(Layers) + n * sizeof(Work)));
+    *w = reinterpret_cast<Work *>(base + Layers);
+}
+static void release(Work *w) {
+    check(cudaFree(reinterpret_cast<Cache *>(w) - Layers));
+}
+struct TestHistory : History {
+    Stored window[Layers][512];
+};
 
 static void check_engram(Work *w) {
     for (int kind : {8, 20, 0}) {
@@ -150,8 +164,8 @@ static void check_tiles() {
     History *pages;
     block_q5_K *q5;
     block_q8_0 *q8;
-    check(cudaMallocManaged(&w, 64 * sizeof(Work)));
-    check(cudaMallocManaged(&pages, 128 * sizeof(History)));
+    allocate(&w, 64);
+    check(cudaMallocManaged(&pages, 128 * sizeof(TestHistory)));
     check(cudaMallocManaged(&q5, N * C / 256 * sizeof(block_q5_K)));
     check(cudaMallocManaged(&q8, N * C / 32 * sizeof(block_q8_0)));
     for (int j = 0; j < N * C / 256; ++j) {
@@ -167,6 +181,7 @@ static void check_tiles() {
         for (int j = 0; j < C * groups; ++j)
             w[i].x[j] = ((i * 33 + j * 71) % 101 - 50) / 41.f;
         w[i].pool = pages;
+        w[i].stride = sizeof(TestHistory);
         w[i].long_keys = nullptr;
         w[i].pages[0] = 1;
         w[i].pages[1] = 0;
@@ -200,14 +215,14 @@ static void check_tiles() {
     check(cudaDeviceSynchronize());
     for (int r = 1; r < 64; r += 2)
         std::copy_n(w[r].latent, 512, w[r].y);
-    check(cudaMemset(pages, 0, 128 * sizeof(History)));
+    check(cudaMemset(pages, 0, 128 * sizeof(TestHistory)));
     for (int parity = 0; parity < 2; ++parity)
         compress<<<dim3(1, 1, 64), 512>>>(w, 2, 2, w->kv, parity);
     check(cudaDeviceSynchronize());
     for (int r = 1; r < 64; r += 2)
         assert(std::equal(w[r].latent, w[r].latent + 512, w[r].y));
     check(cudaFree(pages));
-    check(cudaFree(w));
+    release(w);
     check(cudaFree(q5));
     check(cudaFree(q8));
 }
@@ -218,7 +233,7 @@ template <class Block, int Type> static void check_grouped_moe() {
     Work *w;
     Block *bank;
     constexpr int experts = 13, blocks = D * F / 256;
-    check(cudaMallocManaged(&w, 64 * sizeof(Work)));
+    allocate(&w, 64);
     check(cudaMallocManaged(&bank, experts * blocks * sizeof(Block)));
     for (int j = 0; j < experts * blocks; ++j) {
         memset(bank + j, (j * 71 + 19) % 251, sizeof(*bank));
@@ -256,7 +271,7 @@ template <class Block, int Type> static void check_grouped_moe() {
     for (int n : {16, 64}) {
         l.slots = n == 16 ? 17 : E;
         if (l.slots != E) {
-            check(cudaMemset(&w->layers[0], 0, sizeof(Cache)));
+            check(cudaMemset(&w->cache(0), 0, sizeof(Cache)));
             check((cudaError_t)ds41_seed(w, 0, l.slots));
         }
         pack_rows<<<dim3(D / 256, 1, n), 256>>>(w->x, w->q8, D);
@@ -276,22 +291,23 @@ template <class Block, int Type> static void check_grouped_moe() {
         // The gate is quantized again between the two projections.
         assert(ref > 0 && sqrt(err / ref) < 0.01);
     }
-    check(cudaFree(w));
+    release(w);
     check(cudaFree(bank));
 }
 
 constexpr int Ring = 8192 + 128;
 static void check_prefill_attention() {
     Work *w;
-    History *p;
+    TestHistory *p;
     float *sink;
-    check(cudaMallocManaged(&w, 64 * sizeof(Work)));
-    check(cudaMallocManaged(&p, (Ring + 1536) * sizeof(History)));
+    allocate(&w, 64);
+    check(cudaMallocManaged(&p, (Ring + 1536) * sizeof(TestHistory)));
     check(cudaMallocManaged(&sink, H * 4));
     for (int i = 0; i < H; i++)
         sink[i] = i * .01f;
     for (int r = 0; r < 64; r++) {
         w[r].pool = p;
+        w[r].stride = sizeof(TestHistory);
         w[r].long_keys = nullptr;
         for (int j = 0; j < (Ring + 1536) / 64; j++)
             w[r].pages[j] = j;
@@ -308,8 +324,8 @@ static void check_prefill_attention() {
         std::fill_n(p[i].keys[3].scales, 32, __nv_fp8_e4m3(.125f).__x);
     }
     // Simulate a 1024-row tile overwriting earlier turns of the ring.
-    History *ring;
-    check(cudaMallocManaged(&ring, ds41_ring_bytes((Ring + 1536) / 64, Ring)));
+    TestHistory *ring;
+    check(cudaMallocManaged(&ring, ds41_ring_bytes((Ring + 1536) / 64, Ring, Layers)));
     auto long_keys = reinterpret_cast<SharedKeys *>(ring + Ring);
     for (int i = 0; i < (Ring + 1536); ++i)
         long_keys[key_slot(i, 3)] = p[i].keys[3];
@@ -361,7 +377,7 @@ static void check_prefill_attention() {
     check(cudaFree(ring));
     puts("Rolling window and full shared KV agree");
     check(cudaFree(sink));
-    check(cudaFree(w));
+    release(w);
     check(cudaFree(p));
 }
 
@@ -371,7 +387,7 @@ static void check_prompt_routes() {
     constexpr int rows = 320;
     Work *w;
     PromptScratch *p;
-    check(cudaMallocManaged(&w, rows * sizeof(Work)));
+    allocate(&w, rows);
     check(cudaMallocManaged(&p, sizeof(PromptScratch)));
     for (int r = 0; r < rows; ++r)
         for (int k = 0; k < K; ++k)
@@ -392,21 +408,21 @@ static void check_prompt_routes() {
             assert(p->ids[j] == key(order[j]));
         }
     }
-    check(cudaFree(w));
+    release(w);
     check(cudaFree(p));
     puts("Stable prompt route order passed");
 }
 
 static void check_small_cache() {
     Work *w;
-    check(cudaMallocManaged(&w, sizeof(Work)));
+    allocate(&w, 1);
     constexpr unsigned offset = 4;
     for (unsigned slots : {6u, 13u, 20u, 32u}) {
-        assert(ds41_init(w) == 0);
+        assert(ds41_init(w, Layers) == 0);
         assert(ds41_seed(w, 0, slots) == 0);
         check(cudaDeviceSynchronize());
         w->expert_offset = offset;
-        auto &c = w->layers[0];
+        auto &c = w->cache(0);
         unsigned misses = 0;
         for (unsigned step = 0; step < 130; ++step) {
             unsigned expected[K], count = 0;
@@ -435,41 +451,41 @@ static void check_small_cache() {
                 assert(c.slot[e] == ~0u || (c.slot[e] < slots && c.expert[c.slot[e]] == unsigned(e)));
         }
     }
-    check(cudaFree(w));
+    release(w);
     puts("Small expert cache hit, miss, replacement, decay and stream offset checks passed");
 }
 
 static void check_prompt_borrow() {
     Work *owner, *rows;
-    check(cudaMallocManaged(&owner, sizeof(Work)));
-    check(cudaMallocManaged(&rows, 3 * sizeof(Work)));
-    assert(ds41_init(owner) == 0);
+    allocate(&owner, 1);
+    allocate(&rows, 3);
+    assert(ds41_init(owner, Layers) == 0);
     assert(ds41_seed(owner, 39, 23) == 0);
     check(cudaMemset(rows, 0xab, 3 * sizeof(Work)));
     check(cudaDeviceSynchronize());
-    auto &c = owner->layers[39];
+    auto &c = owner->cache(39);
     c.age[32] = 101;
     c.tick = 102;
     c.stats[0] = 18;
     c.stats[1] = 5;
     assert(ds41_seed(owner, 0, 23) == 0);
-    assert(ds41_prompt_cache_range(0, rows, owner, 3, 39) == 0);
+    assert(ds41_prompt_cache_range(0, rows, owner, 3, 39, Layers) == 0);
     check(cudaDeviceSynchronize());
     for (int i = 0; i < 23; ++i) {
-        assert(owner->layers[0].slot[i] == ~0u && owner->layers[0].expert[i] == ~0u);
+        assert(owner->cache(0).slot[i] == ~0u && owner->cache(0).expert[i] == ~0u);
         assert(c.slot[i] == unsigned(i) && c.expert[i] == unsigned(i));
     }
-    assert(ds41_prompt_cache_range(0, rows, owner, 3, 40) == 0);
+    assert(ds41_prompt_cache_range(0, rows, owner, 3, 40, Layers) == 0);
     check(cudaDeviceSynchronize());
     for (int i = 0; i < E; ++i) {
         assert(c.slot[i] == ~0u && c.expert[i] == ~0u);
-        assert(rows->layers[39].slot[i] == ~0u && rows->layers[39].age[i] == 0);
+        assert(rows->cache(39).slot[i] == ~0u && rows->cache(39).age[i] == 0);
     }
     assert(!rows[2].pool && !rows[2].long_keys && !rows[2].expert_offset);
     assert(c.tick == 102 && c.age[32] == 101);
-    rows->layers[39].stats[0] = 600;
-    rows->layers[39].stats[1] = 300;
-    assert(ds41_prompt_cache_range(0, rows, owner, 0, 0) == 0);
+    rows->cache(39).stats[0] = 600;
+    rows->cache(39).stats[1] = 300;
+    assert(ds41_prompt_cache_range(0, rows, owner, 0, 0, Layers) == 0);
     check(cudaDeviceSynchronize());
     assert(c.stats[0] == 618 && c.stats[1] == 305);
     for (int j = 0; j < K; ++j) owner->ids[j] = j;
@@ -477,8 +493,8 @@ static void check_prompt_borrow() {
     check(cudaDeviceSynchronize());
     assert(c.count == K);
     for (int j = 0; j < K; ++j) assert(c.expert[owner->slots[j]] == unsigned(j));
-    check(cudaFree(rows));
-    check(cudaFree(owner));
+    release(rows);
+    release(owner);
     puts("Prompt borrow invalidates stale slots and preserves decode counters");
 }
 
@@ -500,19 +516,81 @@ __global__ void selected_history(Work *w, int src, int ratio) {
     int i = threadIdx.x;
     w->out[i] = float(key(w, 20, src, i + 128, 128, MaxContext / ratio)[0]);
 }
+// Make the last visible key (and any out-of-bounds tail) outrank all
+// older keys. The second query reads the high nibble through iq[1].
+__global__ void seed_rerank(Work *w, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    auto &row = keys(w, i, 3);
+    row.index[0] = (i >= n - 1 ? 7 : i % 43 == 0 ? 4 : 2) << 4;
+}
+
+// Use known layer-20 scores independent of the next indexer's query. Its
+// highest-scoring keys include positions that the shortlist must exclude.
+static void check_candidates(Work *w) {
+    float *wire;
+    check(cudaMalloc(&wire, sizeof(State) + SharedBytes));
+    for (int n : {16384, 16385, 16391, 16392, 131072, 131073, 228524, 524291, MaxContext}) {
+        w[0].pos = w[1].pos = n - 1;
+        std::vector<float> scores(n);
+        std::vector<int> blocks((n + 7) / 8);
+        std::iota(blocks.begin(), blocks.end(), 0);
+        for (int i = 0; i < n; ++i)
+            scores[i] = i / 8 == blocks.back() ? -100.f : float((i * 31) % 997);
+        float *dst = n > LocalScores ? w->long_scores : w->rank;
+        check(cudaMemcpy(dst, scores.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        if (n > CandidateSpan) {
+            const int newest = blocks.back();
+            auto score = [&](int b) {
+                const float *p = scores.data() + b * 8;
+                return b == newest ? 1000.f : *std::max_element(p, p + 8);
+            };
+            std::stable_sort(blocks.begin(), blocks.end(), [&](int a, int b) { return score(a) > score(b); });
+            blocks.resize(2048);
+            std::sort(blocks.begin(), blocks.end());
+            shortlist<<<1, 512>>>(w);
+            check(cudaDeviceSynchronize());
+            assert(std::equal(blocks.begin(), blocks.end(), w->candidates));
+        }
+        // Simulate a stage boundary after layer 20.
+        seed_rerank<<<(n + 255) / 256, 256>>>(w, n);
+        assert(ds41_exchange(nullptr, w, wire, true, 1, true) == 0);
+        assert(ds41_exchange(nullptr, w + 1, wire, false, 1, true) == 0);
+        rank_keys<<<512, dim3(32, 4)>>>(w + 1, 3, 1, true);
+        top512<<<1, 512>>>(w + 1, 1, true);
+        check(cudaDeviceSynchronize());
+        std::vector<int> expected;
+        for (int b : blocks)
+            for (int i = b * 8; i < std::min(n, b * 8 + 8); ++i)
+                expected.push_back(i);
+        assert(expected.back() == n - 1);
+        auto score = [n](int i) { return i == n - 1 ? 7 : i % 43 == 0 ? 4 : 2; };
+        std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return score(a) > score(b); });
+        std::sort(expected.begin(), expected.begin() + 512);
+        assert(std::equal(expected.begin(), expected.begin() + 512, w[1].pick));
+        if (n > CandidateSpan) {
+            assert(std::equal(blocks.begin(), blocks.end(), w[1].candidates));
+            // The newest block is pinned even when its maximum is smallest.
+            // A partially filled block must not expose future positions.
+            assert(expected.size() == CandidateSpan - 7 + (n - 1) % 8);
+        }
+    }
+    check(cudaFree(wire));
+    puts("Layer-20 shortlist, later reranking and pipeline exchange passed");
+}
+
 static void check_long_history() {
     Work *w;
     History *pool;
     float *scores;
-    check(cudaMallocManaged(&w, 2 * sizeof(Work)));
+    allocate(&w, 2);
     check(cudaMemset(w, 0, 2 * sizeof(Work)));
-    check(cudaMalloc(&pool, ds41_ring_bytes(MaxContext / 64, Ring)));
-    check(cudaMemset(pool, 0, ds41_ring_bytes(MaxContext / 64, Ring)));
+    check(cudaMalloc(&pool, ds41_ring_bytes(MaxContext / 64, Ring, Layers)));
+    check(cudaMemset(pool, 0, ds41_ring_bytes(MaxContext / 64, Ring, Layers)));
     check(cudaMalloc(&scores, ds41_score_bytes(MaxContext)));
     std::vector<uint32_t> pages(MaxContext / 64);
     std::iota(pages.rbegin(), pages.rend(), 0);
     for (int r = 0; r < 2; ++r) {
-        assert(ds41_bind(w + r, pool, 0, Ring, scores) == 0);
+        assert(ds41_bind(w + r, pool, 0, Ring, scores, Layers) == 0);
         assert(ds41_input(nullptr, w + r, MaxContext - 1, 0, pages.data()) == 0);
         check(cudaDeviceSynchronize());
         w[r].iq[r] = 1.f;
@@ -521,8 +599,8 @@ static void check_long_history() {
     for (int src = 0; src < 4; ++src) {
         int ratio = src == 3 ? 1 : 2;
         seed_history<<<MaxContext / 256, 256>>>(w, src, ratio);
-        rank_keys<<<dim3(512, 1, 2), dim3(32, 4)>>>(w, src, ratio);
-        top512<<<dim3(1, 1, 2), 512>>>(w, ratio);
+        rank_keys<<<dim3(512, 1, 2), dim3(32, 4)>>>(w, src, ratio, false);
+        top512<<<dim3(1, 1, 2), 512>>>(w, ratio, false);
         unpack_selected<<<dim3(128, 1, 2), dim3(32, 4)>>>(w, src, ratio);
         selected_history<<<dim3(1, 1, 2), 512>>>(w, src, ratio);
         check(cudaDeviceSynchronize());
@@ -541,9 +619,10 @@ static void check_long_history() {
             }
         }
     }
+    check_candidates(w);
     check(cudaFree(scores));
     check(cudaFree(pool));
-    check(cudaFree(w));
+    release(w);
     puts("1M reversed pages, all four sources and independent row scores passed");
 }
 
@@ -564,7 +643,7 @@ __global__ void check_pairs() {
 static void check_inputs() {
     constexpr int count = 513;
     Work *w;
-    check(cudaMalloc(&w, count * sizeof(Work)));
+    allocate(&w, count);
     std::vector<uint32_t> pages(MaxContext / 64), ids(count);
     std::iota(pages.rbegin(), pages.rend(), 0);
     std::iota(ids.begin(), ids.end(), 41);
@@ -580,7 +659,7 @@ static void check_inputs() {
         }
     }
     assert(ds41_inputs(nullptr, w, MaxContext - 1, 2, ids.data(), pages.data()) == cudaErrorInvalidValue);
-    check(cudaFree(w));
+    release(w);
 }
 
 int main() {
@@ -597,7 +676,7 @@ int main() {
     check_tiles();
     check_draft();
     Work *w;
-    check(cudaMallocManaged(&w, sizeof(Work)));
+    allocate(&w, 1);
     check(cudaMallocManaged(&w->long_scores, MaxContext * sizeof(float)));
     for (int n : {513, 1024, 1031, 16127, 16384, 16385, 65536, 131071, 131072, 131073, 262144, 524287, 524288, 1048575, MaxContext}) {
         w->pos = n - 1;
@@ -610,7 +689,7 @@ int main() {
                          [&](int a, int b) { return scores[a] > scores[b]; });
         reference.resize(512);
         std::sort(reference.begin(), reference.end());
-        top512<<<1, 512>>>(w, 1);
+        top512<<<1, 512>>>(w, 1, false);
         check(cudaDeviceSynchronize());
         assert(std::equal(reference.begin(), reference.end(), w->pick));
     }
@@ -624,8 +703,8 @@ int main() {
     assert(ds41_input(nullptr, w, MaxContext, 7, pages.data()) == cudaErrorInvalidValue);
 
     check(cudaFree(w->long_scores));
-    assert(sizeof(History) == 54720);
-    assert(ds41_ring_bytes(MaxContext / 64, Ring) == Ring * sizeof(History) + size_t(MaxContext) * 920);
+    assert(sizeof(TestHistory) == history_bytes(Layers));
+    assert(ds41_ring_bytes(MaxContext / 64, Ring, Layers) == Ring * sizeof(TestHistory) + size_t(MaxContext) * 920);
     for (size_t p = 0; p < MaxContext; p += 2) {
         size_t base = (p / 2) * 5;
         for (int i = 0; i < 3; ++i) assert(key_slot(p + 1, i) == base + i);
@@ -662,8 +741,8 @@ int main() {
 
     // Protect a prefix and cycle through enough misses to evict every dynamic slot.
     constexpr int keep = 159, slots = 255;
-    auto &c = w->layers[0];
-    assert(ds41_init(w) == 0);
+    auto &c = w->cache(0);
+    assert(ds41_init(w, Layers) == 0);
     assert(ds41_seed(w, 0, slots) == 0);
     for (int i = 0; i < 200; i++) {
         for (int j = 0; j < K; j++)
@@ -684,7 +763,7 @@ int main() {
     }
     check_engram(w);
     check_down(w);
-    check(cudaFree(w));
+    release(w);
     puts(
         "V4.1 Engram rows, multi-head prefill, grouped experts, tiled projections, paged pairs, draft projections, FP4, top-512, packed projections and expert cache checks passed");
 }
