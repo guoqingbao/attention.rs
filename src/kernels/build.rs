@@ -84,6 +84,8 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa.cu");
     println!("cargo:rerun-if-changed=src/qwen4/qwen4_qsa_sparse.cu");
     println!("cargo:rerun-if-changed=src/gdn.cu");
+    println!("cargo:rerun-if-changed=src/kda.cu");
+    println!("cargo:rerun-if-changed=src/glm_sparse.cu");
     println!("cargo:rerun-if-changed=src/gdn_chunk.cu");
     println!("cargo:rerun-if-changed=src/gdn_q8.cu");
     println!("cargo:rerun-if-changed=src/q8_cache.cu");

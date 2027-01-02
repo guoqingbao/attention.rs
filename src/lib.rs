@@ -45,8 +45,10 @@ pub mod gguf_embedding;
 pub mod gguf_linear;
 #[cfg(feature = "cuda")]
 pub mod gguf_verify;
+pub mod glm_sparse;
 #[cfg(feature = "cuda")]
 pub mod ihc;
+pub mod kda;
 pub mod mamba_cache;
 pub mod mla;
 pub mod mxfp4_linear;
