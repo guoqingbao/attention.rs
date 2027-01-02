@@ -97,7 +97,7 @@ static int unpack_kind(int type) {
         case 21: return 12; // IQ3_S
         case 22: return 13; // IQ2_S
         case 29: return 14; // IQ1_M
-        default: return -1;
+        default: return extended_expert_format(type) ? type : -1;
     }
 }
 
@@ -204,6 +204,9 @@ __global__ void scatter_prompt(Work *w, const uint32_t *src, const float *out) {
 static int busy_expert(cudaStream_t s, cublasHandle_t blas, Work *w, const Layer &l,
                        PromptScratch *p, const uint32_t *slot, const uint32_t *src, int n) {
     auto unpack = [&](Matrix m, half *dst) {
+        if (extended_expert_format(m.type))
+            return gguf_extended_unpack_expert_cuda(m.type, static_cast<const uint8_t *>(m.data),
+                slot, dst, size_t(D) * F, (int64_t)s);
         return gguf_unpack_expert_cuda(m.data, slot, dst, size_t(D) * F, unpack_kind(m.type), s);
     };
     auto gemm = [&](const half *x, int rows, int cols, int k) {
@@ -302,10 +305,10 @@ extern "C" int ds41_prompt_layer(cudaStream_t s, Work *w, const Layer *layer, in
         light_routes<<<1, 128, 0, s>>>(list, p, start, count, pipeline != nullptr);
         route_jobs<<<1, 128, 0, s>>>(list, 0, count);
         const uint32_t *slots = pipeline ? list->ids : stage(list->ids, count);
-        group_mv<F, D>(s, l.gate, w, w->gate, list, slots, 0);
-        group_mv<F, D>(s, l.up, w, w->up, list, slots, 0);
+        group_mv<F, D>(s, l.gate, w, w->gate, list, slots, 0, count);
+        group_mv<F, D>(s, l.up, w, w->up, list, slots, 0, count);
         routed_glu<<<dim3(F / 256, 1, count), 256, 0, s>>>(w, list->source);
-        group_mv<D, F>(s, l.down, w, w->down, list, slots, 0);
+        group_mv<D, F>(s, l.down, w, w->down, list, slots, 0, count);
     };
     auto busy = [&](int start, int count) {
         const uint32_t *slots = pipeline ? p->experts + start : stage(p->experts + start, count);

@@ -22,6 +22,22 @@ pub const LAST_COMPRESSOR: usize = KV_SOURCES[3];
 pub const ENGRAM_LAYERS: [usize; 2] = [1, 14];
 pub const DSPARK_TAPS: usize = 3;
 
+// Extended packed formats supported by the shared GGUF kernels. The
+// DeepSeek backend uses the same wire type and block layout as Candle.
+pub(super) fn extended_expert_dtype(kind: i32) -> Option<G> {
+    match kind {
+        34 => Some(G::TQ1_0),
+        35 => Some(G::TQ2_0),
+        39 => Some(G::MXFP4),
+        40 => Some(G::NVFP4),
+        41 => Some(G::Q1_0),
+        42 => Some(G::Q2_0),
+        43 => Some(G::F8_E4M3),
+        143 => Some(G::PTQ1_0),
+        _ => None,
+    }
+}
+
 pub fn index_source(layer: usize) -> bool {
     KV_SOURCES.contains(&layer) || (layer > LAST_COMPRESSOR && (layer - LAST_COMPRESSOR) % 4 == 0)
 }
@@ -99,6 +115,7 @@ impl Weights {
             G::IQ4_XS => 23,
             G::IQ2_S => 22,
             G::IQ1_M => 29,
+            ty if ty.is_extended_gguf() => ty.to_u32() as i32,
             _ => bail!("unsupported {ty:?} in {name}"),
         };
 
@@ -237,4 +254,61 @@ pub struct Token<'a> {
     /// Further positions guaranteed in this uncached query. Must be zero
     /// when prefix pages may be reused or intermediate logits are needed.
     pub uncached_following: usize,
+}
+
+#[cfg(test)]
+pub(super) fn packed_expert_fixture(ty: G, count: usize) -> Vec<u8> {
+    let mut bytes = vec![0; count / ty.block_size() * ty.type_size()];
+    for (i, block) in bytes.chunks_exact_mut(ty.type_size()).enumerate() {
+        for (j, byte) in block.iter_mut().enumerate() {
+            *byte = (23 * i + 71 * j + i / 7) as u8;
+        }
+        let scale = if i % 3 == 1 { [0, 0xb4] } else { [0, 0x38] };
+        let len = block.len();
+        match ty {
+            G::Q1_0 | G::Q2_0 => block[..2].copy_from_slice(&scale),
+            G::TQ1_0 | G::TQ2_0 | G::PTQ1_0 => block[len - 2..].copy_from_slice(&scale),
+            G::MXFP4 => block[0] = 124 + (i % 4) as u8,
+            G::NVFP4 => block[..4].copy_from_slice(&[0x28, 0x30, 0x38, 0x40]),
+            G::F8_E4M3 => block[0] &= 0xbf,
+            _ => unreachable!(),
+        }
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_expert_formats_preserve_packed_ranges() -> Result<()> {
+        for (id, ty, qk, size) in [
+            (34, G::TQ1_0, 256, 54),
+            (35, G::TQ2_0, 256, 66),
+            (39, G::MXFP4, 32, 17),
+            (40, G::NVFP4, 64, 36),
+            (41, G::Q1_0, 128, 18),
+            (42, G::Q2_0, 64, 18),
+            (43, G::F8_E4M3, 1, 1),
+            (143, G::PTQ1_0, 128, 28),
+        ] {
+            assert_eq!(extended_expert_dtype(id), Some(ty));
+            assert_eq!((ty.block_size(), ty.type_size()), (qk, size));
+            let data = packed_expert_fixture(ty, 2 * qk);
+            let mut map = memmap2::MmapMut::map_anon(13 + data.len())?;
+            map[13..].copy_from_slice(&data);
+            let map = Arc::new(map.make_read_only()?);
+            let mut weights = Weights::default();
+            weights.insert_gguf("bank".into(), map.clone(), 13, vec![2, 1, qk], ty)?;
+            let raw = weights.get("bank", &[2, 1, qk])?;
+            assert_eq!(raw.kind, id);
+            assert_eq!(raw.bytes(), data.as_slice());
+            assert!(weights
+                .insert_gguf("truncated".into(), map, 14, vec![2, 1, qk], ty)
+                .is_err());
+        }
+        assert!(extended_expert_dtype(999).is_none());
+        Ok(())
+    }
 }

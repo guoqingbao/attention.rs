@@ -92,7 +92,21 @@ template <typename T>
     float sum_f = 0.0f;
 
     // Iterate over K in chunks of qk, with each lane handling elements stride-apart
-    if (gguf_format >= 34) {
+    if (gguf_format == 41) { // Q1_0, 128 weights per FP16 scale
+        // One SIMD group covers one block per iteration. Adjacent lanes
+        // consume opposite nibbles of the same byte, low bits first.
+        const uint first = simd_lane_id * 4;
+        for (int b = 0; b < blocks_per_row; ++b) {
+            device const uchar *block = w_row + b * 18;
+            const float d = extended::scale(block);
+            const uint bits = block[2 + simd_lane_id / 2] >> (first & 7);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const float x = float(x_ptr[b * 128 + first + j]);
+                sum_f = fma(x, (bits & (1u << j)) ? d : -d, sum_f);
+            }
+        }
+    } else if (gguf_format >= 34) {
         sum_f = extended::dot_row(gguf_format, w_row, x_ptr, size_k, qk, block_size_bytes, simd_lane_id);
     } else for (int k_block = 0; k_block < int(blocks_per_row); ++k_block) {
         device const uint8_t *block_ptr = w_row + long(k_block) * long(block_size_bytes);

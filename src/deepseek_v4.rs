@@ -4419,3 +4419,134 @@ fn score_route_matches_decode_sort_and_weights() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn extended_strided_experts_and_busy_unpack_match_candle() -> anyhow::Result<()> {
+    use candle_core::quantized::{ggml_file::qtensor_from_ggml, GgmlDType as G};
+    use common::packed_expert_fixture;
+    let dev = Device::new_cuda(0)?;
+    let stream = get_cuda_stream(&dev)?;
+    // Mimic independent fields of two Work rows with nontrivial padding.
+    const POS: usize = 2;
+    const ROUTES: usize = 2;
+    const STRIDE: usize = 640;
+    let (n, k, experts) = (5, 256, 3);
+    let selected = [2u32, 0, 1, u32::MAX];
+    let sorted = [1u32, 3, 0, 2];
+    let mut ids = vec![u32::MAX; POS * STRIDE];
+    for r in 0..POS {
+        ids[r * STRIDE..r * STRIDE + ROUTES]
+            .copy_from_slice(&selected[r * ROUTES..r * ROUTES + ROUTES]);
+    }
+    let ids = Tensor::from_vec(ids, POS * STRIDE, &dev)?;
+    let order = Tensor::new(&sorted, &dev)?;
+    let slots = Tensor::from_vec(
+        sorted
+            .iter()
+            .map(|&r| selected[r as usize])
+            .collect::<Vec<_>>(),
+        sorted.len(),
+        &dev,
+    )?;
+    let slot = Tensor::new(&[1u32], &dev)?;
+    for ty in [
+        G::TQ1_0,
+        G::TQ2_0,
+        G::MXFP4,
+        G::NVFP4,
+        G::Q1_0,
+        G::Q2_0,
+        G::F8_E4M3,
+        G::PTQ1_0,
+    ] {
+        let bytes = packed_expert_fixture(ty, experts * n * k);
+        let expected = qtensor_from_ggml(ty, &bytes, vec![experts * n, k], &Device::Cpu)?
+            .dequantize(&Device::Cpu)?
+            .to_vec2::<f32>()?;
+        let packed = Tensor::from_vec(bytes.clone(), bytes.len(), &dev)?;
+        let packed_ptr = get_cuda_ptr(&packed)?.cast();
+        for broadcast in [true, false] {
+            let x: Vec<f32> = (0..POS * STRIDE)
+                .map(|i| ((3 * i + i / k) % 7) as f32 - 3.)
+                .collect();
+            let input = Tensor::from_vec(x.clone(), x.len(), &dev)?;
+            for grouped in [false, true] {
+                let output = Tensor::from_vec(vec![-1234f32; POS * STRIDE], POS * STRIDE, &dev)?;
+                let (id_ptr, source_ptr, count, positions) = if grouped {
+                    (
+                        get_cuda_ptr(&slots)?.cast(),
+                        get_cuda_ptr(&order)?.cast(),
+                        POS * ROUTES,
+                        1,
+                    )
+                } else {
+                    (get_cuda_ptr(&ids)?.cast(), std::ptr::null(), ROUTES, POS)
+                };
+                let status = unsafe {
+                    kernels::ffi::gguf_extended_strided_experts_cuda(
+                        ty.to_u32() as i32,
+                        packed_ptr,
+                        get_cuda_ptr(&input)?.cast(),
+                        get_cuda_mut_ptr(&output)?.cast(),
+                        id_ptr,
+                        source_ptr,
+                        k as u32,
+                        n as u32,
+                        ROUTES as u32,
+                        count as u32,
+                        positions as u32,
+                        STRIDE * size_of::<f32>(),
+                        broadcast,
+                        stream,
+                    )
+                };
+                assert_eq!(status, 0, "{ty:?}");
+                dev.synchronize()?;
+                let output = output.to_vec1::<f32>()?;
+                for (r, &expert) in selected.iter().enumerate() {
+                    let token = r / ROUTES;
+                    let route = r % ROUTES;
+                    let start = token * STRIDE + if broadcast { 0 } else { route * k };
+                    let a = &x[start..start + k];
+                    for j in 0..n {
+                        let val = output[token * STRIDE + route * n + j];
+                        if expert == u32::MAX {
+                            assert_eq!(val, 0.);
+                        } else {
+                            let b = &expected[expert as usize * n + j];
+                            let sum: f32 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+                            let magnitude: f32 = a.iter().zip(b).map(|(a, b)| (a * b).abs()).sum();
+                            assert!((val - sum).abs() <= 1e-5 * (1. + magnitude),
+                                "{ty:?} grouped={grouped} broadcast={broadcast} {r}/{j}: {val} vs {sum}");
+                        }
+                    }
+                    assert!(output[token * STRIDE + ROUTES * n..(token + 1) * STRIDE]
+                        .iter()
+                        .all(|&v| v == -1234.));
+                }
+            }
+        }
+        let unpacked = Tensor::zeros(n * k, DType::F16, &dev)?;
+        let status = unsafe {
+            kernels::ffi::gguf_extended_unpack_expert_cuda(
+                ty.to_u32() as i32,
+                packed_ptr,
+                get_cuda_ptr(&slot)?.cast(),
+                get_cuda_mut_ptr(&unpacked)?,
+                n * k,
+                stream,
+            )
+        };
+        assert_eq!(status, 0, "{ty:?}");
+        dev.synchronize()?;
+        let actual = unpacked.to_vec1::<half::f16>()?;
+        let reference: Vec<_> = expected[n..2 * n]
+            .iter()
+            .flatten()
+            .map(|&v| half::f16::from_f32(v))
+            .collect();
+        assert_eq!(actual, reference, "{ty:?} busy expert");
+    }
+    Ok(())
+}

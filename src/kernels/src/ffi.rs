@@ -716,6 +716,30 @@ extern "C" {
         repeat: u32,
         stream: i64,
     ) -> c_int;
+    pub fn gguf_extended_strided_experts_cuda(
+        format: c_int,
+        w: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        ids: *const u32,
+        source: *const u32,
+        k: u32,
+        n: u32,
+        routes: u32,
+        count: u32,
+        positions: u32,
+        stride: usize,
+        broadcast: bool,
+        stream: i64,
+    ) -> c_int;
+    pub fn gguf_extended_unpack_expert_cuda(
+        format: c_int,
+        w: *const u8,
+        slot: *const u32,
+        out: *mut c_void,
+        elements: usize,
+        stream: i64,
+    ) -> c_int;
     pub fn gguf_gather_rows_cuda(
         table: *const u8,
         ids: *const u32,

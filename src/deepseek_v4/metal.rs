@@ -101,6 +101,7 @@ struct Matrix {
 impl Matrix {
     fn new(raw: &Raw, n: usize, c: usize, experts: usize) -> Result<Self> {
         let kind = raw.kind;
+        let extended = extended_expert_dtype(kind);
         let format = match kind {
             0 | 1 | 30 | 100 if experts == 1 => None,
             39 if experts == 128 => None,
@@ -119,9 +120,15 @@ impl Matrix {
             21 => Some(12),
             22 => Some(13),
             29 => Some(14),
+            // The generic Metal routed GEMV uses the extended GGML IDs
+            // verbatim. Keep the separate 128-expert MXFP4 draft fast path.
+            _ if experts > 1 && extended.is_some() => Some(kind),
             _ => bail!("unsupported GGUF matrix type {kind}"),
         };
-        let qk = if matches!(kind, 8 | 20) { 32 } else { 256 };
+        let qk = extended.map_or_else(
+            || if matches!(kind, 8 | 20) { 32 } else { 256 },
+            |ty| ty.block_size(),
+        );
         ensure!(
             format.is_none() || c % qk == 0,
             "incomplete GGUF matrix row"
@@ -148,7 +155,7 @@ impl Matrix {
         ids: &Buffer,
         broadcast: bool,
     ) -> Result<()> {
-        if matches!(self.kind, 39 | 101) {
+        if matches!(self.kind, 39 | 101) && self.packed.is_none() {
             return p.run(
                 "draft_expert",
                 self.n * groups,
@@ -778,29 +785,33 @@ impl Work {
             }
             p = Pass::new(dev, queue, order);
         }
-        self.routed(&p, l, staging)?;
+        self.routed(&p, &l.banks, l.router.0.n, l.routes(), staging)?;
+        self.post(&p, l.routes())?;
         Ok(p)
     }
-    fn routed(&self, p: &Pass<'_>, l: &Layer, staging: &[Buffer; 3]) -> Result<()> {
+
+    // Each projection has its own packing. Staging changes the expert
+    // indices to route order but preserves each bank's original row stride.
+    fn routed(
+        &self,
+        p: &Pass<'_>,
+        banks: &[Bank; 3],
+        experts: usize,
+        routes: usize,
+        staging: &[Buffer; 3],
+    ) -> Result<()> {
         let mv = |j: usize, x: &Buffer, y: &Buffer| {
-            let b = &l.banks[j];
+            let b = &banks[j];
             let (w, n, ids) = match &b.resident {
-                Some(w) => (w, l.router.0.n, &self.ids),
-                None => (&staging[j], l.routes(), &self.order),
+                Some(w) => (w, experts, &self.ids),
+                None => (&staging[j], routes, &self.order),
             };
-            b.matrix.apply(p, w, x, y, 0, l.routes(), n, ids, j != 2)
+            b.matrix.apply(p, w, x, y, 0, routes, n, ids, j != 2)
         };
         mv(0, &self.x, &self.gate)?;
         mv(1, &self.x, &self.up)?;
-        p.run(
-            "glu",
-            l.routes() * F / 256,
-            256,
-            &[&self.gate, &self.up],
-            &[],
-        )?;
-        mv(2, &self.gate, &self.down)?;
-        self.post(p, l.routes())
+        p.run("glu", routes * F / 256, 256, &[&self.gate, &self.up], &[])?;
+        mv(2, &self.gate, &self.down)
     }
 }
 

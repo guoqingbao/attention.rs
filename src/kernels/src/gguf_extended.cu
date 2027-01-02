@@ -146,7 +146,59 @@ int launch(const uchar *w, const float *x, float *out, const uint *order, const 
     }
     return cudaGetLastError();
 }
+// DeepSeek keeps each token's activations, expert IDs, and outputs in a
+// strided Work arena. A sorted prefill route contains the original flattened
+// token/route number; the ID array then contains its physical cache slot.
+// Preserve the original route order and never treat a missing slot as expert 0.
+template<int F, int K, int B>
+__global__ void strided_experts(const uchar *w, const float *x, float *out,
+        const uint *ids, const uint *source, uint k, uint n, uint routes,
+        size_t stride, bool broadcast) {
+    const uint lane = threadIdx.x % 32;
+    const uint col = blockIdx.x * 4 + threadIdx.x / 32;
+    if (col >= n) return;
+    const uint r = blockIdx.y;
+    const uint id = source ? source[r] : blockIdx.z * routes + r;
+    const uint token = id / routes, route = id % routes;
+    const uint expert = source ? ids[r] :
+        reinterpret_cast<const uint *>(reinterpret_cast<const uchar *>(ids) + size_t(token) * stride)[route];
+    float *dst = reinterpret_cast<float *>(reinterpret_cast<uchar *>(out) + size_t(token) * stride)
+        + size_t(route) * n + col;
+    if (expert == ~0u) {
+        if (!lane) *dst = 0.f;
+        return;
+    }
+    const float *a = reinterpret_cast<const float *>(reinterpret_cast<const uchar *>(x) + size_t(token) * stride)
+        + (broadcast ? 0 : size_t(route) * k);
+    const uchar *row = w + (size_t(expert) * n + col) * (k / K) * B;
+    float acc = 0.f;
+    for (uint j = lane * 4; j < k; j += 128) {
+        #pragma unroll
+        for (int l = 0; l < 4; ++l)
+            if (j + l < k) acc = fmaf(a[j+l], load<F,K,B>(row,j+l),acc);
+    }
+    #pragma unroll
+    for (int delta = 16; delta; delta /= 2)
+        acc += __shfl_down_sync(0xffffffffu, acc, delta);
+    if (!lane) *dst = acc;
+}
+
+// Busy prompt experts use the existing FP16 cuBLAS workspace. Expand only
+// the selected expert, never the checkpoint bank, and keep the slot on device.
+template<int F, int K, int B>
+__global__ void unpack_expert(const uchar *w, const uint *slot, half *out, size_t elements) {
+    const uchar *base = w + size_t(*slot) * (elements / K) * B;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < elements;
+         i += size_t(gridDim.x) * blockDim.x)
+        out[i] = __float2half_rn(load<F,K,B>(base, i));
+}
 } // namespace
+
+// A single dispatch table keeps the contiguous and DeepSeek packed layouts
+// synchronized. F8_E4M3 is stored as individual bytes in GGUF.
+#define GGUF_EXTENDED_FORMATS(X) \
+    X(34,256,54); X(35,256,66); X(39,32,17); X(40,64,36); \
+    X(41,128,18); X(42,64,18); X(43,1,1); X(143,128,28)
 
 extern "C" int gguf_extended_cuda(int format, const uchar *w, const float *x, float *out,
         const uint *order, const uint *ids, const float *gains, uint k, uint n, uint m,
@@ -155,15 +207,51 @@ extern "C" int gguf_extended_cuda(int format, const uchar *w, const float *x, fl
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
     switch (format) {
 #define RUN(F,K,B) case F: return launch<F,K,B>(w,x,out,order,ids,gains,k,n,m,count,repeat,stream)
-        RUN(34,256,54); // TQ1_0
-        RUN(35,256,66); // TQ2_0
-        RUN(39,32,17); // MXFP4
-        RUN(40,64,36); // NVFP4
-        RUN(41,128,18); // Q1_0
-        RUN(42,64,18); // Q2_0
-        RUN(43,1,1); // F8_E4M3
-        RUN(143,128,28); // PTQ1_0
+        GGUF_EXTENDED_FORMATS(RUN);
 #undef RUN
         default: return cudaErrorInvalidValue;
     }
 }
+
+
+// The strided function is graph-capturable and uses no allocations or host
+// reads. The caller has already validated the expert bank's format and width.
+extern "C" int gguf_extended_strided_experts_cuda(int format, const uchar *w,
+        const float *x, float *out, const uint *ids, const uint *source,
+        uint k, uint n, uint routes, uint count, uint positions, size_t stride,
+        bool broadcast, int64_t stream_) {
+    if (!w || !x || !out || !ids || !k || !n || !routes || !count || !positions ||
+        (source && positions != 1) || (!source && count != routes))
+        return cudaErrorInvalidValue;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+    dim3 grid((n + 3) / 4, count, positions);
+    switch (format) {
+#define RUN(F,K,B) case F: \
+        if (k % K) return cudaErrorInvalidValue; \
+        strided_experts<F,K,B><<<grid,128,0,stream>>>(w,x,out,ids,source,k,n,routes,stride,broadcast); \
+        break
+        GGUF_EXTENDED_FORMATS(RUN);
+#undef RUN
+        default: return cudaErrorInvalidValue;
+    }
+    // DeepSeek's enclosing launches report CUDA errors. Do not clear them.
+    return cudaPeekAtLastError();
+}
+
+extern "C" int gguf_extended_unpack_expert_cuda(int format, const uchar *w,
+        const uint *slot, void *out, size_t elements, int64_t stream_) {
+    if (!w || !slot || !out || !elements) return cudaErrorInvalidValue;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_);
+    const uint blocks = static_cast<uint>(std::min<size_t>((elements - 1) / 256 + 1, 65535));
+    switch (format) {
+#define RUN(F,K,B) case F: \
+        if (elements % K) return cudaErrorInvalidValue; \
+        unpack_expert<F,K,B><<<blocks,256,0,stream>>>(w,slot,static_cast<half *>(out),elements); \
+        break
+        GGUF_EXTENDED_FORMATS(RUN);
+#undef RUN
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+#undef GGUF_EXTENDED_FORMATS
